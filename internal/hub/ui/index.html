@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" data-theme="system">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,28 +8,100 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header>
-    <div class="identity"><span aria-hidden="true"></span><h1>VPSGuard</h1></div>
-    <form id="access">
-      <label for="token">Read token</label>
-      <input id="token" type="password" required autocomplete="off" spellcheck="false" maxlength="256">
-      <button id="load" type="submit">Load overview</button>
-    </form>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 21 6v5.5c0 4.7-3.5 8.3-9 10-5.5-1.7-9-5.3-9-10V6z"/><path d="m8 12 2.5 2.5L16 9"/></svg>
+        <strong>VPSGuard</strong><span id="version" class="pill neutral mono" hidden></span>
+      </div>
+      <div class="toolbar">
+        <label class="theme"><span class="sr" data-t="theme">主题</span><select id="theme"><option value="system" data-t="system">跟随主机</option><option value="light" data-t="light">浅色</option><option value="dark" data-t="dark">深色</option></select></label>
+        <button id="language" type="button" class="language"><span lang="zh-CN">中文</span><span aria-hidden="true"> / </span><span lang="en">EN</span></button>
+        <div id="account" class="toolbar" hidden><span id="username-badge" class="pill neutral"></span><button id="logout" type="button" data-t="logout">退出登录</button></div>
+      </div>
+    </div>
   </header>
-  <main>
-    <p id="status" role="status">Enter your read token to view monitored nodes.</p>
-    <div id="overview" hidden>
-      <section aria-labelledby="node-heading">
-        <h2 id="node-heading">Nodes</h2>
-        <div class="table"><table><thead><tr><th scope="col">Node</th><th scope="col">Status</th><th scope="col">Last heartbeat</th><th scope="col">Bans</th></tr></thead><tbody id="nodes"></tbody></table></div>
+  <main class="shell">
+    <div id="startup" class="login-stage">
+      <div class="login-card"><p id="startup-message" role="status" data-t="checking">正在检查登录状态…</p><button id="retry" type="button" data-t="retry" hidden>重试</button><noscript>需要启用 JavaScript。 JavaScript is required.</noscript></div>
+    </div>
+    <div id="login" class="login-stage" hidden>
+      <section class="login-card" aria-labelledby="login-title">
+        <div class="eyebrow" data-t="console">运维控制台</div>
+        <h1 id="login-title" data-t="signIn">登录 VPSGuard</h1>
+        <p class="muted" data-t="loginIntro">查看节点状态、告警与操作记录。</p>
+        <p id="login-message" class="notice" role="status" hidden></p>
+        <form id="password-form" method="post" action="/api/v1/login" hidden>
+          <label class="field"><span data-t="username">用户名</span><input id="login-user" autocomplete="username" required></label>
+          <div class="field"><label for="password" data-t="password">密码</label><div class="input-row"><input id="password" type="password" autocomplete="current-password" required><button id="password-toggle" type="button" aria-controls="password" data-t="show">显示</button></div></div>
+          <label class="check"><input type="checkbox" id="password-remember" checked><span data-t="remember">记住登录状态（7 天）</span></label>
+          <button type="submit" class="primary" data-t="submitLogin">登录</button>
+        </form>
+        <details id="token-details" hidden><summary data-t="tokenLogin">使用只读令牌登录</summary>
+          <form id="token-form" method="post" action="/api/v1/login">
+            <label class="field"><span data-t="token">只读令牌</span><input id="token" type="password" autocomplete="off" spellcheck="false" required></label>
+            <label class="check"><input type="checkbox" id="token-remember" checked><span data-t="remember">记住登录状态（7 天）</span></label>
+            <button type="submit" class="primary" data-t="submitLogin">登录</button>
+          </form>
+        </details>
+        <p class="footnote" data-t="rememberNote">7 天为默认值，实际时长由主机配置决定。</p>
       </section>
-      <section aria-labelledby="event-heading">
-        <h2 id="event-heading">Recent alerts</h2>
-        <div class="table"><table><thead><tr><th scope="col">Time</th><th scope="col">Severity</th><th scope="col">Rule</th><th scope="col">Node</th><th scope="col">Source IP</th><th scope="col">Details</th></tr></thead><tbody id="events"></tbody></table></div>
+    </div>
+    <div id="dashboard" hidden>
+      <div class="page-heading">
+        <div><div class="eyebrow" data-t="console">运维控制台</div><h1 data-t="fleet">节点看板</h1></div>
+        <div class="refresh">
+          <p id="updated" class="muted timestamp"></p>
+          <div class="toolbar"><label class="check"><input type="checkbox" id="auto" checked><span data-t="auto">自动刷新 · 15 秒</span></label><button id="refresh" type="button" data-t="refresh">立即刷新</button></div>
+        </div>
+      </div>
+      <p id="dashboard-message" class="notice" role="status" hidden></p>
+      <div class="kpis">
+        <div class="kpi online"><span data-t="onlineNodes">在线节点</span><strong id="online-count">—</strong><small data-t="reporting">心跳正常</small></div>
+        <div class="kpi offline"><span data-t="offlineNodes">离线节点</span><strong id="offline-count">—</strong><small data-t="missing">心跳超时</small></div>
+        <div class="kpi alerts"><span data-t="recentAlerts">近期告警</span><strong id="alert-count">—</strong><small id="p0-count">—</small></div>
+        <div class="kpi bans"><span data-t="activeBans">活跃封禁</span><strong id="ban-count">—</strong><small data-t="notExpired">已上报且未到期</small></div>
+      </div>
+      <nav class="tabs" role="tablist" data-label="sections" aria-label="看板分区">
+        <button type="button" role="tab" id="tab-nodes" aria-controls="panel-nodes" aria-selected="true" data-t="nodes">总览与节点</button>
+        <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" tabindex="-1" data-t="alerts">告警记录</button>
+        <button type="button" role="tab" id="tab-bans" aria-controls="panel-bans" aria-selected="false" tabindex="-1" data-t="activeBans">活跃封禁</button>
+        <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1" data-t="audit">操作审计</button>
+        <button type="button" role="tab" id="tab-retention" aria-controls="panel-retention" aria-selected="false" tabindex="-1" data-t="retention">日志清理策略</button>
+      </nav>
+      <section id="panel-nodes" role="tabpanel" aria-labelledby="tab-nodes">
+        <div class="panel"><h2 data-t="nodeList">节点列表</h2><div id="nodes-table"></div></div>
+        <div class="panel"><div class="panel-heading"><h2 data-t="latest">最新 5 条告警</h2><a id="all-alerts" href="#panel-alerts" data-t="allAlerts">查看全部告警</a></div><div id="preview-table"></div></div>
       </section>
-      <section aria-labelledby="ban-heading">
-        <h2 id="ban-heading">Last reported bans</h2>
-        <div class="table"><table><thead><tr><th scope="col">Node</th><th scope="col">IP address</th><th scope="col">Reason</th><th scope="col">Backend</th><th scope="col">Expires</th></tr></thead><tbody id="bans"></tbody></table></div>
+      <section id="panel-alerts" class="panel" role="tabpanel" aria-labelledby="tab-alerts" hidden>
+        <h2 data-t="alerts">告警记录</h2>
+        <div class="filters">
+          <label class="field"><span data-t="severity">级别</span><select id="severity"><option value="" data-t="all">全部</option><option>P0</option><option>P1</option><option>P2</option></select></label>
+          <label class="field"><span data-t="node">节点</span><select id="node"></select></label>
+          <label class="field"><span data-t="keyword">关键词</span><input id="keyword" type="search" data-placeholder="search"></label>
+        </div>
+        <div id="alerts-table"></div>
+      </section>
+      <section id="panel-bans" class="panel" role="tabpanel" aria-labelledby="tab-bans" hidden><h2 data-t="activeBans">活跃封禁</h2><div id="bans-table"></div></section>
+      <section id="panel-audit" class="panel" role="tabpanel" aria-labelledby="tab-audit" hidden>
+        <div class="panel-heading"><h2 data-t="audit">操作审计</h2><label class="field"><span data-t="auditLevel">审计级别</span><select id="audit-level"><option value="all" data-t="all">全部</option><option value="security" data-t="securityForever">安全高危（永久保留）</option><option value="normal" data-t="normalActions">普通操作</option></select></label></div>
+        <div id="audit-stats" class="stats" hidden></div>
+        <p class="footnote" data-t="auditScope">最多显示 200 条未归档的审计记录。</p>
+        <div id="audit-table"></div>
+      </section>
+      <section id="panel-retention" class="panel" role="tabpanel" aria-labelledby="tab-retention" hidden>
+        <h2 data-t="retention">日志清理策略</h2>
+        <div class="notice info protection"><strong id="security-title" data-t="protectionPending">安全日志策略为只读，后台不可清空。</strong><p id="security-stats"></p><p id="last-cleanup"></p></div>
+        <p id="retention-message" class="notice" role="status" hidden></p>
+        <form id="retention-form" method="post" action="/api/v1/settings/retention" hidden>
+          <div class="filters">
+            <label class="field"><span data-t="normalDays">普通日志保留天数</span><input id="normal-days" type="number" min="1" max="3650" step="1" required></label>
+            <label class="field"><span data-t="normalMax">普通日志最大体积 (MB)</span><input id="normal-max" type="number" min="1" max="500" step="1" required></label>
+            <label class="field"><span data-t="interval">自动清理周期</span><input id="interval" placeholder="1h" list="intervals" aria-describedby="interval-note" required><datalist id="intervals"><option value="30m"><option value="1h"><option value="6h"><option value="24h"></datalist></label>
+          </div>
+          <p id="interval-note" class="footnote" data-t="intervalNote">支持 5m 至 168h，例如 30m 或 1h。</p>
+          <div class="toolbar"><button type="submit" class="primary" data-t="save">保存策略</button><button type="button" id="cleanup" data-t="cleanup">立即清理普通日志</button></div>
+        </form>
       </section>
     </div>
   </main>

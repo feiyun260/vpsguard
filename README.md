@@ -48,12 +48,12 @@ Keep dry-run enabled until log attribution, alerts, allowlist and backend behavi
 Live bans have a TTL and stay in a persistent rollback registry. An hourly fuse pauses new bans at the configured limit, including manual requests. Keep the agent or cron running to remove expired rules. Use a dedicated host or serialize changes with other firewall managers. UFW verifies ownership from the rule list before deleting by rule specification. Serialize UFW changes with other firewall managers. The firewalld adapter requires rich rule priorities (upstream 0.7.0 or a distribution with the feature backported) and applies runtime rules to all active zones, or the default zone when none are listed. The agent restores tracked unexpired rules after a reload on the same boot. A host reboot clears these runtime bans, including when the agent starts again. The iptables adapter uses owned rules and a dedicated chain. Cleanup may leave an empty owned chain and jump in place.
 
 ```sh
-sudo vpsguard ban 192.0.2.15 --ttl 24h --reason "Operator-reviewed source" --config /etc/vpsguard/agent.json
-sudo vpsguard unban 192.0.2.15 --config /etc/vpsguard/agent.json
+sudo vpsguard ban <reviewed-ip> --ttl 24h --reason "Operator-reviewed source" --config /etc/vpsguard/agent.json
+sudo vpsguard unban <reviewed-ip> --config /etc/vpsguard/agent.json
 sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 ```
 
-The example uses a documentation address. Run `cleanup` before disabling live mode or removing the agent when you want to remove all tracked rules. Dry-run, including `agent --dry-run`, leaves both new and existing host rules untouched.
+Replace `<reviewed-ip>` only with a verified source that is safe to block. Run `cleanup` before disabling live mode or removing the agent when you want to remove all tracked rules. Dry-run, including `agent --dry-run`, leaves both new and existing host rules untouched.
 
 ## Notifications
 
@@ -70,11 +70,11 @@ SMS supports `{{message}}` in URL queries, header values and the body. For JSON 
 
 ## Optional fleet hub
 
-`vpsguard init --mode hub --config hub.json` generates distinct read/write tokens in a mode-0600 file. Run `vpsguard hub --config hub.json`, then open `http://127.0.0.1:18990` and paste the read token into the dashboard. For each agent configure `hub.url` and `hub.write_token`. Use HTTPS through a trusted reverse proxy or a private tunnel for remote access. Keep the default loopback bind when using a local proxy.
+`vpsguard init --mode hub --config hub.json` generates distinct read/write tokens in a mode-0600 file. Run `vpsguard hub --config hub.json`, then open the configured local Hub address. The responsive dashboard defaults to Chinese, supports English, and follows the host color scheme unless you choose another theme. Sign in using a configured password account or the read token; login issues a strict HttpOnly session cookie. The UI stores only language and theme preferences in local storage. For each agent configure `hub.url` and `hub.write_token`. Use HTTPS through a trusted reverse proxy or a private tunnel for remote access. Keep the default loopback bind when using a local proxy.
 
 To give each node its own write access, configure `hub.node_tokens` on the hub as a JSON object mapping each agent's `node_id` to a distinct secret. Each agent uses its assigned secret in its own `hub.write_token`. When `node_tokens` is nonempty, the hub accepts only those per-node credentials. Using one node's token to post another node's heartbeat or events returns HTTP 403. Leave the map empty to use the shared write token. Offline transitions appear in the dashboard's recent alerts, even when no notification channels are configured. Run `doctor` to check the permissions on credential-bearing configuration.
 
-For the [hub systemd unit](deploy/vpsguard-hub.service), store the config at `/etc/vpsguard/hub.json` and set its `state_dir` to `/var/lib/vpsguard-hub`. The hub uses a separate state directory from the agent. The API and alert rules are listed in the [current specification](docs/CURRENT.md).
+For the [hub systemd unit](deploy/vpsguard-hub.service), store the config at `/etc/vpsguard/hub.json` and set its `state_dir` to `/var/lib/vpsguard-hub`. The hub uses a separate state directory from the agent. The Hub supports session, login, logout, overview, audit, and retention APIs documented in the [current specification](docs/CURRENT.md). Security and intrusion audit logs are protected from dashboard cleanup and rotated to gzip archives at configured thresholds; the total security-log cap is also fixed by host policy. Normal audit logs have configurable age, size, and cleanup interval. Configure password accounts with `hub.ui_users`, session expiry with `hub.session_ttl`, and proxy-derived client addresses only when the trusted proxy boundary is well defined with `hub.trust_proxy`. Password hashes can be generated with `vpsguard hash-password --stdin`; do not put plaintext passwords in shell arguments.
 
 ## Password hashes
 

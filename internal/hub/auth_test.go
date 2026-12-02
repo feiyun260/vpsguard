@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -34,6 +35,30 @@ func TestLoginRateLimitLocksAfterFiveFailures(t *testing.T) {
 	rows := readAudit(h.auditPath("security"))
 	if len(rows) == 0 || rows[len(rows)-1].Action != "LOGIN_LOCKED" {
 		t.Fatalf("missing lock audit: %+v", rows)
+	}
+}
+
+func TestAuditAllIncludesFailedAndLockedLoginAttempts(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		r := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"operator","password":"incorrect"}`))
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, r)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/api/v1/audit", nil)
+	r.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+	h.Handler().ServeHTTP(w, r)
+	body := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(body, `"action":"LOGIN_FAIL"`) || !strings.Contains(body, `"action":"LOGIN_LOCKED"`) {
+		t.Fatalf("audit all omitted login events: status=%d body=%s", w.Code, body)
 	}
 }
 

@@ -48,12 +48,12 @@ sudo vpsguard status --config /etc/vpsguard/agent.json
 封禁记录先写盘再改规则。TTL 到期后由持续运行的探针或 cron 负责解封。单位时间达到上限会暂停新增封禁，包括手工操作。UFW 先核验规则归属，再按规则内容删除，避免与其他工具同时改规则。firewalld 后端需要支持 rich rule 优先级（上游 0.7.0 起，或发行版已回移植该功能），对所有活跃 zone 下发运行时规则，没有活跃 zone 时使用默认 zone。同一次系统启动中重载防火墙后，探针会恢复未到期且仍通过白名单检查的规则。主机重启后不会恢复上一轮启动留下的 firewalld 封禁。iptables 仅在独立链中增删封禁，清理后可能保留空链和专用跳转。
 
 ```sh
-sudo vpsguard ban 192.0.2.15 --ttl 24h --reason "已核对来源" --config /etc/vpsguard/agent.json
-sudo vpsguard unban 192.0.2.15 --config /etc/vpsguard/agent.json
+sudo vpsguard ban <已核对的来源 IP> --ttl 24h --reason "已核对来源" --config /etc/vpsguard/agent.json
+sudo vpsguard unban <已核对的来源 IP> --config /etc/vpsguard/agent.json
 sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 ```
 
-示例 IP 是文档地址。要下线探针或切回 dry-run 并移除既有规则时，先在实封模式运行 `cleanup`。任何 dry-run 巡检都不会修改防火墙。
+请仅对已核实且允许封禁的来源 IP 执行这些命令。要下线探针或切回 dry-run 并移除既有规则时，先在实封模式运行 `cleanup`。任何 dry-run 巡检都不会修改防火墙。
 
 ## 接入告警
 
@@ -70,11 +70,11 @@ sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 
 ## 多机只读看板
 
-运行 `vpsguard init --mode hub --config hub.json` 生成独立的读、写令牌和权限为 0600 的配置文件。启动 `vpsguard hub --config hub.json`，打开 `http://127.0.0.1:18990`，在看板输入读令牌。每台探针配置 `hub.url` 和 `hub.write_token`。远程访问请使用受信 HTTPS 反向代理或专用隧道。本地反向代理可继续用默认回环监听。
+运行 `vpsguard init --mode hub --config hub.json` 生成独立读写令牌和权限为 0600 的配置。启动 `vpsguard hub --config hub.json` 后，打开配置中指定的本机 Hub 地址。看板默认中文，支持切换英文；主题默认跟随主机深浅色设置，也可固定为浅色或深色。可用已配置账号密码或只读令牌登录，登录后使用严格策略的 HttpOnly 会话 Cookie；本地存储仅保存语言和主题偏好，不保存密码、令牌或会话标识。每台探针配置 `hub.url` 和 `hub.write_token`。远程访问请使用可信 HTTPS 反向代理或专用隧道；使用本地代理时保持默认回环监听。
 
 需要限制单个节点的上报权限时，在 Hub 的 `hub.node_tokens` 中按节点 `node_id` 配置各自独立的密钥。探针把分配给自己的密钥填到本机 `hub.write_token`。映射非空时 Hub 仅接受节点令牌，冒用其他节点上报返回 HTTP 403。映射为空时继续使用共享写令牌。未配置通知通道时，节点掉线记录仍可在看板告警流水中查看。可用 `doctor` 检查含凭据配置的文件权限。
 
-用 [hub systemd 单元](deploy/vpsguard-hub.service) 时，配置放在 `/etc/vpsguard/hub.json`，把 `state_dir` 设为 `/var/lib/vpsguard-hub`，与探针分开。接口、规则和运行限制见[现行规格](docs/CURRENT.md)。
+用 [Hub systemd 单元](deploy/vpsguard-hub.service) 时，配置放在 `/etc/vpsguard/hub.json`，将 `state_dir` 设为 `/var/lib/vpsguard-hub`，与探针分开。接口包括 `/api/v1/session`、`/api/v1/login`、`/api/v1/logout`、`/api/v1/overview`、`/api/v1/audit`、`/api/v1/settings/retention` 及 `/api/v1/settings/retention/cleanup`；所有写操作使用 `X-VPSGuard-Action: 1`。安全与入侵审计日志受底层只读策略保护，超过单文件阈值后 gzip 归档；达到总量上限时不删除既有安全日志。普通审计日志可配置保留天数、体积和清理周期。账号通过 `hub.ui_users` 配置，密码用 `vpsguard hash-password --stdin` 生成 PBKDF2-SHA256 哈希；`hub.session_ttl` 设置会话时长，`hub.trust_proxy` 仅在代理可信且边界明确时启用。详细 Schema 和限制见[现行规格](docs/CURRENT.md)。
 
 ## 本地验证和构建
 

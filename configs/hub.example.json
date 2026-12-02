@@ -2,14 +2,14 @@
   "node_id": "hub-1",
   "state_dir": ".vpsguard",
   "hub": {
-    "listen": "127.0.0.1:18990",
+    "listen": "localhost:18990",
     "read_token": "",
     "write_token": "",
     "node_tokens": {},
     "offline_after": "1m",
     "session_ttl": "168h",
     "trust_proxy": false,
-    "retention": {"normal_days": 30, "normal_max_mb": 20, "cleanup_interval": "1h", "keep_security_forever": true, "security_days": 365}
+    "retention": {"normal_days": 30, "normal_max_mb": 20, "cleanup_interval": "1h", "keep_security_forever": true, "security_days": 365, "security_rotate_mb": 20, "security_max_total_mb": 200}
   },
   "notifications": []
 }

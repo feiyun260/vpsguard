@@ -250,14 +250,14 @@ func (h *Hub) audit(w http.ResponseWriter, r *http.Request) {
 	var rows []auditEntry
 	if level != "normal" {
 		for _, e := range readAudit(h.auditPath("security")) {
-			if e.Level == "security" {
+			if e.Level == "security" || level == "all" {
 				rows = append(rows, e)
 			}
 		}
 	}
 	if level != "security" {
 		for _, e := range readAudit(h.auditPath("normal")) {
-			if e.Level == "normal" {
+			if e.Level == "normal" || level == "all" {
 				rows = append(rows, e)
 			}
 		}

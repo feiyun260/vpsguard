@@ -102,6 +102,10 @@ type loginRequest struct {
 }
 
 func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(origin, r.Host) {
+		http.Error(w, "origin mismatch", http.StatusForbidden)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var v loginRequest
 	d := json.NewDecoder(r.Body)

@@ -64,12 +64,6 @@ func TestHubAuthorizationAggregationAndLimits(t *testing.T) {
 		len(got.Nodes[0].Bans) != 1 || !got.Nodes[0].Online || got.Events[0].NodeID != "node-1" {
 		t.Fatalf("overview: %+v %v", got, err)
 	}
-	w = request("GET", "/", "", nil, 200)
-	if !strings.Contains(w.Body.String(), "Read token") || w.Header().Get("Content-Security-Policy") == "" {
-		t.Fatal("missing embedded dashboard or content security policy")
-	}
-	request("GET", "/app.js", "", nil, 200)
-	request("GET", "/style.css", "", nil, 200)
 
 	reopened, err := Open(cfg)
 	if err != nil {
@@ -103,6 +97,34 @@ func TestHubAuthorizationAggregationAndLimits(t *testing.T) {
 	}
 	if events, err := reopened.offlineEvents(later.Add(time.Minute)); err != nil || len(events) != 1 {
 		t.Fatalf("heartbeat did not clear persisted offline state: %v %v", events, err)
+	}
+}
+
+func TestUIServingAndCSP(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+	for _, tc := range []struct{ path, mime, content string }{
+		{"/", "text/html", `id="password-form"`},
+		{"/app.js", "javascript", "/api/v1/session"},
+		{"/style.css", "text/css", "prefers-color-scheme: dark"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
+			if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), tc.mime) || !strings.Contains(w.Body.String(), tc.content) {
+				t.Fatalf("unexpected asset response: %d %v", w.Code, w.Header())
+			}
+			if w.Header().Get("Content-Security-Policy") != csp || w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("unexpected asset security headers: %v", w.Header())
+			}
+		})
 	}
 }
 

@@ -20,9 +20,9 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 ## 命令与默认值
 
-- `hash-password [--stdin]` 使用 PBKDF2-SHA256 生成密码哈希；明文不得作为参数传递。
-- Hub 支持可选 `ui_users`、会话 TTL、可信代理开关与保留策略；`GET /api/v1/session`、`POST /api/v1/login`、`POST /api/v1/logout` 提供账号/令牌登录及会话 Cookie。
-- 审计分级模型与审计日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。
+- `hash-password [--stdin]` 从标准输入读取密码，以 PBKDF2-SHA256 生成哈希；明文不得作为参数传递。Hub 用户配置位于 `hub.ui_users`，哈希验证、会话时长 `hub.session_ttl` 与可信代理选项 `hub.trust_proxy` 均在本机配置中管理。代理地址仅在可信代理边界明确时读取。
+- `GET /api/v1/session` 返回 `authenticated`、`username`、`auth_method`、`password_login_enabled` 与 `version`；`POST /api/v1/login` 接收 `{username,password,remember}` 或 `{token,remember}` 并签发 `vpsguard_session` HttpOnly、SameSite=Strict Cookie；`POST /api/v1/logout` 需 `X-VPSGuard-Action: 1` 并返回 204。读接口允许 Cookie 会话或单一读令牌 Bearer。UI 仅将 `vpsguard_theme` 和 `vpsguard_lang` 保存在 `localStorage`，不存密码、令牌或会话 ID。
+- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页和分页签看台，静态资源内嵌且无 CDN。
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
@@ -42,19 +42,31 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 - 首次发现的日志从 EOF 开始，之后按设备号、inode、offset 处理追加；替换时先在同一预算内读完设备号和 inode 相符的 `.1` 旧文件尾部，然后从新文件头读取。若无匹配的未压缩 `.1`，从新文件头读取。观测到同 inode 文件变短时从头读取。默认每轮合计读 512 KiB，单行上限 32 KiB。Nginx combined 前缀的首列必须是可信客户端地址。Web 行以日志时间做新鲜度检查，阈值以探针消费时间计入窗口。OpenSSH 使用可读文本日志。
 - Web 根目录只读扫描改动窗口内的脚本（默认 10 分钟）。跳过目录 `runtime`、`vendor`、`.git`、`node_modules`、`cache` 和符号链接。每根目录每轮最多检查 50,000 个条目，读取单个文件前 64 KiB。规则是启发式，应用发布时可能产生告警。
-- 封禁 IP 经 `netip.ParseAddr` 校验后以参数方式传给系统命令。自动和手动入口共享回环、私网、链路本地、运营商级 NAT（`100.64.0.0/10`）、`192.0.0.0/24`、`240.0.0.0/4`、静态 IP/CIDR、`SSH_CONNECTION`、`SSH_CLIENT` 和活跃会话豁免。实封前读取 `ss`，失败时保守豁免 proc TCP 表中的活动对端。无法读取时拒绝实封。SSH 会话快照与防火墙命令之间存在系统级时间差。
+- 封禁 IP 经 `netip.ParseAddr` 校验后以参数方式传给系统命令。自动和手动入口共享回环、私网、链路本地、运营商级 NAT、IETF 保留网络、受限广播网段、静态 IP/CIDR、`SSH_CONNECTION`、`SSH_CLIENT` 和活跃会话豁免。实封前读取 `ss`，失败时保守豁免 proc TCP 表中的活动对端。无法读取时拒绝实封。SSH 会话快照与防火墙命令之间存在系统级时间差。
 - 默认 TTL 1 小时。1 小时内达到 50 次实封尝试，或活跃封禁记录达到 512 条时，暂停新增封禁并记录一次 P0 `BAN_FUSE`。写入回滚记录后才调用后端。到期或出现豁免时，运行中的 agent 尝试解封，失败留记录重试。模拟记录可出现在告警，永不成为活跃规则。回滚针对登记过的规则，UFW 需避免同时外部改规则，iptables 保留专用空链及跳转。规则到期依赖 agent 持续运行。firewalld 后端依赖 rich rule 的 `priority="-100"`，需要上游 0.7.0 或已回移植该功能的发行版。探针对全部活跃 zone 下发并查验运行时规则。如果没有活跃 zone，则使用默认 zone。agent 对本次主机启动内的未过期规则补齐重载漂移，补齐前重新核实活跃 SSH。主机重启不恢复上一轮启动的 firewalld 封禁。iptables 的专用跳转若被放在 INPUT 的 ACCEPT 之后，将在下发时移到链首。
 - 单轮最多 128 条告警，持久历史保留最近 512 条。按规则与 IP 去重，无源 IP 的文件和密钥事件区分各变动对象。检测规则、事件正文和命令均不得含实际业务域名、服务器 IP 或凭据。
 
 ## Hub HTTP
 
-默认监听 `127.0.0.1:18990`，上报与查询使用各自的 Bearer 令牌。可配置 `hub.node_tokens`，将独立令牌绑定到 `node_id`。映射非空时仅接受节点令牌，匹配的令牌上报其他节点时返回 403。映射为空时使用共享 `hub.write_token`。探针将选定的写令牌配置为本机 `hub.write_token`。Body 上限 1 MiB，单 hub 64 个节点，默认 1 分钟无心跳判为离线。状态文件保留最新心跳和 512 条近期事件。掉线转换写入 `NODE_OFFLINE`，重启保留离线通知标记，收到新心跳后清除标记。
+默认监听 `localhost:18990`，上报与查询使用各自的 Bearer 令牌。可配置 `hub.node_tokens`，将独立令牌绑定到 `node_id`。映射非空时仅接受节点令牌，匹配的令牌上报其他节点时返回 403。映射为空时使用共享 `hub.write_token`。探针将选定的写令牌配置为本机 `hub.write_token`。Body 上限 1 MiB，单 hub 64 个节点，默认 1 分钟无心跳判为离线。状态文件保留最新心跳和 512 条近期事件。认证采用 PBKDF2-SHA256 密码哈希，登录按来源 IP 与用户名分别限速，成功登录写审计。掉线转换写入 `NODE_OFFLINE`，重启保留离线通知标记，收到新心跳后清除标记。
 
 | 方法与路径 | 访问 | 内容 |
 | --- | --- | --- |
 | POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, bans}`，bans 是该节点的最新实封快照，成功返回 204 |
 | POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条，成功返回 204 |
-| GET `/api/v1/overview` | 读令牌 | `{nodes, events}`，节点含 `online`、`last_seen` 和最后一次上报的 `bans` |
-| GET `/` | 公开静态页面 | 内置界面只读取查询 API，令牌不写浏览器存储，无外链 |
+| GET `/api/v1/session` | 公开 | 返回当前会话状态、密码登录是否启用及 Hub 版本 |
+| POST `/api/v1/login` | 登录凭据 | 密码账号或只读令牌登录，成功时设置 HttpOnly、SameSite=Strict Cookie；失败 5 次触发 15 分钟 IP/用户锁定并返回 429 与 `Retry-After` |
+| POST `/api/v1/logout` | Cookie 会话 | 需要 `X-VPSGuard-Action: 1`；清除会话并返回 204 |
+| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events}`，节点含 `online`、`last_seen` 和最近一次上报的 `bans` |
+| GET `/api/v1/audit?level=all\|normal\|security&limit=200` | Cookie 会话或读令牌 Bearer | 活动审计条目 `{entries,stats}`；最多 1000 条。统计含活动安全/普通日志、gzip 归档及安全事件文件 |
+| GET `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer | 返回 `{policy,stats,last_cleanup_at,last_cleanup_removed,last_cleanup_freed_bytes}` |
+| PUT `/api/v1/settings/retention` | Cookie 会话 + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |
+| POST `/api/v1/settings/retention/cleanup` | Cookie 会话 + `X-VPSGuard-Action: 1` | 立即只清理普通审计日志与过期普通事件；返回 `{removed,freed_bytes}` |
+| GET `/`、`/app.js`、`/style.css` | 公开静态页面 | embed.FS 同源资源。CSP 为 `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`；无外链。仅语言和主题使用浏览器本地存储。
 
 发布门禁使用 `gofmt -l .`、`go vet ./...`、`go test -race -v ./...`、Linux amd64/arm64 静态交叉编译。实封后端需在隔离 Linux 上检查系统规则与回滚，再进入发布验收。
+
+
+### Hub 安全日志与清理
+
+默认安全日志策略为只读 `keep_security_forever: true`；后台 PUT 不能变更 `security_days`、`security_rotate_mb`、`security_max_total_mb` 或关闭永久保护。超过单文件阈值后将活动安全审计或事件文件压缩到 `archives/*.jsonl.gz` 并清空活动文件。归档不会被普通清理删除。所有安全文件及归档计入总量上限；达到上限后保留既有记录并拒绝新安全日志写入，不会为了腾空间删旧文件。普通审计支持按 `normal_days` 与 `normal_max_mb` 清理，`cleanup_interval` 有效范围为 5 分钟至 168 小时。安全日志防护说明在看板始终可见。
