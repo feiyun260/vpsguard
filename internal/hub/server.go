@@ -57,7 +57,12 @@ type Hub struct {
 	mu             sync.Mutex
 	state          data
 	authMu         sync.Mutex
-	failures       map[string][]time.Time
+	ipRate         map[string]*rateEntry
+	userRate       map[string]*rateEntry
+	sessionMu      sync.Mutex
+	logMu          sync.Mutex
+	overviewDedup  map[string]time.Time
+	securityDedup  map[string]time.Time
 	policyMu       sync.RWMutex
 	policy         config.RetentionPolicy
 	lastCleanup    time.Time
@@ -83,7 +88,10 @@ func Open(cfg config.Config) (*Hub, error) {
 	if h.state.OfflineSent == nil {
 		h.state.OfflineSent = make(map[string]bool)
 	}
-	h.failures = make(map[string][]time.Time)
+	h.ipRate = make(map[string]*rateEntry)
+	h.userRate = make(map[string]*rateEntry)
+	h.overviewDedup = make(map[string]time.Time)
+	h.securityDedup = make(map[string]time.Time)
 	h.policy = defaultRetention()
 	if b, err := os.ReadFile(filepath.Join(cfg.StateDir, "retention.json")); err == nil {
 		if json.Unmarshal(b, &h.policy) != nil || validatePolicy(h.policy) != nil {
@@ -281,16 +289,17 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		event.NodeID = batch.NodeID
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	old := h.state.Events
 	h.appendEvents(batch.Events)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
+		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
 	}
+	h.mu.Unlock()
 	for _, event := range batch.Events {
-		if event.Severity == model.P0 || slices.Contains([]string{"SQLI", "RCE", "WEBSHELL_DROP", "SSH_PASSWORD_LOGIN", "SSH_UNKNOWN_KEY", "SSH_KEY_ADDED", "BAN_FUSE"}, event.Rule) {
+		if isSecurityEvent(event) {
 			h.appendSecurityEvent(event)
 		}
 	}
@@ -335,12 +344,17 @@ func (h *Hub) overviewAuth(w http.ResponseWriter, r *http.Request) {
 			unauthorized(w)
 			return
 		}
-	} else if _, _, ok := h.session(r); !ok {
-		unauthorized(w)
-		return
-	}
-	if user, _, ok := h.session(r); ok {
-		h.appendAudit("normal", "OVERVIEW_VIEW", user, clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
+	} else {
+		user, method, ok := h.session(r)
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		actor := user
+		if actor == "" && method == "token" {
+			actor = "read_token"
+		}
+		h.appendAudit("normal", "OVERVIEW_VIEW", actor, clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
 	}
 	h.overview(w, r)
 }

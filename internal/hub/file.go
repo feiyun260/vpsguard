@@ -7,10 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"vpsguard/internal/model"
+	"vpsguard/internal/store"
 )
 
 func atomicAuditWrite(dir, path string, b []byte) error {
@@ -34,11 +34,17 @@ func atomicAuditWrite(dir, path string, b []byte) error {
 	return e
 }
 func (h *Hub) appendSecurityEvent(event model.Event) {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	lock, err := store.Lock(h.cfg.StateDir, "audit")
+	if err != nil {
+		logError(err)
+		return
+	}
+	defer func() { lock.Close() }()
 	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
 	key := event.NodeID + "\x00" + event.Rule + "\x00" + event.TargetIP
 	now := time.Now()
-	securityDedup.Lock()
-	defer securityDedup.Unlock()
 	h.policyMu.RLock()
 	capBytes := int64(h.policy.SecurityMaxTotalMB) * 1024 * 1024
 	h.policyMu.RUnlock()
@@ -47,19 +53,32 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 		logError(e)
 		return
 	}
-	if total, _ := h.securityBytes(); total+int64(len(b))+1 > capBytes {
+	if total, _, err := h.securityBytes(); err != nil {
+		logError(err)
+		return
+	} else if total+int64(len(b))+1 > capBytes {
 		logError(fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached"))
 		return
 	}
-	for k, t := range securityDedup.m {
+	for k, t := range h.securityDedup {
 		if now.Sub(t) >= time.Minute {
-			delete(securityDedup.m, k)
+			delete(h.securityDedup, k)
 		}
 	}
-	if t, ok := securityDedup.m[key]; ok && now.Sub(t) < time.Minute {
+	if t, ok := h.securityDedup[key]; ok && now.Sub(t) < time.Minute {
 		return
 	}
-	securityDedup.m[key] = now
+	if len(h.securityDedup) >= 4096 {
+		var oldest string
+		var at time.Time
+		for k, t := range h.securityDedup {
+			if oldest == "" || t.Before(at) {
+				oldest, at = k, t
+			}
+		}
+		delete(h.securityDedup, oldest)
+	}
+	h.securityDedup[key] = now
 	b = append(b, '\n')
 	f, e := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if e != nil {
@@ -74,15 +93,21 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 		logError(e)
 		return
 	}
-	h.rotateSecurity(p, "security_events")
+	h.rotateSecurityLocked(p, "security_events")
 }
 
-var securityDedup = struct {
-	sync.Mutex
-	m map[string]time.Time
-}{m: make(map[string]time.Time)}
-
 func (h *Hub) rotateSecurity(path, name string) {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	lock, err := store.Lock(h.cfg.StateDir, "audit")
+	if err != nil {
+		logError(err)
+		return
+	}
+	defer lock.Close()
+	h.rotateSecurityLocked(path, name)
+}
+func (h *Hub) rotateSecurityLocked(path, name string) {
 	h.policyMu.RLock()
 	p := h.policy
 	h.policyMu.RUnlock()
@@ -97,15 +122,21 @@ func (h *Hub) rotateSecurity(path, name string) {
 			logError(e)
 			return
 		}
+		stagePath := filepath.Join(h.cfg.StateDir, fmt.Sprintf(".%s-%s.stage", name, time.Now().UTC().Format("20060102T150405.000000000Z")))
+		if e = os.Rename(path, stagePath); e != nil {
+			logError(e)
+			return
+		}
 		target := filepath.Join(archiveDir, fmt.Sprintf("%s-%s.jsonl.gz", name, time.Now().UTC().Format("20060102T150405.000000000Z")))
 		tmp, e := os.CreateTemp(archiveDir, "rotate-*")
 		if e != nil {
+			_ = os.Rename(stagePath, path)
 			logError(e)
 			return
 		}
 		_ = tmp.Chmod(0600)
 		gz := gzip.NewWriter(tmp)
-		src, e := os.Open(path)
+		src, e := os.Open(stagePath)
 		if e == nil {
 			_, e = io.Copy(gz, src)
 			_ = src.Close()
@@ -113,37 +144,48 @@ func (h *Hub) rotateSecurity(path, name string) {
 		if ce := gz.Close(); e == nil {
 			e = ce
 		}
+		if e == nil {
+			e = tmp.Sync()
+		}
 		if ce := tmp.Close(); e == nil {
 			e = ce
 		}
 		if e == nil {
 			e = os.Rename(tmp.Name(), target)
 		}
-		if e == nil {
-			e = os.WriteFile(path, nil, 0600)
-		}
 		if e != nil {
+			_ = os.Remove(tmp.Name())
+			_ = os.Rename(stagePath, path)
+			logError(e)
+			return
+		}
+		if e = os.Remove(stagePath); e != nil {
 			logError(e)
 		}
-		_ = os.Remove(tmp.Name())
 	}
 	// A cap warning is emitted on the next append attempt; existing archives are never pruned.
 }
-func (h *Hub) securityBytes() (int64, int) {
+func (h *Hub) securityBytes() (int64, int, error) {
 	var total int64
 	count := 0
 	for _, name := range []string{"audit_security.jsonl", "security_events.jsonl"} {
 		if s, e := os.Stat(filepath.Join(h.cfg.StateDir, name)); e == nil {
 			total += s.Size()
+		} else if !os.IsNotExist(e) {
+			return total, count, e
 		}
 	}
-	files, _ := filepath.Glob(filepath.Join(h.cfg.StateDir, "archives", "*.jsonl.gz"))
+	files, err := filepath.Glob(filepath.Join(h.cfg.StateDir, "archives", "*.jsonl.gz"))
+	if err != nil {
+		return total, count, err
+	}
 	for _, f := range files {
 		if s, e := os.Stat(f); e == nil {
 			total += s.Size()
 			count++
+		} else if !os.IsNotExist(e) {
+			return total, count, e
 		}
 	}
-	return total, count
+	return total, count, nil
 }
-func (h *Hub) trimEventFile(_ time.Time) (int, int64) { return 0, 0 }

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"vpsguard/internal/store"
 )
 
 func sanitizeCLI(s string) string {
@@ -20,6 +22,11 @@ func appendCLIAudit(dir string, entry map[string]any) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	lock, err := store.Lock(dir, "audit")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	f, err := os.OpenFile(filepath.Join(dir, "audit_security.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err

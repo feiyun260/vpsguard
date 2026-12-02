@@ -37,7 +37,7 @@
           <label class="check"><input type="checkbox" id="password-remember" checked><span data-t="remember">记住登录状态（7 天）</span></label>
           <button type="submit" class="primary" data-t="submitLogin">登录</button>
         </form>
-        <details id="token-details" hidden><summary data-t="tokenLogin">使用只读令牌登录</summary>
+        <details id="token-details"><summary data-t="tokenLogin">使用只读令牌登录</summary>
           <form id="token-form" method="post" action="/api/v1/login">
             <label class="field"><span data-t="token">只读令牌</span><input id="token" type="password" autocomplete="off" spellcheck="false" required></label>
             <label class="check"><input type="checkbox" id="token-remember" checked><span data-t="remember">记住登录状态（7 天）</span></label>

@@ -157,3 +157,96 @@ func TestRetentionImmutableAndCleanupPreservesSecurity(t *testing.T) {
 		t.Fatalf("want 403 got %d", w.Code)
 	}
 }
+
+func TestRetentionZeroCleanupAndRealActor(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	// GET before any cleanup returns null last_cleanup_at and JSON Content-Type.
+	req := httptest.NewRequest("GET", "/api/v1/settings/retention", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("getRetention status=%d ct=%q", w.Code, w.Header().Get("Content-Type"))
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got["last_cleanup_at"] != nil {
+		t.Fatalf("expected null last_cleanup_at before first cleanup, got %v (body=%s)", got["last_cleanup_at"], w.Body.String())
+	}
+	// PUT retention with Bearer token records actor="read_token".
+	put := httptest.NewRequest("PUT", "/api/v1/settings/retention", strings.NewReader(`{"normal_days":14}`))
+	put.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+	put.Header.Set("X-VPSGuard-Action", "1")
+	pw := httptest.NewRecorder()
+	handler.ServeHTTP(pw, put)
+	if pw.Code != 200 {
+		t.Fatalf("putRetention status=%d body=%s", pw.Code, pw.Body.String())
+	}
+	rows := readAudit(h.auditPath("security"))
+	if len(rows) == 0 || rows[len(rows)-1].Actor != "read_token" || rows[len(rows)-1].Action != "RETENTION_UPDATED" {
+		t.Fatalf("expected real actor read_token in RETENTION_UPDATED, got %+v", rows)
+	}
+}
+
+func TestConcurrentSecurityLogCapAndCleanup(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.policy.SecurityRotateMB = 1
+	h.policy.SecurityMaxTotalMB = 10
+	done := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		go func(id int) {
+			for j := 0; j < 25; j++ {
+				h.appendAudit("normal", "LOGIN_SUCCESS", fmt.Sprintf("u%d", id), "192.0.2.1", "success", "ok")
+				h.appendAudit("security", "LOGIN_LOCKED", fmt.Sprintf("u%d", id), "192.0.2.1", "locked", "cap test")
+				h.appendSecurityEvent(model.Event{At: time.Now(), NodeID: fmt.Sprintf("n%d", id), Rule: "SQLI", Severity: model.P0, TargetIP: fmt.Sprintf("198.51.100.%d", j+1), Message: "test"})
+				if j%5 == 0 {
+					h.clean(time.Now())
+				}
+			}
+			done <- struct{}{}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		<-done
+	}
+	total, _, err := h.securityBytes()
+	if err != nil || total == 0 {
+		t.Fatalf("securityBytes=%d err=%v", total, err)
+	}
+}
+
+func TestCleanRollbackOnWriteFailure(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-60 * 24 * time.Hour)
+	h.state.Events = []model.Event{
+		{At: oldTime, NodeID: "n1", Rule: "SCAN_404", Severity: model.P2, Message: "old normal"},
+		{At: oldTime, NodeID: "n1", Rule: "SQLI", Severity: model.P0, Message: "old security"},
+	}
+	// Point h.path at a nonexistent subdirectory to force store.Write error.
+	h.path = filepath.Join(cfg.StateDir, "missing-dir", "hub.json")
+	h.clean(time.Now())
+	if len(h.state.Events) != 2 || h.state.Events[0].Rule != "SCAN_404" || h.state.Events[1].Rule != "SQLI" {
+		t.Fatalf("expected intact rollback of events on write failure, got %+v", h.state.Events)
+	}
+}

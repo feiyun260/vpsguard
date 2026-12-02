@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,11 +74,33 @@ func (h *Hub) getRetention(w http.ResponseWriter, r *http.Request) {
 	h.policyMu.RLock()
 	p, at, rm, fb := h.policy, h.lastCleanup, h.cleanupRemoved, h.cleanupFreed
 	h.policyMu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
 	stats := h.auditStats()
 	if st, e := os.Stat(filepath.Join(h.cfg.StateDir, "hub.json")); e == nil {
 		stats["hub_bytes"] = st.Size()
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"policy": p, "stats": stats, "last_cleanup_at": at, "last_cleanup_removed": rm, "last_cleanup_freed_bytes": fb})
+	var last any
+	if !at.IsZero() {
+		last = at
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"policy": p, "stats": stats, "last_cleanup_at": last, "last_cleanup_removed": rm, "last_cleanup_freed_bytes": fb})
+}
+func retentionActor(h *Hub, r *http.Request) string {
+	if user, method, ok := h.session(r); ok {
+		if user != "" {
+			return user
+		}
+		if method == "token" {
+			return "read_token"
+		}
+	}
+	if got, ok := authorizationDigest(r); ok {
+		want := sha256.Sum256([]byte("Bearer " + h.cfg.Hub.ReadToken))
+		if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+			return "read_token"
+		}
+	}
+	return "unknown"
 }
 func (h *Hub) putRetention(w http.ResponseWriter, r *http.Request) {
 	if !actionAllowed(w, r) {
@@ -136,7 +160,7 @@ func (h *Hub) putRetention(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 	}
-	h.appendAudit("security", "RETENTION_UPDATED", "user", clientIP(r, h.cfg.Hub.TrustProxy), "success", fmt.Sprintf("normal_days %d -> %d; normal_max_mb %d -> %d; cleanup_interval %s -> %s", before.NormalDays, after.NormalDays, before.NormalMaxMB, after.NormalMaxMB, before.CleanupInterval, after.CleanupInterval))
+	h.appendAudit("security", "RETENTION_UPDATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", fmt.Sprintf("normal_days %d -> %d; normal_max_mb %d -> %d; cleanup_interval %s -> %s", before.NormalDays, after.NormalDays, before.NormalMaxMB, after.NormalMaxMB, before.CleanupInterval, after.CleanupInterval))
 	h.getRetention(w, r)
 }
 func (h *Hub) manualCleanup(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +168,8 @@ func (h *Hub) manualCleanup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, b := h.clean(time.Now())
-	h.appendAudit("security", "MANUAL_CLEANUP", "user", clientIP(r, h.cfg.Hub.TrustProxy), "success", "cleanup completed")
+	w.Header().Set("Content-Type", "application/json")
+	h.appendAudit("security", "MANUAL_CLEANUP", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", "cleanup completed")
 	_ = json.NewEncoder(w).Encode(map[string]any{"removed": n, "freed_bytes": b})
 }
 func (h *Hub) cleanupDuration() time.Duration {
@@ -152,27 +177,48 @@ func (h *Hub) cleanupDuration() time.Duration {
 	defer h.policyMu.RUnlock()
 	return config.Duration(h.policy.CleanupInterval)
 }
+func isSecurityEvent(x model.Event) bool {
+	return x.Severity == model.P0 || x.Rule == "SQLI" || x.Rule == "RCE" || x.Rule == "WEBSHELL_DROP" || x.Rule == "SSH_PASSWORD_LOGIN" || x.Rule == "SSH_UNKNOWN_KEY" || x.Rule == "SSH_KEY_ADDED" || x.Rule == "BAN_FUSE"
+}
 func (h *Hub) clean(now time.Time) (int, int64) {
 	h.policyMu.RLock()
 	p := h.policy
 	h.policyMu.RUnlock()
-	n, b, e := h.trimAudit("normal", now.Add(-time.Duration(p.NormalDays)*24*time.Hour), int64(p.NormalMaxMB)*1024*1024)
-	if e != nil {
-		logError(e)
+	cutoff := now.Add(-time.Duration(p.NormalDays) * 24 * time.Hour)
+	var n int
+	var b int64
+	h.logMu.Lock()
+	lock, lockErr := store.Lock(h.cfg.StateDir, "audit")
+	if lockErr != nil {
+		logError(lockErr)
+	} else {
+		var e error
+		n, b, e = h.trimAudit("normal", cutoff, int64(p.NormalMaxMB)*1024*1024)
+		if e != nil {
+			logError(e)
+		}
+		lock.Close()
 	}
+	h.logMu.Unlock()
 	h.mu.Lock()
 	old := h.state.Events
-	out := h.state.Events[:0]
+	out := make([]model.Event, 0, len(old))
+	removedEvents := 0
 	for _, x := range old {
-		if x.Severity != model.P0 && x.At.Before(now.Add(-time.Duration(p.NormalDays)*24*time.Hour)) {
-			n++
+		if !isSecurityEvent(x) && x.At.Before(cutoff) {
+			removedEvents++
 		} else {
 			out = append(out, x)
 		}
 	}
-	h.state.Events = out
-	if e := store.Write(h.path, h.state); e != nil {
-		logError(e)
+	if removedEvents > 0 {
+		h.state.Events = out
+		if e := store.Write(h.path, h.state); e != nil {
+			logError(e)
+			h.state.Events = old
+		} else {
+			n += removedEvents
+		}
 	}
 	h.mu.Unlock()
 	h.policyMu.Lock()

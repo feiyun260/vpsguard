@@ -10,9 +10,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
+
+	"vpsguard/internal/store"
 )
 
 type auditEntry struct {
@@ -25,18 +26,11 @@ type auditEntry struct {
 	Detail   string    `json:"detail"`
 }
 
-var auditMu sync.Mutex
-
 func logError(err error) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
 }
-
-var overviewDedup = struct {
-	sync.Mutex
-	m map[string]time.Time
-}{m: make(map[string]time.Time)}
 
 func (h *Hub) auditPath(level string) string {
 	n := "audit_normal.jsonl"
@@ -60,40 +54,52 @@ func sanitizeAudit(s string, max int) string {
 }
 func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 	e := auditEntry{time.Now().UTC(), level, sanitizeAudit(action, 64), sanitizeAudit(actor, 64), sanitizeAudit(ip, 64), sanitizeAudit(result, 64), sanitizeAudit(detail, 256)}
-	auditMu.Lock()
-	defer auditMu.Unlock()
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	lock, lockErr := store.Lock(h.cfg.StateDir, "audit")
+	if lockErr != nil {
+		logError(lockErr)
+		return
+	}
+	defer lock.Close()
 	if level == "normal" && action == "OVERVIEW_VIEW" {
 		k := e.Actor + "\x00" + e.SourceIP
 		now := time.Now()
-		overviewDedup.Lock()
-		for x, t := range overviewDedup.m {
+		for x, t := range h.overviewDedup {
 			if now.Sub(t) >= 10*time.Minute {
-				delete(overviewDedup.m, x)
+				delete(h.overviewDedup, x)
 			}
 		}
-		if t, ok := overviewDedup.m[k]; ok && now.Sub(t) < 10*time.Minute {
-			overviewDedup.Unlock()
+		if t, ok := h.overviewDedup[k]; ok && now.Sub(t) < 10*time.Minute {
 			return
 		}
-		if len(overviewDedup.m) >= 1024 {
+		if len(h.overviewDedup) >= 1024 {
 			var oldest string
 			var at time.Time
-			for x, t := range overviewDedup.m {
+			for x, t := range h.overviewDedup {
 				if oldest == "" || t.Before(at) {
 					oldest, at = x, t
 				}
 			}
-			delete(overviewDedup.m, oldest)
+			delete(h.overviewDedup, oldest)
 		}
-		overviewDedup.m[k] = now
-		overviewDedup.Unlock()
+		h.overviewDedup[k] = now
 	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		logError(fmt.Errorf("marshal audit: %w", err))
+		return
+	}
+	b = append(b, '\n')
 	p := h.auditPath(level)
 	if level == "security" {
 		h.policyMu.RLock()
 		cap := int64(h.policy.SecurityMaxTotalMB) * 1024 * 1024
 		h.policyMu.RUnlock()
-		if total, _ := h.securityBytes(); total+256 > cap {
+		if total, _, err := h.securityBytes(); err != nil {
+			logError(err)
+			return
+		} else if total+int64(len(b)) > cap {
 			logError(fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached"))
 			return
 		}
@@ -103,7 +109,7 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 		logError(fmt.Errorf("append audit: %w", err))
 		return
 	}
-	err = json.NewEncoder(f).Encode(e)
+	_, err = f.Write(b)
 	if ce := f.Close(); err == nil {
 		err = ce
 	}
@@ -111,7 +117,9 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 		logError(fmt.Errorf("write audit: %w", err))
 		return
 	}
-	if level == "normal" {
+	if level == "security" {
+		h.rotateSecurityLocked(p, "audit_security")
+	} else if level == "normal" {
 		h.policyMu.RLock()
 		cap := int64(h.policy.NormalMaxMB) * 1024 * 1024
 		h.policyMu.RUnlock()
@@ -204,6 +212,11 @@ func (h *Hub) trimAudit(level string, before time.Time, maxBytes int64) (int, in
 	return removed, freed, nil
 }
 func (h *Hub) auditStats() map[string]int64 {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	return h.auditStatsLocked()
+}
+func (h *Hub) auditStatsLocked() map[string]int64 {
 	stats := map[string]int64{}
 	for _, level := range []string{"security", "normal"} {
 		p := h.auditPath(level)
@@ -247,6 +260,7 @@ func (h *Hub) audit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.logMu.Lock()
 	var rows []auditEntry
 	if level != "normal" {
 		for _, e := range readAudit(h.auditPath("security")) {
@@ -262,10 +276,12 @@ func (h *Hub) audit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	stats := h.auditStatsLocked()
+	h.logMu.Unlock()
 	sort.Slice(rows, func(i, j int) bool { return rows[i].At.After(rows[j].At) })
 	if len(rows) > limit {
 		rows = rows[:limit]
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"entries": rows, "stats": h.auditStats()})
+	_ = json.NewEncoder(w).Encode(map[string]any{"entries": rows, "stats": stats})
 }

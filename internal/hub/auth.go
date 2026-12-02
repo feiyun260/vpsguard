@@ -18,6 +18,12 @@ import (
 	"time"
 )
 
+type rateEntry struct {
+	failures    []time.Time
+	lockedUntil time.Time
+	lastSeen    time.Time
+}
+
 type sessionRecord struct {
 	Username string    `json:"username"`
 	Method   string    `json:"method"`
@@ -71,6 +77,8 @@ func (h *Hub) session(r *http.Request) (string, string, bool) {
 		return "", "", false
 	}
 	sum := sha256.Sum256([]byte(c.Value))
+	h.sessionMu.Lock()
+	defer h.sessionMu.Unlock()
 	m, e := h.sessions()
 	if e != nil {
 		return "", "", false
@@ -115,9 +123,16 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r, h.cfg.Hub.TrustProxy)
-	ki, ku := "ip:"+ip, "user:"+v.Username
-	if retry := h.locked(ki, ku, time.Now()); retry > 0 {
-		h.loginLocked(w, r, retry)
+	auditActor := v.Username
+	if v.Token != "" {
+		auditActor = "read_token"
+	}
+	trackUser := ""
+	if v.Token == "" && h.hasConfiguredUser(v.Username) {
+		trackUser = v.Username
+	}
+	if retry := h.locked(ip, trackUser, time.Now()); retry > 0 {
+		h.loginLocked(w, r, auditActor, retry)
 		return
 	}
 	var user, method string
@@ -149,17 +164,17 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 		method = "password"
 	}
 	if !valid {
-		retry := h.loginFailure(ki, ku, time.Now())
-		h.appendAudit("normal", "LOGIN_FAIL", v.Username, ip, "failure", "authentication failed")
+		retry := h.loginFailure(ip, trackUser, time.Now())
+		h.appendAudit("normal", "LOGIN_FAIL", auditActor, ip, "failure", "authentication failed")
 		if retry > 0 {
-			h.loginLocked(w, r, retry)
+			h.loginLocked(w, r, auditActor, retry)
 			return
 		}
 		http.Error(w, "unauthorized", 401)
 		return
 	}
-	h.clearFailures(ki, ku)
-	h.appendAudit("normal", "LOGIN_SUCCESS", user, ip, "success", "authentication succeeded")
+	h.clearFailures(ip, trackUser)
+	h.appendAudit("normal", "LOGIN_SUCCESS", auditActor, ip, "success", "authentication succeeded")
 	b := make([]byte, 32)
 	if _, e := rand.Read(b); e != nil {
 		http.Error(w, "internal error", 500)
@@ -167,6 +182,8 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 	}
 	id := hex.EncodeToString(b)
 	sum := sha256.Sum256([]byte(id))
+	h.sessionMu.Lock()
+	defer h.sessionMu.Unlock()
 	m, e := h.sessions()
 	if e != nil {
 		http.Error(w, "internal error", 500)
@@ -183,9 +200,15 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 	}
 	dur, _ := time.ParseDuration(ttl)
 	m[hex.EncodeToString(sum[:])] = sessionRecord{user, method, time.Now().Add(dur)}
-	if len(m) > 128 {
-		http.Error(w, "too many sessions", 503)
-		return
+	for len(m) > 128 {
+		oldest := ""
+		var expires time.Time
+		for key, record := range m {
+			if oldest == "" || record.Expires.Before(expires) {
+				oldest, expires = key, record.Expires
+			}
+		}
+		delete(m, oldest)
 	}
 	if h.saveSessions(m) != nil {
 		http.Error(w, "internal error", 500)
@@ -203,13 +226,26 @@ func (h *Hub) logout(w http.ResponseWriter, r *http.Request) {
 	if !actionAllowed(w, r) {
 		return
 	}
+	actor := "unknown"
 	if c, e := r.Cookie("vpsguard_session"); e == nil {
 		sum := sha256.Sum256([]byte(c.Value))
-		m, _ := h.sessions()
-		delete(m, hex.EncodeToString(sum[:]))
-		_ = h.saveSessions(m)
+		key := hex.EncodeToString(sum[:])
+		h.sessionMu.Lock()
+		m, err := h.sessions()
+		if err == nil {
+			if rec, ok := m[key]; ok {
+				if rec.Username != "" {
+					actor = rec.Username
+				} else if rec.Method == "token" {
+					actor = "read_token"
+				}
+				delete(m, key)
+				_ = h.saveSessions(m)
+			}
+		}
+		h.sessionMu.Unlock()
 	}
-	h.appendAudit("normal", "LOGOUT", "session", clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
+	h.appendAudit("normal", "LOGOUT", actor, clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
 	http.SetCookie(w, &http.Cookie{Name: "vpsguard_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	w.WriteHeader(204)
 }
@@ -225,7 +261,14 @@ func clientIP(r *http.Request, trust bool) string {
 	if trust && err == nil && (remote.IsLoopback() || remote.IsPrivate()) {
 		candidate := strings.TrimSpace(r.Header.Get("X-Real-IP"))
 		if candidate == "" {
-			candidate = strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
+			xff := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+			for i := len(xff) - 1; i >= 0; i-- {
+				ip, e := netip.ParseAddr(strings.TrimSpace(xff[i]))
+				if e == nil && ip.Zone() == "" && !ip.IsLoopback() && !ip.IsPrivate() {
+					candidate = ip.String()
+					break
+				}
+			}
 		}
 		if ip, e := netip.ParseAddr(candidate); e == nil && ip.Zone() == "" {
 			host = ip.String()
@@ -233,64 +276,98 @@ func clientIP(r *http.Request, trust bool) string {
 	}
 	return sanitizeAudit(host, 64)
 }
-func (h *Hub) locked(a, b string, now time.Time) int {
-	h.authMu.Lock()
-	defer h.authMu.Unlock()
-	for k, v := range h.failures {
-		n := v[:0]
-		for _, t := range v {
-			if now.Sub(t) < 5*time.Minute {
-				n = append(n, t)
-			}
-		}
-		if len(n) == 0 {
-			delete(h.failures, k)
-		} else {
-			h.failures[k] = n
+func (h *Hub) hasConfiguredUser(username string) bool {
+	if username == "" {
+		return false
+	}
+	for _, u := range h.cfg.Hub.UIUsers {
+		if u.Username == username {
+			return true
 		}
 	}
-	for _, k := range []string{a, b} {
-		if len(h.failures[k]) >= 5 {
-			d := h.failures[k][len(h.failures[k])-1].Add(15 * time.Minute).Sub(now)
-			if d > 0 {
-				return int(d.Seconds()) + 1
-			}
-		}
-	}
-	return 0
+	return false
 }
-func (h *Hub) loginFailure(a, b string, now time.Time) int {
+func (h *Hub) locked(ip, user string, now time.Time) int {
 	h.authMu.Lock()
 	defer h.authMu.Unlock()
-	for _, k := range []string{a, b} {
-		if _, exists := h.failures[k]; !exists && len(h.failures) >= 1024 {
-			old := ""
-			var at time.Time
-			for x, v := range h.failures {
-				if len(v) > 0 && (old == "" || v[0].Before(at)) {
-					old = x
-					at = v[0]
+	retry := 0
+	if entry := h.ipRate[ip]; entry != nil && entry.lockedUntil.After(now) {
+		retry = int(entry.lockedUntil.Sub(now).Seconds()) + 1
+	}
+	if user != "" {
+		if entry := h.userRate[user]; entry != nil && entry.lockedUntil.After(now) {
+			if r := int(entry.lockedUntil.Sub(now).Seconds()) + 1; r > retry {
+				retry = r
+			}
+		}
+	}
+	return retry
+}
+func recordRateFailure(m map[string]*rateEntry, key string, now time.Time, maxKeys int) int {
+	entry := m[key]
+	if entry == nil {
+		if maxKeys > 0 && len(m) >= maxKeys {
+			var oldestUnlocked, oldestAny string
+			var atUnlocked, atAny time.Time
+			for k, v := range m {
+				t := v.lastSeen
+				if oldestAny == "" || t.Before(atAny) {
+					oldestAny, atAny = k, t
+				}
+				if !v.lockedUntil.After(now) && (oldestUnlocked == "" || t.Before(atUnlocked)) {
+					oldestUnlocked, atUnlocked = k, t
 				}
 			}
-			delete(h.failures, old)
+			if oldestUnlocked != "" {
+				delete(m, oldestUnlocked)
+			} else if oldestAny != "" {
+				delete(m, oldestAny)
+			}
 		}
-		h.failures[k] = append(h.failures[k], now)
+		entry = &rateEntry{}
+		m[key] = entry
 	}
-	for _, k := range []string{a, b} {
-		if len(h.failures[k]) >= 5 {
-			return 900
+	entry.lastSeen = now
+	entry.failures = append(entry.failures, now)
+	filtered := entry.failures[:0]
+	for _, t := range entry.failures {
+		if now.Sub(t) < 5*time.Minute {
+			filtered = append(filtered, t)
 		}
+	}
+	entry.failures = filtered
+	if len(filtered) >= 5 && !entry.lockedUntil.After(now) {
+		entry.lockedUntil = now.Add(15 * time.Minute)
+	}
+	if entry.lockedUntil.After(now) {
+		return int(entry.lockedUntil.Sub(now).Seconds()) + 1
 	}
 	return 0
 }
-func (h *Hub) clearFailures(a, b string) {
+func (h *Hub) loginFailure(ip, user string, now time.Time) int {
 	h.authMu.Lock()
-	delete(h.failures, a)
-	delete(h.failures, b)
+	defer h.authMu.Unlock()
+	retry := recordRateFailure(h.ipRate, ip, now, 1024)
+	if user != "" {
+		if r := recordRateFailure(h.userRate, user, now, 0); r > retry {
+			retry = r
+		}
+	}
+	return retry
+}
+func (h *Hub) clearFailures(ip, user string) {
+	h.authMu.Lock()
+	delete(h.ipRate, ip)
+	if user != "" {
+		delete(h.userRate, user)
+	}
 	h.authMu.Unlock()
 }
-func (h *Hub) loginLocked(w http.ResponseWriter, r *http.Request, retry int) {
-	h.appendAudit("security", "LOGIN_LOCKED", "unknown", clientIP(r, h.cfg.Hub.TrustProxy), "locked", "login rate limit")
+func (h *Hub) loginLocked(w http.ResponseWriter, r *http.Request, actor string, retry int) {
+	if actor == "" {
+		actor = "unknown"
+	}
+	h.appendAudit("security", "LOGIN_LOCKED", actor, clientIP(r, h.cfg.Hub.TrustProxy), "locked", "login rate limit")
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Retry-After", strconv.Itoa(retry))
 	w.WriteHeader(429)

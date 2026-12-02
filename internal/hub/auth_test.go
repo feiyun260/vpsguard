@@ -2,10 +2,12 @@ package hub
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"vpsguard/internal/config"
 )
@@ -78,5 +80,103 @@ func TestSessionUnauthenticatedAndLogin(t *testing.T) {
 	var got map[string]any
 	if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || got["authenticated"] != false {
 		t.Fatalf("body=%s err=%v", r.Body.String(), err)
+	}
+}
+
+func TestConcurrentLoginsPreserveSessions(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	const n = 12
+	cookies := make([]*http.Cookie, n)
+	errs := make(chan error, n)
+	done := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func(idx int) {
+			<-done
+			req := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"token":"`+cfg.Hub.ReadToken+`"}`))
+			req.RemoteAddr = "192.0.2.10:1234"
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errs <- http.ErrAbortHandler
+				return
+			}
+			for _, c := range w.Result().Cookies() {
+				if c.Name == "vpsguard_session" {
+					cookies[idx] = c
+				}
+			}
+			errs <- nil
+		}(i)
+	}
+	close(done)
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("login %d failed: %v", i, err)
+		}
+	}
+	for i, c := range cookies {
+		if c == nil {
+			t.Fatalf("missing cookie %d", i)
+		}
+		req := httptest.NewRequest("GET", "/api/v1/session", nil)
+		req.AddCookie(c)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got["authenticated"] != true {
+			t.Fatalf("session %d lost: %s", i, w.Body.String())
+		}
+	}
+}
+
+func TestLockoutPersistsFullFifteenMinutesAndUnknownUsersDoNotEvict(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: "pbkdf2-sha256$600000$" + strings.Repeat("a", 32) + "$" + strings.Repeat("b", 64)}}
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	for i := 0; i < 5; i++ {
+		h.loginFailure("198.51.100.7", "admin", t0.Add(time.Duration(i)*time.Second))
+	}
+	// Still locked at +6 minutes (past 5-minute window, within 15-minute lockout).
+	if retry := h.locked("198.51.100.7", "admin", t0.Add(6*time.Minute)); retry <= 0 {
+		t.Fatalf("expected lockout to persist at +6m, got retry=%d", retry)
+	}
+	// Flooding 1500 distinct IPs must NOT evict configured user lockout or crash eviction.
+	for i := 0; i < 1500; i++ {
+		h.loginFailure(fmt.Sprintf("203.0.%d.%d", i/256, i%256), "", t0.Add(6*time.Minute))
+	}
+	if retry := h.locked("203.0.113.99", "admin", t0.Add(7*time.Minute)); retry <= 0 {
+		t.Fatalf("configured user lockout was evicted or cleared early: retry=%d", retry)
+	}
+	// Unlocked after 15m + 5s.
+	if retry := h.locked("198.51.100.7", "admin", t0.Add(16*time.Minute)); retry != 0 {
+		t.Fatalf("expected unlock after 16m, got retry=%d", retry)
+	}
+}
+
+func TestClientIPRightmostPublicXFF(t *testing.T) {
+	req := httptest.NewRequest("POST", "/api/v1/login", nil)
+	req.RemoteAddr = "127.0.0.1:4567"
+	req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.9, 10.0.0.2")
+	if got := clientIP(req, true); got != "203.0.113.9" {
+		t.Fatalf("want rightmost public IP 203.0.113.9, got %q", got)
+	}
+	// Untrusted proxy ignores XFF and uses RemoteAddr.
+	if got := clientIP(req, false); got != "127.0.0.1" {
+		t.Fatalf("untrusted proxy should return 127.0.0.1, got %q", got)
 	}
 }
