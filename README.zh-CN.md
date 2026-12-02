@@ -86,3 +86,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vpsguard ./cmd/vpsguard
 ```
 
 [MIT 许可证](LICENSE)
+
+
+## 密码哈希
+
+使用 `vpsguard hash-password --stdin` 从标准输入读取一行密码并生成 PBKDF2-SHA256 哈希；不要将明文密码作为命令参数。

@@ -76,6 +76,14 @@ To give each node its own write access, configure `hub.node_tokens` on the hub a
 
 For the [hub systemd unit](deploy/vpsguard-hub.service), store the config at `/etc/vpsguard/hub.json` and set its `state_dir` to `/var/lib/vpsguard-hub`. The hub uses a separate state directory from the agent. The API and alert rules are listed in the [current specification](docs/CURRENT.md).
 
+## Password hashes
+
+Create a Hub UI password hash without putting the plaintext in shell history or process arguments:
+
+```sh
+printf '%s\\n' 'choose-a-long-password' | vpsguard hash-password --stdin
+```
+
 ## Verify and build
 
 ```sh

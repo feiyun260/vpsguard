@@ -71,6 +71,22 @@ type Hub struct {
 	NodeTokens   map[string]string `json:"node_tokens,omitempty"`
 	ReadToken    string            `json:"read_token,omitempty"`
 	OfflineAfter string            `json:"offline_after"`
+	UIUsers      []UIUser          `json:"ui_users,omitempty"`
+	SessionTTL   string            `json:"session_ttl,omitempty"`
+	TrustProxy   bool              `json:"trust_proxy,omitempty"`
+	Retention    *RetentionPolicy  `json:"retention,omitempty"`
+}
+
+type UIUser struct {
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash"`
+}
+type RetentionPolicy struct {
+	NormalDays          int    `json:"normal_days"`
+	NormalMaxMB         int    `json:"normal_max_mb"`
+	CleanupInterval     string `json:"cleanup_interval"`
+	KeepSecurityForever bool   `json:"keep_security_forever"`
+	SecurityDays        int    `json:"security_days"`
 }
 
 func Defaults() Config {
@@ -84,7 +100,7 @@ func Defaults() Config {
 		Window:     "5m", WebWindow: "10m", Cooldown: "30m",
 		AdminThreshold: 30, ScanThreshold: 60, SensitiveThreshold: 5, SSHThreshold: 20,
 		Firewall: Firewall{Backend: "auto", DryRun: true, TTL: "1h", Window: "1h", Limit: 50},
-		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m"},
+		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m", SessionTTL: "168h", Retention: &RetentionPolicy{NormalDays: 30, NormalMaxMB: 20, CleanupInterval: "1h", KeepSecurityForever: true, SecurityDays: 365}},
 	}
 }
 
@@ -197,6 +213,9 @@ func (c Config) Validate() error {
 	if err := c.Hub.validateNodeTokens(); err != nil {
 		return err
 	}
+	if err := c.Hub.validateUI(); err != nil {
+		return err
+	}
 	if len(c.Notifications) > 16 {
 		return errors.New("at most 16 notification channels are supported")
 	}
@@ -245,6 +264,31 @@ func ValidToken(value string) bool {
 		}
 	}
 	return true
+}
+
+func (h Hub) validateUI() error {
+	seen := map[string]bool{}
+	for _, u := range h.UIUsers {
+		if len(u.Username) < 1 || len(u.Username) > 64 || seen[u.Username] {
+			return errors.New("invalid or duplicate hub.ui_users username")
+		}
+		for _, c := range u.Username {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._@-", c)) {
+				return errors.New("invalid hub.ui_users username")
+			}
+		}
+		seen[u.Username] = true
+		if !validPasswordHash(u.PasswordHash) {
+			return errors.New("invalid hub.ui_users password_hash")
+		}
+	}
+	if h.SessionTTL != "" {
+		d, e := time.ParseDuration(h.SessionTTL)
+		if e != nil || d < 10*time.Minute || d > 720*time.Hour {
+			return errors.New("hub.session_ttl must be between 10m and 720h")
+		}
+	}
+	return validateRetention(h.Retention)
 }
 
 func (h Hub) ValidateServer() error {

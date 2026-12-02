@@ -6,7 +6,10 @@
     "read_token": "",
     "write_token": "",
     "node_tokens": {},
-    "offline_after": "1m"
+    "offline_after": "1m",
+    "session_ttl": "168h",
+    "trust_proxy": false,
+    "retention": {"normal_days": 30, "normal_max_mb": 20, "cleanup_interval": "1h", "keep_security_forever": true, "security_days": 365}
   },
   "notifications": []
 }

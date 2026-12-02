@@ -112,7 +112,7 @@ func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {
 
 // ConfigPermissionWarning treats webhook URLs and custom headers as potentially credential-bearing.
 func ConfigPermissionWarning(path string, cfg config.Config) (string, error) {
-	hasSecrets := cfg.Hub.WriteToken != "" || cfg.Hub.ReadToken != "" || len(cfg.Hub.NodeTokens) != 0
+	hasSecrets := cfg.Hub.WriteToken != "" || cfg.Hub.ReadToken != "" || len(cfg.Hub.NodeTokens) != 0 || len(cfg.Hub.UIUsers) > 0
 	for _, channel := range cfg.Notifications {
 		hasSecrets = hasSecrets || channel.Token != "" || channel.Secret != "" || channel.URL != "" || len(channel.Headers) != 0
 	}

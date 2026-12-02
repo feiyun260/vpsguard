@@ -2,6 +2,13 @@ package model
 
 import "time"
 
+type LogLevel string
+
+const (
+	LogSecurity LogLevel = "security"
+	LogNormal   LogLevel = "normal"
+)
+
 type Severity string
 
 const (

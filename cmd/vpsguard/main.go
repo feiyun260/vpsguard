@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,6 +13,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -22,9 +27,61 @@ import (
 	"vpsguard/internal/store"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
-const usage = "usage: vpsguard <agent|hub|init|doctor|ban|unban|cleanup|status|test-notify|version> [options]"
+const usage = "usage: vpsguard <agent|hub|init|doctor|ban|unban|cleanup|status|test-notify|hash-password|version> [options]"
+
+func hashPassword(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("hash-password", flag.ContinueOnError)
+	stdin := flags.Bool("stdin", false, "read one password line from stdin")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("hash-password accepts no positional arguments")
+	}
+	var password string
+	if *stdin {
+		line, err := io.ReadAll(io.LimitReader(os.Stdin, 258))
+		if err != nil {
+			return err
+		}
+		password = strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	} else {
+		if fi, err := os.Stdin.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+			return errors.New("stdin is not a terminal; use --stdin")
+		}
+		fmt.Fprint(os.Stderr, "Password: ")
+		cmd := exec.Command("stty", "-echo")
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = io.Discard
+		cmd.Stderr = io.Discard
+		err := cmd.Run()
+		if err != nil {
+			return errors.New("cannot disable terminal echo; use --stdin")
+		}
+		defer exec.Command("stty", "echo").Run()
+		defer fmt.Fprintln(os.Stderr)
+		line, err := io.ReadAll(io.LimitReader(os.Stdin, 258))
+		if err != nil {
+			return err
+		}
+		password = strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	}
+	if len(password) < 8 || len(password) > 256 {
+		return errors.New("password must be 8..256 bytes")
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	key, err := pbkdf2.Key(sha256.New, password, salt, 600000, 32)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "pbkdf2-sha256$600000$%s$%s\n", hex.EncodeToString(salt), hex.EncodeToString(key))
+	return err
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -44,6 +101,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if command == "--help" || command == "-h" {
 		fmt.Fprintln(out, usage)
 		return nil
+	}
+	if command == "hash-password" {
+		return hashPassword(args, out)
 	}
 	if command == "version" {
 		if len(args) != 0 {

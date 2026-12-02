@@ -89,7 +89,11 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("GET /style.css", files)
 	mux.Handle("POST /api/v1/heartbeat", h.writeAuth(h.heartbeat))
 	mux.Handle("POST /api/v1/events", h.writeAuth(h.events))
-	mux.Handle("GET /api/v1/overview", auth(h.cfg.Hub.ReadToken, h.overview))
+	mux.HandleFunc("GET /api/v1/session", h.sessionEndpoint)
+	mux.HandleFunc("GET /api/v1/audit", h.protected(h.audit))
+	mux.HandleFunc("POST /api/v1/login", h.login)
+	mux.HandleFunc("POST /api/v1/logout", h.logout)
+	mux.HandleFunc("GET /api/v1/overview", h.overviewAuth)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -276,6 +280,38 @@ func (h *Hub) snapshot(now time.Time) Overview {
 	slices.SortFunc(out.Nodes, func(a, b Node) int { return strings.Compare(a.NodeID, b.NodeID) })
 	slices.Reverse(out.Events)
 	return out
+}
+
+func (h *Hub) protected(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if vals := r.Header.Values("Authorization"); len(vals) > 0 {
+			got, ok := authorizationDigest(r)
+			want := sha256.Sum256([]byte("Bearer " + h.cfg.Hub.ReadToken))
+			if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+				unauthorized(w)
+				return
+			}
+		} else if _, _, ok := h.session(r); !ok {
+			unauthorized(w)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Hub) overviewAuth(w http.ResponseWriter, r *http.Request) {
+	if vals := r.Header.Values("Authorization"); len(vals) > 0 {
+		got, ok := authorizationDigest(r)
+		want := sha256.Sum256([]byte("Bearer " + h.cfg.Hub.ReadToken))
+		if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			unauthorized(w)
+			return
+		}
+	} else if _, _, ok := h.session(r); !ok {
+		unauthorized(w)
+		return
+	}
+	h.overview(w, r)
 }
 
 func (h *Hub) overview(w http.ResponseWriter, r *http.Request) {

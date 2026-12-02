@@ -1,4 +1,4 @@
-# VPSGuard v0.1.0 现行规格
+# VPSGuard v0.2.0 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -20,6 +20,9 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 ## 命令与默认值
 
+- `hash-password [--stdin]` 使用 PBKDF2-SHA256 生成密码哈希；明文不得作为参数传递。
+- Hub 支持可选 `ui_users`、会话 TTL、可信代理开关与保留策略；`GET /api/v1/session`、`POST /api/v1/login`、`POST /api/v1/logout` 提供账号/令牌登录及会话 Cookie。
+- 审计分级模型与审计日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
