@@ -16,7 +16,8 @@ type firewalldMock struct {
 	active     string
 	configured string
 	rules      map[string]map[string]bool
-	listed     map[string]int
+	queried    map[string]int
+	added      map[string]int
 	failAfter  string
 	verifyMiss string
 }
@@ -39,19 +40,14 @@ func (m *firewalldMock) run(_ context.Context, bin string, args ...string) (stri
 		return m.active, nil
 	case "--get-zones":
 		return m.configured, nil
-	case "--list-rich-rules":
-		m.listed[zone]++
-		var lines []string
-		for rule := range rules {
-			lines = append(lines, rule)
-		}
-		return strings.Join(lines, "\n"), nil
 	case "--query-rich-rule":
+		m.queried[zone]++
 		if rules[args[1]] {
 			return "yes\n", nil
 		}
 		return "no\n", commandStatus(1)
 	case "--add-rich-rule":
+		m.added[zone]++
 		if zone == "" || zone != m.verifyMiss {
 			rules[args[1]] = true
 		}
@@ -70,7 +66,7 @@ func newFirewalldMock(t *testing.T) *firewalldMock {
 	return &firewalldMock{
 		t: t, active: "external (default)\n  interfaces: eth0\npublic\n  sources: 192.0.2.0/24\n",
 		configured: "external public inactive",
-		rules:      make(map[string]map[string]bool), listed: make(map[string]int),
+		rules:      make(map[string]map[string]bool), queried: make(map[string]int), added: make(map[string]int),
 	}
 }
 
@@ -139,7 +135,8 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	}
 	delete(mock.rules["external"], rule)
 	delete(mock.rules["public"], rule)
-	if err := open(true).Reap(ctx, now.Add(time.Minute)); err != nil || len(mock.listed) != 0 {
+	clear(mock.queried)
+	if err := open(true).Reap(ctx, now.Add(time.Minute)); err != nil || len(mock.queried) != 0 {
 		t.Fatalf("dry-run inspected or changed firewalld: %v", err)
 	}
 	manager = open(false)
@@ -158,8 +155,13 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil || !mock.rules["external"][rule] || !mock.rules["public"][rule] {
 		t.Fatalf("reload repair: %v", err)
 	}
-	if mock.listed["external"] != 2 || mock.listed["public"] != 2 {
-		t.Fatalf("reconciliation should list once per zone, per round: %v", mock.listed)
+	clear(mock.queried)
+	clear(mock.added)
+	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if mock.queried["external"] != 1 || mock.queried["public"] != 1 || len(mock.added) != 0 {
+		t.Fatalf("present rules should only be queried: queries=%v adds=%v", mock.queried, mock.added)
 	}
 	delete(mock.rules["external"], rule)
 	delete(mock.rules["public"], rule)

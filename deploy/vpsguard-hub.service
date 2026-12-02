@@ -9,6 +9,7 @@ ExecStart=/usr/local/bin/vpsguard hub --config %d/hub.json
 LoadCredential=hub.json:/etc/vpsguard/hub.json
 DynamicUser=yes
 StateDirectory=vpsguard-hub
+StateDirectoryMode=0700
 WorkingDirectory=/var/lib/vpsguard-hub
 Restart=on-failure
 RestartSec=5

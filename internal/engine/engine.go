@@ -165,13 +165,18 @@ func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]
 			break
 		}
 		currentKeys[path] = true
-		previous, initialized := s.Keys[path]
-		keys, events, err := detector.KeyChanges(path, previous, initialized, cfg.SSHKeyAllow, now)
+		previous := s.Keys[path]
+		keys, events, err := detector.KeyChanges(path, previous, previous != nil, cfg.SSHKeyAllow, now)
 		if err != nil {
 			result = errors.Join(result, fmt.Errorf("inspect keys %s: %w", path, err))
 			continue
 		}
-		s.Keys[path] = keys
+		if keys != nil {
+			s.Keys[path] = keys
+		} else {
+			// Discard null baselines written by earlier versions.
+			delete(s.Keys, path)
+		}
 		for _, event := range events {
 			f.add(event)
 		}

@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,8 @@ import (
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/detector"
+	"vpsguard/internal/model"
 )
 
 func TestRoundCheckpointsAndReportsDryRun(t *testing.T) {
@@ -100,5 +104,78 @@ func TestConfigPermissionWarning(t *testing.T) {
 	cfg.Hub.WriteToken = ""
 	if warning, err := ConfigPermissionWarning(p, cfg); err != nil || warning != "" {
 		t.Fatalf("configuration with no secrets: %q %v", warning, err)
+	}
+}
+
+func TestAuthorizedKeysBaselineBeginsWhenFileAppears(t *testing.T) {
+	for _, mode := range []string{"fresh", "legacy-null"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.StateDir = t.TempDir()
+			path := filepath.Join(cfg.StateDir, "authorized_keys")
+			cfg.AuthorizedKeys = []string{path}
+			now := time.Now()
+			poll := func() []model.Event {
+				t.Helper()
+				report, err := Round(t.Context(), cfg, true, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute)
+				return report.Events
+			}
+			key := func(marker string) string {
+				const kind = "ssh-ed25519"
+				blob := binary.BigEndian.AppendUint32(nil, uint32(len(kind)))
+				blob = append(blob, kind...)
+				blob = binary.BigEndian.AppendUint32(blob, 32)
+				blob = append(blob, strings.Repeat(marker, 32)...)
+				return kind + " " + base64.StdEncoding.EncodeToString(blob) + "\n"
+			}
+			write := func(contents string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			quiet := func() {
+				t.Helper()
+				if events := poll(); len(events) != 0 {
+					t.Fatalf("unexpected key event: %+v", events)
+				}
+			}
+
+			quiet()
+			s, err := readState(cfg.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, initialized := s.Keys[path]; initialized {
+				t.Fatal("a missing file was recorded as initialized")
+			}
+			if mode == "legacy-null" {
+				s.Keys[path] = nil
+				if err := saveEvents(cfg.StateDir, s, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			write(key("a"))
+			quiet()
+			both := key("a") + key("b")
+			write(both)
+			events := poll()
+			if len(events) != 1 || events[0].Rule != detector.SSHKeyAdded || events[0].Severity != model.P0 {
+				t.Fatalf("new key did not produce one P0 alert: %+v", events)
+			}
+
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			quiet()
+			now = now.Add(config.Duration(cfg.Cooldown))
+			write(both)
+			quiet()
+		})
 	}
 }

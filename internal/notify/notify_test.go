@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -127,5 +129,47 @@ func TestChannelFormatsAndRedirects(t *testing.T) {
 	}
 	if err := send(context.Background(), client, config.Channel{Type: "webhook", URL: server.URL + "/redirect"}, events, at); err == nil || leaked.Load() != 0 {
 		t.Fatalf("redirect protection failure: %v", err)
+	}
+}
+
+func TestSMSEmptyBodyUsesDefaultForFormAndRaw(t *testing.T) {
+	event := model.Event{Rule: "TEST", Severity: model.P2, Message: "A+B & C"}
+	events := []model.Event{event}
+	want := strings.Join(strings.Fields(summary(events)), " ")
+	for _, tc := range []struct {
+		format, contentType string
+	}{
+		{"form", "application/x-www-form-urlencoded"},
+		{"raw", "text/plain; charset=utf-8"},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read SMS body: %v", err)
+				}
+				if got := r.Header.Get("Content-Type"); got != tc.contentType {
+					t.Errorf("content type = %q, want %q", got, tc.contentType)
+				}
+				got := string(body)
+				if tc.format == "form" {
+					values, err := url.ParseQuery(got)
+					if err != nil || len(values) != 1 {
+						t.Errorf("invalid default form body: %q (%v)", got, err)
+					}
+					got = values.Get("message")
+				}
+				if got != want {
+					t.Errorf("message = %q, want %q", got, want)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+
+			channel := config.Channel{Type: "sms", Format: tc.format, URL: server.URL}
+			if err := Send(t.Context(), []config.Channel{channel}, events, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

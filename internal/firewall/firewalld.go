@@ -127,29 +127,11 @@ func (b backend) reconcileRichRules(ctx context.Context, ips []netip.Addr, befor
 	if err != nil {
 		return err
 	}
-	present := make(map[string]map[string]bool, len(zones))
-	for _, zone := range zones {
-		out, err := b.zoneCommand(ctx, zone, "--list-rich-rules")
-		if err != nil {
-			return fmt.Errorf("list firewalld rules in zone %q: %w", zone, err)
-		}
-		present[zone] = make(map[string]bool)
-		for _, line := range strings.Split(out, "\n") {
-			present[zone][strings.TrimSpace(line)] = true
-		}
-	}
 	var result error
 	for _, ip := range ips {
-		rule := richRule(ip)
-		var missing []string
-		for _, zone := range zones {
-			if !present[zone][rule] {
-				missing = append(missing, zone)
-			}
-		}
-		if len(missing) != 0 {
-			result = errors.Join(result, b.addRichRule(ctx, missing, rule, func() error { return before(ip) }))
-		}
+		// addRichRule queries each zone through firewalld's rule parser
+		// before adding anything rather than comparing display strings.
+		result = errors.Join(result, b.addRichRule(ctx, zones, richRule(ip), func() error { return before(ip) }))
 	}
 	return result
 }

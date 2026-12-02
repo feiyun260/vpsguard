@@ -128,8 +128,15 @@ func send(ctx context.Context, client *http.Client, ch config.Channel, events []
 			content = string(encoded[1 : len(encoded)-1])
 		}
 		body = []byte(strings.ReplaceAll(ch.Body, "{{message}}", content))
-		if ch.Body == "" && (ch.Format == "" || ch.Format == "json") {
-			payload = map[string]string{"message": compact}
+		if ch.Body == "" {
+			switch ch.Format {
+			case "form":
+				body = []byte("message=" + content)
+			case "raw":
+				body = []byte(compact)
+			default:
+				payload = map[string]string{"message": compact}
+			}
 		}
 	case "webhook":
 		switch ch.Format {

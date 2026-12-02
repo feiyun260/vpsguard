@@ -295,7 +295,3 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 	}
 	return result
 }
-
-func (m *Manager) Inspect(ctx context.Context) (map[netip.Addr]bool, error) {
-	return m.guard.Peers(ctx)
-}
