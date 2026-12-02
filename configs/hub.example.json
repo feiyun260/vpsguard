@@ -1,0 +1,11 @@
+{
+  "node_id": "hub-1",
+  "state_dir": ".vpsguard",
+  "hub": {
+    "listen": "127.0.0.1:18990",
+    "read_token": "",
+    "write_token": "",
+    "offline_after": "1m"
+  },
+  "notifications": []
+}

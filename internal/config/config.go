@@ -1,0 +1,321 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const BaotaConfig = "/www/server/panel/config/config.json"
+
+type Config struct {
+	NodeID             string    `json:"node_id"`
+	Alias              string    `json:"alias,omitempty"`
+	BaotaAlias         bool      `json:"baota_alias,omitempty"`
+	StateDir           string    `json:"state_dir"`
+	PollInterval       string    `json:"poll_interval"`
+	MaxLogBytes        int       `json:"max_log_bytes"`
+	NginxLogs          []string  `json:"nginx_logs"`
+	SSHLogs            []string  `json:"ssh_logs"`
+	SSHKeyOnly         bool      `json:"ssh_key_only"`
+	SSHKeyAllow        []string  `json:"ssh_key_allow"`
+	AuthorizedKeys     []string  `json:"authorized_keys"`
+	WebRoots           []string  `json:"web_roots"`
+	WebWindow          string    `json:"web_window"`
+	AdminPaths         []string  `json:"admin_paths"`
+	Window             string    `json:"window"`
+	AdminThreshold     int       `json:"admin_threshold"`
+	ScanThreshold      int       `json:"scan_threshold"`
+	SensitiveThreshold int       `json:"sensitive_threshold"`
+	SSHThreshold       int       `json:"ssh_threshold"`
+	Firewall           Firewall  `json:"firewall"`
+	Cooldown           string    `json:"cooldown"`
+	Notifications      []Channel `json:"notifications"`
+	Hub                Hub       `json:"hub"`
+}
+
+type Firewall struct {
+	Backend  string   `json:"backend"`
+	DryRun   bool     `json:"dry_run"`
+	AllowIPs []string `json:"allow_ips"`
+	TTL      string   `json:"ttl"`
+	Window   string   `json:"window"`
+	Limit    int      `json:"limit"`
+}
+
+type Channel struct {
+	Type    string            `json:"type"`
+	URL     string            `json:"url,omitempty"`
+	Format  string            `json:"format,omitempty"`
+	Secret  string            `json:"secret,omitempty"`
+	Token   string            `json:"token,omitempty"`
+	ChatID  string            `json:"chat_id,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+}
+
+type Hub struct {
+	Listen       string `json:"listen"`
+	URL          string `json:"url,omitempty"`
+	WriteToken   string `json:"write_token,omitempty"`
+	ReadToken    string `json:"read_token,omitempty"`
+	OfflineAfter string `json:"offline_after"`
+}
+
+func Defaults() Config {
+	host, _ := os.Hostname()
+	if !ValidNode(host) {
+		host = "node-1"
+	}
+	return Config{
+		NodeID: host, StateDir: ".vpsguard", PollInterval: "15s", MaxLogBytes: 512 << 10,
+		AdminPaths: []string{"/manage/common/login", "/admin/login"},
+		Window:     "5m", WebWindow: "10m", Cooldown: "30m",
+		AdminThreshold: 30, ScanThreshold: 60, SensitiveThreshold: 5, SSHThreshold: 20,
+		Firewall: Firewall{Backend: "auto", DryRun: true, TTL: "1h", Window: "1h", Limit: 50},
+		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m"},
+	}
+}
+
+func ValidNode(node string) bool {
+	if len(node) == 0 || len(node) > 128 {
+		return false
+	}
+	for _, c := range node {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func Duration(value string) time.Duration {
+	duration, _ := time.ParseDuration(value)
+	return duration
+}
+
+func Load(path string) (Config, error) {
+	cfg := Defaults()
+	f, err := os.Open(path)
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return cfg, errors.New("configuration must be a regular file under 1 MiB")
+	}
+	decoder := json.NewDecoder(io.LimitReader(f, 1<<20))
+	decoder.DisallowUnknownFields()
+	value := &cfg
+	if err := decoder.Decode(&value); err != nil {
+		return cfg, fmt.Errorf("invalid configuration JSON: %w", err)
+	}
+	if value == nil {
+		return cfg, errors.New("configuration must be a JSON object")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return cfg, errors.New("configuration must contain one JSON object")
+	}
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	if !filepath.IsAbs(cfg.StateDir) {
+		cfg.StateDir = filepath.Join(filepath.Dir(path), cfg.StateDir)
+	}
+	return cfg, nil
+}
+
+func HTTPURL(value string) bool {
+	u, err := url.Parse(value)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+}
+
+func (c Config) Validate() error {
+	if !ValidNode(c.NodeID) || len(c.Alias) > 256 || strings.TrimSpace(c.StateDir) == "" {
+		return errors.New("invalid node_id, alias or state_dir")
+	}
+	for key, value := range map[string]string{
+		"poll_interval": c.PollInterval, "window": c.Window, "web_window": c.WebWindow,
+		"cooldown": c.Cooldown, "firewall.ttl": c.Firewall.TTL,
+		"firewall.window": c.Firewall.Window, "hub.offline_after": c.Hub.OfflineAfter,
+	} {
+		if d := Duration(value); d < time.Second || d > 365*24*time.Hour {
+			return fmt.Errorf("%s must be between 1s and 8760h", key)
+		}
+	}
+	if c.MaxLogBytes < 4096 || c.MaxLogBytes > 16<<20 {
+		return errors.New("max_log_bytes must be between 4096 and 16777216")
+	}
+	for _, threshold := range []int{c.AdminThreshold, c.ScanThreshold, c.SensitiveThreshold, c.SSHThreshold, c.Firewall.Limit} {
+		if threshold < 1 || threshold > 1000 {
+			return errors.New("thresholds and firewall limit must be between 1 and 1000")
+		}
+	}
+	for _, paths := range [][]string{c.NginxLogs, c.SSHLogs, c.AuthorizedKeys, c.WebRoots, c.AdminPaths} {
+		if len(paths) > 256 {
+			return errors.New("a path list may contain at most 256 entries")
+		}
+		for _, path := range paths {
+			if path == "" {
+				return errors.New("path entries must be nonempty")
+			}
+		}
+	}
+	for _, pattern := range append(append([]string(nil), c.NginxLogs...), c.SSHLogs...) {
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			return errors.New("invalid log path pattern")
+		}
+	}
+	switch c.Firewall.Backend {
+	case "auto", "ufw", "firewalld", "iptables", "noop":
+	default:
+		return errors.New("unknown firewall backend")
+	}
+	for _, item := range c.Firewall.AllowIPs {
+		if _, err := ParseAllow(item); err != nil {
+			return errors.New("invalid firewall allow_ips entry")
+		}
+	}
+	if _, _, err := net.SplitHostPort(c.Hub.Listen); err != nil {
+		return errors.New("invalid hub.listen")
+	}
+	if c.Hub.URL != "" && (!HTTPURL(c.Hub.URL) || strings.ContainsAny(c.Hub.URL, "?#") || !ValidToken(c.Hub.WriteToken)) {
+		return errors.New("hub.url requires an HTTP(S) base URL and a valid write_token")
+	}
+	if len(c.Notifications) > 16 {
+		return errors.New("at most 16 notification channels are supported")
+	}
+	for i, channel := range c.Notifications {
+		if err := channel.Validate(); err != nil {
+			return fmt.Errorf("notification channel %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func (ch Channel) Validate() error {
+	switch ch.Type {
+	case "telegram":
+		if ch.Token == "" || strings.ContainsAny(ch.Token, "/?#% \r\n") || ch.ChatID == "" {
+			return errors.New("telegram requires a bot token and chat_id")
+		}
+	case "webhook", "feishu", "sms":
+		if !HTTPURL(strings.ReplaceAll(ch.URL, "{{message}}", "example")) {
+			return errors.New("channel requires an HTTP(S) URL")
+		}
+	default:
+		return errors.New("unknown channel type")
+	}
+	switch ch.Type + ":" + ch.Format {
+	case "webhook:", "webhook:generic", "webhook:dingtalk", "webhook:wecom", "webhook:slack",
+		"sms:", "sms:json", "sms:form", "sms:raw", "telegram:", "feishu:":
+	default:
+		return errors.New("unsupported channel format")
+	}
+	for name, value := range ch.Headers {
+		if name == "" || strings.ContainsAny(name, " \t\r\n:") || strings.ContainsAny(value, "\r\n") {
+			return errors.New("invalid channel header")
+		}
+	}
+	return nil
+}
+
+func ValidToken(value string) bool {
+	if len(value) < 24 || len(value) > 256 {
+		return false
+	}
+	for _, char := range value {
+		if char < 33 || char > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+func (h Hub) ValidateServer() error {
+	if !ValidToken(h.ReadToken) || !ValidToken(h.WriteToken) || h.ReadToken == h.WriteToken {
+		return errors.New("hub requires distinct read_token and write_token values (24–256 visible ASCII characters)")
+	}
+	return nil
+}
+
+func ParseAllow(item string) (netip.Prefix, error) {
+	if address, err := netip.ParseAddr(item); err == nil && address.Zone() == "" {
+		address = address.Unmap()
+		return netip.PrefixFrom(address, address.BitLen()), nil
+	}
+	prefix, err := netip.ParsePrefix(item)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+	}
+	return prefix.Masked(), nil
+}
+
+func (c Config) NodeAlias() string {
+	if c.Alias != "" {
+		return c.Alias
+	}
+	if c.BaotaAlias {
+		f, err := os.Open(BaotaConfig)
+		if err == nil {
+			defer f.Close()
+			var panel struct {
+				Title string `json:"title"`
+			}
+			if json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&panel) == nil && len(panel.Title) <= 256 && panel.Title != "" {
+				return panel.Title
+			}
+		}
+	}
+	return c.NodeID
+}
+
+func Init(path, mode string) error {
+	cfg := Defaults()
+	// Keep generated examples portable and free of this host's name.
+	cfg.NodeID = "node-1"
+	switch mode {
+	case "agent":
+		if _, err := os.Stat(BaotaConfig); err == nil {
+			cfg.BaotaAlias = true
+			cfg.NginxLogs = []string{"/www/wwwlogs/*.log"}
+		} else {
+			cfg.NginxLogs = []string{"/var/log/nginx/*access*.log"}
+		}
+		cfg.SSHLogs = []string{"/var/log/auth.log", "/var/log/secure"}
+	case "hub":
+		for _, target := range []*string{&cfg.Hub.ReadToken, &cfg.Hub.WriteToken} {
+			var secret [32]byte
+			if _, err := rand.Read(secret[:]); err != nil {
+				return err
+			}
+			*target = hex.EncodeToString(secret[:])
+		}
+	default:
+		return errors.New("init mode must be agent or hub")
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(f)
+	encoder.SetIndent("", "  ")
+	if err := errors.Join(encoder.Encode(cfg), f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}

@@ -1,0 +1,320 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"vpsguard/internal/config"
+	"vpsguard/internal/detector"
+	"vpsguard/internal/firewall"
+	"vpsguard/internal/model"
+	"vpsguard/internal/notify"
+	"vpsguard/internal/store"
+)
+
+type state struct {
+	Offsets  map[string]detector.Offset   `json:"offsets"`
+	Counters map[string]detector.Counter  `json:"counters"`
+	Keys     map[string][]string          `json:"keys"`
+	Files    map[string]detector.FileMark `json:"files"`
+	Cooldown map[string]time.Time         `json:"cooldown"`
+	Events   []model.Event                `json:"events"`
+}
+
+func readState(dir string) (state, error) {
+	s := state{
+		Offsets: make(map[string]detector.Offset), Counters: make(map[string]detector.Counter),
+		Keys: make(map[string][]string), Files: make(map[string]detector.FileMark), Cooldown: make(map[string]time.Time),
+	}
+	err := store.Read(filepath.Join(dir, "agent.json"), &s)
+	if err == nil && (s.Offsets == nil || s.Counters == nil || s.Keys == nil || s.Files == nil || s.Cooldown == nil) {
+		err = errors.New("invalid agent state")
+	}
+	return s, err
+}
+
+func saveEvents(dir string, s state, events []model.Event) error {
+	s.Events = append(s.Events, events...)
+	if len(s.Events) > 512 {
+		s.Events = s.Events[len(s.Events)-512:]
+	}
+	return store.Write(filepath.Join(dir, "agent.json"), s)
+}
+
+type Report struct {
+	Events []model.Event `json:"events"`
+	Bans   []model.Ban   `json:"bans"`
+	DryRun bool          `json:"dry_run"`
+}
+
+type source struct {
+	path string
+	ssh  bool
+}
+
+func logSources(cfg config.Config) ([]source, error) {
+	var sources []source
+	for i, list := range [][]string{cfg.NginxLogs, cfg.SSHLogs} {
+		seen := make(map[string]bool)
+		for _, pattern := range list {
+			paths, err := filepath.Glob(pattern)
+			if err != nil {
+				return nil, err
+			}
+			for _, path := range paths {
+				path = filepath.Clean(path)
+				if !seen[path] {
+					sources = append(sources, source{path: path, ssh: i == 1})
+					seen[path] = true
+				}
+				if len(sources) > 256 {
+					return nil, errors.New("log globs match more than 256 sources")
+				}
+			}
+		}
+	}
+	return sources, nil
+}
+
+func (src source) key() string {
+	if src.ssh {
+		return "ssh:" + src.path
+	}
+	return "nginx:" + src.path
+}
+
+type findings struct {
+	events  []model.Event
+	keys    map[string]bool
+	dropped bool
+}
+
+func (f *findings) add(event model.Event) {
+	key := notify.Key(event)
+	if f.keys[key] {
+		return
+	}
+	if len(f.events) >= 126 {
+		f.dropped = true
+		if event.Severity == model.P0 {
+			for i := len(f.events) - 1; i >= 0; i-- {
+				if f.events[i].Severity != model.P0 {
+					delete(f.keys, notify.Key(f.events[i]))
+					f.events[i] = event
+					f.keys[key] = true
+					break
+				}
+			}
+		}
+		return
+	}
+	f.keys[key] = true
+	f.events = append(f.events, event)
+}
+
+func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]model.Event, error) {
+	f := findings{keys: make(map[string]bool)}
+	network := detector.Network{Config: cfg, Counters: s.Counters}
+	network.Prune(now)
+	var result error
+	sources, err := logSources(cfg)
+	if err != nil {
+		result = errors.Join(result, err)
+	}
+	current := make(map[string]bool)
+	remaining := cfg.MaxLogBytes
+	for i, src := range sources {
+		if ctx.Err() != nil {
+			break
+		}
+		key := src.key()
+		current[key] = true
+		offset, used, err := detector.ReadLog(src.path, s.Offsets[key], remaining/(len(sources)-i), true, func(raw string) {
+			var events []model.Event
+			if src.ssh {
+				events = network.SSH(raw, now)
+			} else {
+				events = network.Web(raw, now)
+			}
+			for _, event := range events {
+				f.add(event)
+			}
+		})
+		remaining -= used
+		if err == nil {
+			s.Offsets[key] = offset
+		} else if !errors.Is(err, os.ErrNotExist) {
+			result = errors.Join(result, fmt.Errorf("read log %s: %w", src.path, err))
+		}
+	}
+	if err == nil && ctx.Err() == nil {
+		for key := range s.Offsets {
+			if !current[key] {
+				delete(s.Offsets, key)
+			}
+		}
+	}
+	currentKeys := make(map[string]bool)
+	for _, path := range cfg.AuthorizedKeys {
+		if ctx.Err() != nil {
+			break
+		}
+		currentKeys[path] = true
+		previous, initialized := s.Keys[path]
+		keys, events, err := detector.KeyChanges(path, previous, initialized, cfg.SSHKeyAllow, now)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("inspect keys %s: %w", path, err))
+			continue
+		}
+		s.Keys[path] = keys
+		for _, event := range events {
+			f.add(event)
+		}
+	}
+	if ctx.Err() == nil {
+		for path := range s.Keys {
+			if !currentKeys[path] {
+				delete(s.Keys, path)
+			}
+		}
+	}
+	window := config.Duration(cfg.WebWindow)
+	for key, mark := range s.Files {
+		if time.Unix(0, mark.MTime).Before(now.Add(-window)) {
+			delete(s.Files, key)
+		}
+	}
+	for _, path := range cfg.WebRoots {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := detector.ScanWeb(ctx, path, window, now, s.Files, f.add); err != nil {
+			result = errors.Join(result, fmt.Errorf("scan web root %s: %w", path, err))
+		}
+	}
+	if f.dropped {
+		f.events = append(f.events, detector.Event(now, "EVENT_LIMIT", model.P0, "", "Findings exceeded the per-round event limit"))
+	}
+	return f.events, errors.Join(result, ctx.Err())
+}
+
+func Round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
+	lock, err := store.Lock(cfg.StateDir, "agent")
+	if err != nil {
+		return Report{}, err
+	}
+	defer lock.Close()
+	report, roundErr := runLocked(ctx, cfg, forceDry, now)
+	if ctx.Err() != nil || report.Bans == nil {
+		return report, roundErr
+	}
+	return report, errors.Join(roundErr, Deliver(ctx, cfg, report, now))
+}
+
+func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
+	s, err := readState(cfg.StateDir)
+	if err != nil {
+		return Report{}, err
+	}
+	manager, err := firewall.Open(cfg.StateDir, cfg.Firewall, forceDry)
+	if err != nil {
+		return Report{}, err
+	}
+	result := manager.Reap(ctx, now)
+	events, err := collect(ctx, cfg, s, now)
+	result = errors.Join(result, err)
+	events = notify.Filter(events, s.Cooldown, config.Duration(cfg.Cooldown), now)
+	var fuse *model.Event
+	if ctx.Err() != nil {
+		return Report{}, result
+	}
+	for i := range events {
+		event := &events[i]
+		event.NodeID = cfg.NodeID
+		if !detector.BanEligible(event.Rule) {
+			continue
+		}
+		ban, transition, err := manager.Ban(ctx, event.TargetIP, event.Rule, event.Message, config.Duration(cfg.Firewall.TTL), time.Now())
+		if err != nil && !errors.Is(err, firewall.ErrProtected) {
+			result = errors.Join(result, fmt.Errorf("ban %s: %w", event.TargetIP, err))
+		}
+		event.Ban = ban
+		if transition != nil {
+			transition.NodeID = cfg.NodeID
+			fuse = transition
+		}
+	}
+	if fuse != nil {
+		events = append(events, *fuse)
+	}
+	if err := saveEvents(cfg.StateDir, s, events); err != nil {
+		return Report{}, errors.Join(result, err)
+	}
+	return Report{Events: events, Bans: manager.Active(), DryRun: manager.Dry()}, result
+}
+
+func Status(cfg config.Config) (Report, error) {
+	lock, err := store.Lock(cfg.StateDir, "agent")
+	if err != nil {
+		return Report{}, err
+	}
+	defer lock.Close()
+	s, err := readState(cfg.StateDir)
+	if err != nil {
+		return Report{}, err
+	}
+	m, err := firewall.Open(cfg.StateDir, cfg.Firewall, false)
+	if err != nil {
+		return Report{}, err
+	}
+	bans := m.Active()
+	slices.SortFunc(bans, func(a, b model.Ban) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return Report{Events: s.Events, Bans: bans, DryRun: m.Dry()}, nil
+}
+
+func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, ttl time.Duration) (*model.Ban, error) {
+	lock, err := store.Lock(cfg.StateDir, "agent")
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	m, err := firewall.Open(cfg.StateDir, cfg.Firewall, false)
+	if err != nil {
+		return nil, err
+	}
+	var ban *model.Ban
+	var events []model.Event
+	now := time.Now()
+	switch action {
+	case "ban":
+		var fuse *model.Event
+		ban, fuse, err = m.Ban(ctx, ip, "MANUAL_BAN", reason, ttl, now)
+		if ban != nil {
+			event := detector.Event(now, "MANUAL_BAN", model.P2, ban.IP, reason)
+			event.Ban, event.NodeID = ban, cfg.NodeID
+			events = append(events, event)
+		}
+		if fuse != nil {
+			fuse.NodeID = cfg.NodeID
+			events = append(events, *fuse)
+		}
+	case "unban":
+		err = m.Unban(ctx, ip)
+	case "cleanup":
+		err = m.Cleanup(ctx)
+	}
+	if len(events) != 0 {
+		s, readErr := readState(cfg.StateDir)
+		err = errors.Join(err, readErr)
+		if readErr == nil {
+			err = errors.Join(err, saveEvents(cfg.StateDir, s, events))
+		}
+	}
+	report := Report{Events: events, Bans: m.Active(), DryRun: m.Dry()}
+	return ban, errors.Join(err, Deliver(ctx, cfg, report, now))
+}

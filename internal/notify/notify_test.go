@@ -1,0 +1,131 @@
+package notify
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vpsguard/internal/config"
+	"vpsguard/internal/model"
+)
+
+func TestCooldownAndMergedDelivery(t *testing.T) {
+	now := time.Now()
+	last := make(map[string]time.Time)
+	a := model.Event{Rule: "SQLI", TargetIP: "192.0.2.5", Severity: model.P0, Message: "first"}
+	b := model.Event{Rule: "RCE", TargetIP: a.TargetIP, Severity: model.P0, Message: "second"}
+	c := model.Event{Rule: a.Rule, TargetIP: "192.0.2.6", Severity: model.P0, Message: "third"}
+	selected := Filter([]model.Event{a, a, b, c}, last, time.Minute, now)
+	if len(selected) != 3 || len(Filter([]model.Event{a}, last, time.Minute, now.Add(time.Second))) != 0 ||
+		len(Filter([]model.Event{a}, last, time.Minute, now.Add(time.Minute))) != 1 {
+		t.Fatal("cooldown keys or expiry are incorrect")
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var got struct{ Events []model.Event }
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&got) != nil || len(got.Events) != 3 {
+			t.Errorf("expected one combined POST with three events")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	if err := Send(context.Background(), []config.Channel{{Type: "webhook", URL: server.URL}}, selected, now); err != nil || calls.Load() != 1 {
+		t.Fatalf("merged delivery calls=%d err=%v", calls.Load(), err)
+	}
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestChannelFormatsAndRedirects(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	e := model.Event{Rule: "TEST", Severity: model.P2, Message: "quoted \"example\""}
+	events := []model.Event{e}
+	var leaked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/external", http.StatusTemporaryRedirect)
+			return
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("invalid %s JSON: %v", r.URL.Path, err)
+			return
+		}
+		switch r.URL.Path {
+		case "/feishu":
+			const secret = "synthetic-test-value"
+			timestamp := strconv.FormatInt(at.Unix(), 10)
+			algorithm := hmac.New(sha256.New, []byte(timestamp+"\n"+secret))
+			want := base64.StdEncoding.EncodeToString(algorithm.Sum(nil))
+			if payload["timestamp"] != timestamp || payload["sign"] != want || payload["msg_type"] != "text" {
+				t.Errorf("invalid Feishu signature or body")
+			}
+			fmt.Fprint(w, `{"code":0}`)
+		case "/sms":
+			if !strings.Contains(r.URL.Query().Get("body"), e.Message) || !strings.Contains(r.Header.Get("X-Message"), e.Message) ||
+				!strings.Contains(fmt.Sprint(payload["text"]), e.Message) {
+				t.Error("SMS URL, header or JSON expansion failed")
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/botexample/sendMessage":
+			if payload["chat_id"] != "example-room" || !strings.Contains(fmt.Sprint(payload["text"]), e.Message) {
+				t.Error("invalid Telegram payload")
+			}
+			fmt.Fprint(w, `{"ok":true}`)
+		case "/slack":
+			if payload["text"] == nil {
+				t.Error("missing Slack text")
+			}
+		case "/ding", "/wecom":
+			if payload["msgtype"] != "text" || payload["text"] == nil {
+				t.Error("missing channel text")
+			}
+			fmt.Fprint(w, `{"errcode":0}`)
+		case "/external":
+			leaked.Add(1)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client := Client()
+	client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.telegram.org" {
+			rewrite, err := http.NewRequestWithContext(r.Context(), r.Method, server.URL+r.URL.Path, r.Body)
+			if err != nil {
+				return nil, err
+			}
+			rewrite.Header = r.Header.Clone()
+			r = rewrite
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	for _, channel := range []config.Channel{
+		{Type: "feishu", URL: server.URL + "/feishu", Secret: "synthetic-test-value"},
+		{Type: "sms", URL: server.URL + "/sms?body={{message}}", Headers: map[string]string{"X-Message": "{{message}}"}, Body: `{"text":"{{message}}"}`},
+		{Type: "telegram", Token: "example", ChatID: "example-room"},
+		{Type: "webhook", URL: server.URL + "/ding", Format: "dingtalk"},
+		{Type: "webhook", URL: server.URL + "/wecom", Format: "wecom"},
+		{Type: "webhook", URL: server.URL + "/slack", Format: "slack"},
+	} {
+		if err := send(context.Background(), client, channel, events, at); err != nil {
+			t.Errorf("%s/%s: %v", channel.Type, channel.Format, err)
+		}
+	}
+	if err := send(context.Background(), client, config.Channel{Type: "webhook", URL: server.URL + "/redirect"}, events, at); err == nil || leaked.Load() != 0 {
+		t.Fatalf("redirect protection failure: %v", err)
+	}
+}

@@ -1,0 +1,29 @@
+{
+  "node_id": "node-1",
+  "state_dir": ".vpsguard",
+  "poll_interval": "15s",
+  "max_log_bytes": 524288,
+  "nginx_logs": ["/var/log/nginx/*access*.log"],
+  "ssh_logs": ["/var/log/auth.log", "/var/log/secure"],
+  "ssh_key_only": false,
+  "ssh_key_allow": [],
+  "authorized_keys": [],
+  "web_roots": [],
+  "web_window": "10m",
+  "admin_paths": ["/manage/common/login", "/admin/login"],
+  "window": "5m",
+  "admin_threshold": 30,
+  "scan_threshold": 60,
+  "sensitive_threshold": 5,
+  "ssh_threshold": 20,
+  "firewall": {
+    "backend": "auto",
+    "dry_run": true,
+    "allow_ips": [],
+    "ttl": "1h",
+    "window": "1h",
+    "limit": 50
+  },
+  "cooldown": "30m",
+  "notifications": []
+}

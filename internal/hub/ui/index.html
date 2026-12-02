@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VPSGuard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="identity"><span aria-hidden="true"></span><h1>VPSGuard</h1></div>
+    <form id="access">
+      <label for="token">Read token</label>
+      <input id="token" type="password" required autocomplete="off" spellcheck="false" maxlength="256">
+      <button id="load" type="submit">Load overview</button>
+    </form>
+  </header>
+  <main>
+    <p id="status" role="status">Enter your read token to view monitored nodes.</p>
+    <div id="overview" hidden>
+      <section aria-labelledby="node-heading">
+        <h2 id="node-heading">Nodes</h2>
+        <div class="table"><table><thead><tr><th scope="col">Node</th><th scope="col">Status</th><th scope="col">Last heartbeat</th><th scope="col">Bans</th></tr></thead><tbody id="nodes"></tbody></table></div>
+      </section>
+      <section aria-labelledby="event-heading">
+        <h2 id="event-heading">Recent alerts</h2>
+        <div class="table"><table><thead><tr><th scope="col">Time</th><th scope="col">Severity</th><th scope="col">Rule</th><th scope="col">Node</th><th scope="col">Source IP</th><th scope="col">Details</th></tr></thead><tbody id="events"></tbody></table></div>
+      </section>
+      <section aria-labelledby="ban-heading">
+        <h2 id="ban-heading">Last reported bans</h2>
+        <div class="table"><table><thead><tr><th scope="col">Node</th><th scope="col">IP address</th><th scope="col">Reason</th><th scope="col">Backend</th><th scope="col">Expires</th></tr></thead><tbody id="bans"></tbody></table></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

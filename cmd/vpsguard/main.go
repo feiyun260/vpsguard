@@ -1,0 +1,182 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"vpsguard/internal/config"
+	"vpsguard/internal/engine"
+	"vpsguard/internal/hub"
+	"vpsguard/internal/model"
+	"vpsguard/internal/notify"
+	"vpsguard/internal/store"
+)
+
+const version = "0.1.0"
+
+const usage = "usage: vpsguard <agent|hub|init|doctor|ban|unban|cleanup|status|test-notify|version> [options]"
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, out, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	command := args[0]
+	args = args[1:]
+	if command == "--help" || command == "-h" {
+		fmt.Fprintln(out, usage)
+		return nil
+	}
+	if command == "version" {
+		if len(args) != 0 {
+			return errors.New("version takes no arguments")
+		}
+		fmt.Fprintln(out, "vpsguard "+version)
+		return nil
+	}
+	flags := flag.NewFlagSet("vpsguard "+command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	path := flags.String("config", "vpsguard.json", "JSON configuration path")
+	var once, dry bool
+	var mode, ttlText, reason, ip string
+	switch command {
+	case "agent":
+		flags.BoolVar(&once, "once", false, "run one poll and exit")
+		flags.BoolVar(&dry, "dry-run", false, "do not modify firewall rules")
+	case "init", "doctor":
+		flags.StringVar(&mode, "mode", "agent", "agent or hub")
+	case "ban", "unban":
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			ip, args = args[0], args[1:]
+		}
+		if command == "ban" {
+			flags.StringVar(&ttlText, "ttl", "", "duration, defaults to firewall.ttl")
+			flags.StringVar(&reason, "reason", "Operator-requested ban", "audit reason")
+		}
+	case "hub", "status", "cleanup", "test-notify":
+	default:
+		return errors.New(usage)
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if command == "ban" || command == "unban" {
+		if ip == "" && flags.NArg() == 1 {
+			ip = flags.Arg(0)
+		} else if ip == "" || flags.NArg() != 0 {
+			return errors.New("exactly one IP address is required")
+		}
+	} else if flags.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+	if command == "init" {
+		if err := config.Init(*path, mode); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "created "+*path)
+		return nil
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	switch command {
+	case "agent":
+		return agent(ctx, cfg, once, dry, out, stderr)
+	case "hub":
+		lock, err := store.Lock(cfg.StateDir, "hub")
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		h, err := hub.Open(cfg)
+		if err != nil {
+			return err
+		}
+		return h.Run(ctx, func(err error) { fmt.Fprintln(stderr, err) })
+	case "doctor":
+		if mode == "hub" {
+			if err := cfg.Hub.ValidateServer(); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "hub configuration: valid")
+			fmt.Fprintf(out, "notification configuration: %d valid channel(s)\n", len(cfg.Notifications))
+			return nil
+		}
+		if mode != "agent" {
+			return errors.New("doctor mode must be agent or hub")
+		}
+		lines, err := engine.Doctor(ctx, cfg)
+		for _, line := range lines {
+			fmt.Fprintln(out, line)
+		}
+		return err
+	case "ban", "unban", "cleanup":
+		if ttlText == "" {
+			ttlText = cfg.Firewall.TTL
+		}
+		ban, err := engine.Manage(ctx, cfg, command, ip, reason, config.Duration(ttlText))
+		if ban != nil {
+			err = errors.Join(err, json.NewEncoder(out).Encode(ban))
+		} else if err == nil {
+			fmt.Fprintln(out, "completed; use vpsguard status to inspect tracked bans")
+		}
+		return err
+	case "status":
+		report, err := engine.Status(cfg)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(report)
+	case "test-notify":
+		if len(cfg.Notifications) == 0 {
+			return errors.New("no notification channels are configured")
+		}
+		now := time.Now()
+		return notify.Send(ctx, cfg.Notifications, []model.Event{{
+			At: now, NodeID: cfg.NodeID, Rule: "TEST_NOTIFY", Severity: model.P2, Message: "VPSGuard notification test",
+		}}, now)
+	}
+	return errors.New(usage)
+}
+
+func agent(ctx context.Context, cfg config.Config, once, dry bool, out, stderr io.Writer) error {
+	logger := log.New(stderr, "", log.LstdFlags)
+	for ctx.Err() == nil {
+		report, err := engine.Round(ctx, cfg, dry, time.Now())
+		if once || len(report.Events) != 0 {
+			err = errors.Join(err, json.NewEncoder(out).Encode(report))
+		}
+		if once {
+			return err
+		}
+		if err != nil && ctx.Err() == nil {
+			logger.Print(err)
+		}
+		timer := time.NewTimer(config.Duration(cfg.PollInterval))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	return nil
+}

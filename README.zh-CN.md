@@ -1,0 +1,86 @@
+# VPSGuard
+
+VPSGuard 是小型 Linux 服务器的安全哨兵。一个 Go 静态二进制可运行节点探针，也可运行可选的多机只读看板。默认只告警和记录模拟封禁，状态保存在本机。无需第三方 Go 包或数据库。
+
+| 能力 | 用途 |
+| --- | --- |
+| Nginx、OpenSSH 日志 | 识别常见注入特征、敏感路径扫描、后台和 SSH 爆破。增量读取，每轮有字节上限。 |
+| 文件监控 | 发现新增 SSH 公钥，以及指定 Web 目录内近期变动的脚本。 |
+| 本机响应 | 启用后可通过 UFW、firewalld 或 iptables 临时封禁来源地址。 |
+| 告警和看板 | 合并推送告警，可集中查看节点在线状态、近期告警和最后上报的封禁。 |
+
+它适合独立站长和小团队，和 WAF、云防护配合。探针根据访问后生成的日志判断，无法缓解上游链路拥塞。
+
+[English](README.md) · [现行规格](docs/CURRENT.md)
+
+## 宝塔和 Linux 五分钟接入
+
+用 Go 1.25 或更新版本编译。目标 Linux 机器只需复制二进制，启用实封时使用机器现有防火墙。
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o vpsguard ./cmd/vpsguard
+sudo install -m 0755 vpsguard /usr/local/bin/vpsguard
+sudo install -d -m 0700 /etc/vpsguard
+sudo vpsguard init --mode agent --config /etc/vpsguard/agent.json
+sudoedit /etc/vpsguard/agent.json
+```
+
+1. 给每台节点设置唯一的 `node_id`。用 systemd 时把 `state_dir` 设为 `/var/lib/vpsguard-agent`。保留默认的 `firewall.dry_run: true`。
+2. 宝塔环境生成 `/www/wwwlogs/*.log` 并从面板配置的 `title` 发现节点别名。普通 Linux 默认检查 `/var/log/nginx/*access*.log`。确认只匹配访问日志。解析器读取 Nginx combined 格式的开头并取首列为来源 IP。站点有反向代理时，只信任明确配置的代理回传 IP，并将代理、运维网和跳板机加入 `allow_ips`。
+3. `ssh_logs` 指向机器可读的 `/var/log/auth.log` 或 `/var/log/secure`。只写 journald 的机器先配置文件转发。可用 `ssh-keygen -lf` 获取允许的指纹，填入 `ssh_key_allow`，把各账号的 `authorized_keys` 加入监控。如果机器实际仅允许密钥登录，设置 `ssh_key_only`。把要监控的应用目录填入 `web_roots`。
+4. 自检并启动。首次巡检把现有日志游标设到末尾，并记录已存在的公钥作为基线，之后处理追加内容。
+
+```sh
+sudo vpsguard doctor --config /etc/vpsguard/agent.json
+sudo vpsguard agent --config /etc/vpsguard/agent.json --once --dry-run
+sudo install -m 0644 deploy/vpsguard-agent.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now vpsguard-agent
+sudo vpsguard status --config /etc/vpsguard/agent.json
+```
+
+用 cron 时按固定间隔运行 `agent --once`，保持同一份配置和状态目录。每台防火墙只运行一个探针实例，状态目录只允许服务账号写入。
+
+## 防误封与回滚
+
+先在 dry-run 核对 IP 归属、告警和防火墙，再考虑实封。内置豁免覆盖回环、私网、链路本地地址、配置白名单和活跃 SSH 来源。无法核实活跃 SSH 来源时拒绝新增实封。会话检查与防火墙改规则是两个系统操作，启用时应保留带外运维入口。
+
+封禁记录先写盘再改规则。TTL 到期后由持续运行的探针或 cron 负责解封。单位时间达到上限会暂停新增封禁，包括手工操作。UFW 先核验规则归属，再按规则内容删除，避免与其他工具同时改规则。firewalld 在默认 zone 中使用运行时 rich rule，重载可能清除规则。iptables 仅在独立链中增删封禁，清理后可能保留空链和专用跳转。
+
+```sh
+sudo vpsguard ban 192.0.2.15 --ttl 24h --reason "已核对来源" --config /etc/vpsguard/agent.json
+sudo vpsguard unban 192.0.2.15 --config /etc/vpsguard/agent.json
+sudo vpsguard cleanup --config /etc/vpsguard/agent.json
+```
+
+示例 IP 是文档地址。要下线探针或切回 dry-run 并移除既有规则时，先在实封模式运行 `cleanup`。任何 dry-run 巡检都不会修改防火墙。
+
+## 接入告警
+
+在私有配置中设置 `notifications`。每个通道每轮收到一批告警，同一条规则和来源默认冷却 30 分钟。发送结果可从服务日志查看，运行 `vpsguard test-notify --config /etc/vpsguard/agent.json` 验证实际通道。
+
+| 类型 | 字段 |
+| --- | --- |
+| `feishu` | `url`，可选签名 `secret` |
+| `webhook` | `url`、可选 `headers`，`format` 可设为 `generic`、`dingtalk`、`wecom`、`slack` |
+| `sms` | `url`、`headers`、`body`，`format` 可设为 `json`、`form`、`raw` |
+| `telegram` | `token`、`chat_id` |
+
+短信通道的 URL 查询参数、请求头值和请求体支持 `{{message}}`。JSON 请求体内放在字符串引号里面，例如 `{"text":"{{message}}"}`。消息发送设有超时且拒绝重定向，发送失败会报错，历史告警仍保留在本地。
+
+## 多机只读看板
+
+运行 `vpsguard init --mode hub --config hub.json` 生成独立的读、写令牌和权限为 0600 的配置文件。启动 `vpsguard hub --config hub.json`，打开 `http://127.0.0.1:18990`，在看板输入读令牌。每台探针配置 `hub.url` 和 `hub.write_token`。远程访问请使用受信 HTTPS 反向代理或专用隧道。本地反向代理可继续用默认回环监听。
+
+用 [hub systemd 单元](deploy/vpsguard-hub.service) 时，配置放在 `/etc/vpsguard/hub.json`，把 `state_dir` 设为 `/var/lib/vpsguard-hub`，与探针分开。接口、规则和运行限制见[现行规格](docs/CURRENT.md)。
+
+## 本地验证和构建
+
+```sh
+go vet ./...
+go test -race -v ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o vpsguard ./cmd/vpsguard
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vpsguard ./cmd/vpsguard
+```
+
+[MIT 许可证](LICENSE)

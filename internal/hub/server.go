@@ -1,0 +1,281 @@
+package hub
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"vpsguard/internal/config"
+	"vpsguard/internal/model"
+	"vpsguard/internal/notify"
+	"vpsguard/internal/store"
+)
+
+//go:embed ui/*
+var assets embed.FS
+
+const (
+	maxBody    = 1 << 20
+	maxNodes   = 64
+	maxHistory = 512
+)
+
+type Node struct {
+	model.Heartbeat
+	LastSeen time.Time `json:"last_seen"`
+	Online   bool      `json:"online"`
+}
+
+type data struct {
+	Nodes  map[string]Node `json:"nodes"`
+	Events []model.Event   `json:"events"`
+}
+
+type Overview struct {
+	Nodes  []Node        `json:"nodes"`
+	Events []model.Event `json:"events"`
+}
+
+type Hub struct {
+	cfg         config.Config
+	path        string
+	mu          sync.Mutex
+	state       data
+	offlineSent map[string]bool
+}
+
+func Open(cfg config.Config) (*Hub, error) {
+	if err := cfg.Hub.ValidateServer(); err != nil {
+		return nil, err
+	}
+	h := &Hub{
+		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"),
+		state: data{Nodes: make(map[string]Node)}, offlineSent: make(map[string]bool),
+	}
+	if err := store.Read(h.path, &h.state); err != nil {
+		return nil, err
+	}
+	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory {
+		return nil, errors.New("invalid stored hub state")
+	}
+	return h, nil
+}
+
+func (h *Hub) Handler() http.Handler {
+	mux := http.NewServeMux()
+	ui, err := fs.Sub(assets, "ui")
+	if err != nil {
+		panic(err)
+	}
+	files := http.FileServerFS(ui)
+	mux.Handle("GET /{$}", files)
+	mux.Handle("GET /app.js", files)
+	mux.Handle("GET /style.css", files)
+	mux.Handle("POST /api/v1/heartbeat", auth(h.cfg.Hub.WriteToken, h.heartbeat))
+	mux.Handle("POST /api/v1/events", auth(h.cfg.Hub.WriteToken, h.events))
+	mux.Handle("GET /api/v1/overview", auth(h.cfg.Hub.ReadToken, h.overview))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Cache-Control", "no-store")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func auth(token string, next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := "Bearer " + token
+		values := r.Header.Values("Authorization")
+		if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(want)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	})
+}
+
+func decode(w http.ResponseWriter, r *http.Request, dest any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	defer r.Body.Close()
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(dest)
+	if err == nil {
+		err = decoder.Decode(new(any))
+		if err == io.EOF {
+			return true
+		}
+	}
+	var tooLarge *http.MaxBytesError
+	if r.ContentLength > maxBody || errors.As(err, &tooLarge) {
+		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+	} else {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	}
+	return false
+}
+
+func validIP(text string) bool {
+	ip, err := netip.ParseAddr(text)
+	return err == nil && ip.Zone() == ""
+}
+
+func validBan(b model.Ban) bool {
+	return validIP(b.IP) && len(b.Reason) <= 512 && config.ValidNode(b.Rule) &&
+		!b.CreatedAt.IsZero() && b.ExpiresAt.After(b.CreatedAt) &&
+		slices.Contains([]string{"ufw", "firewalld", "iptables", "noop"}, b.Backend)
+}
+
+func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request) {
+	var hb model.Heartbeat
+	if !decode(w, r, &hb) {
+		return
+	}
+	if !config.ValidNode(hb.NodeID) || len(hb.Alias) > 256 || len(hb.Bans) > 512 {
+		http.Error(w, "invalid heartbeat", http.StatusBadRequest)
+		return
+	}
+	for _, ban := range hb.Bans {
+		if !validBan(ban) || ban.DryRun {
+			http.Error(w, "invalid active ban", http.StatusBadRequest)
+			return
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	old, exists := h.state.Nodes[hb.NodeID]
+	if !exists && len(h.state.Nodes) >= maxNodes {
+		http.Error(w, "node capacity reached", http.StatusInsufficientStorage)
+		return
+	}
+	h.state.Nodes[hb.NodeID] = Node{Heartbeat: hb, LastSeen: time.Now().UTC(), Online: true}
+	if err := store.Write(h.path, h.state); err != nil {
+		if exists {
+			h.state.Nodes[hb.NodeID] = old
+		} else {
+			delete(h.state.Nodes, hb.NodeID)
+		}
+		http.Error(w, "cannot persist heartbeat", http.StatusInsufficientStorage)
+		return
+	}
+	delete(h.offlineSent, hb.NodeID)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Hub) events(w http.ResponseWriter, r *http.Request) {
+	var batch model.EventBatch
+	if !decode(w, r, &batch) {
+		return
+	}
+	if !config.ValidNode(batch.NodeID) || len(batch.Events) == 0 || len(batch.Events) > 128 {
+		http.Error(w, "invalid event batch", http.StatusBadRequest)
+		return
+	}
+	for i := range batch.Events {
+		event := &batch.Events[i]
+		if !config.ValidNode(event.Rule) || len(event.Message) > 2048 || event.At.IsZero() ||
+			(event.TargetIP != "" && !validIP(event.TargetIP)) || (event.Ban != nil && !validBan(*event.Ban)) ||
+			!slices.Contains([]model.Severity{model.P0, model.P1, model.P2}, event.Severity) {
+			http.Error(w, "invalid event", http.StatusBadRequest)
+			return
+		}
+		event.NodeID = batch.NodeID
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	old := h.state.Events
+	h.state.Events = append(h.state.Events, batch.Events...)
+	if len(h.state.Events) > maxHistory {
+		h.state.Events = slices.Clone(h.state.Events[len(h.state.Events)-maxHistory:])
+	}
+	if err := store.Write(h.path, h.state); err != nil {
+		h.state.Events = old
+		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Hub) snapshot(now time.Time) Overview {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := Overview{Nodes: make([]Node, 0, len(h.state.Nodes)), Events: append([]model.Event{}, h.state.Events...)}
+	for _, node := range h.state.Nodes {
+		node.Online = h.online(now, node)
+		out.Nodes = append(out.Nodes, node)
+	}
+	slices.SortFunc(out.Nodes, func(a, b Node) int { return strings.Compare(a.NodeID, b.NodeID) })
+	slices.Reverse(out.Events)
+	return out
+}
+
+func (h *Hub) overview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(h.snapshot(time.Now()))
+}
+
+func (h *Hub) online(now time.Time, node Node) bool {
+	return now.Sub(node.LastSeen) < config.Duration(h.cfg.Hub.OfflineAfter)
+}
+
+func (h *Hub) offlineEvents(now time.Time) []model.Event {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var events []model.Event
+	for id, node := range h.state.Nodes {
+		if !h.online(now, node) && !h.offlineSent[id] {
+			h.offlineSent[id] = true
+			events = append(events, model.Event{
+				At: now, Rule: "NODE_OFFLINE", Severity: model.P1, NodeID: id,
+				Message: "No heartbeat received within the configured interval",
+			})
+		}
+	}
+	return events
+}
+
+func (h *Hub) Run(ctx context.Context, logError func(error)) error {
+	server := &http.Server{
+		Addr: h.cfg.Hub.Listen, Handler: h.Handler(), ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServe() }()
+	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case now := <-ticker.C:
+			if len(h.cfg.Notifications) != 0 {
+				if err := notify.Send(ctx, h.cfg.Notifications, h.offlineEvents(now), now); err != nil && ctx.Err() == nil {
+					logError(fmt.Errorf("offline alerts: %w", err))
+				}
+			}
+		case <-ctx.Done():
+			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := server.Shutdown(shutdown)
+			cancel()
+			if err != nil {
+				_ = server.Close()
+			}
+			return err
+		}
+	}
+}

@@ -1,0 +1,86 @@
+# VPSGuard
+
+VPSGuard monitors Nginx, OpenSSH and web roots on a Linux server. One statically built Go binary runs the node agent and an optional read-only fleet dashboard. The agent starts in dry-run mode and stores its state locally. No third-party Go packages or database are required.
+
+| Component | What it does |
+| --- | --- |
+| Nginx and OpenSSH logs | Detects suspicious requests and repeated authentication failures. Reads incrementally with bounded per-poll I/O. |
+| File checks | Detects new SSH keys and recently changed executable files in selected web roots. |
+| Local response | Can temporarily deny source IPs through UFW, firewalld or iptables. |
+| Notifications and hub | Sends grouped alerts and optionally reports node health, recent events and tracked bans to a small central service. |
+
+VPSGuard complements a WAF or upstream DDoS filtering. Use it for local detection and response on small servers. It observes logs after the application receives a request and cannot mitigate upstream link saturation.
+
+[简体中文](README.zh-CN.md) · [Current specification](docs/CURRENT.md)
+
+## Five-minute Linux or BaoTa setup
+
+Build with Go 1.25 or later. The target Linux server only needs the binary. Live blocking uses the host's existing firewall tools.
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o vpsguard ./cmd/vpsguard
+sudo install -m 0755 vpsguard /usr/local/bin/vpsguard
+sudo install -d -m 0700 /etc/vpsguard
+sudo vpsguard init --mode agent --config /etc/vpsguard/agent.json
+sudoedit /etc/vpsguard/agent.json
+```
+
+1. Choose a unique `node_id` and set `state_dir` to `/var/lib/vpsguard-agent` for systemd. Leave `firewall.dry_run` set to `true`.
+2. On BaoTa (BT Panel), `init` detects the local panel configuration and configures `/www/wwwlogs/*.log` plus alias discovery from its `title` field. On other Linux hosts, it uses `/var/log/nginx/*access*.log`. Narrow the glob to actual access logs. The parser accepts the Nginx combined-log prefix and uses the first column as the client IP. With a proxy, set Nginx real-IP handling to trust only your proxies and add those proxies and management endpoints to `allow_ips`.
+3. Point `ssh_logs` at the readable OpenSSH auth log (`/var/log/auth.log` or `/var/log/secure`). If services log only to journald, configure forwarding to a readable file first. Set `ssh_key_allow` from `ssh-keygen -lf` output, list each relevant `authorized_keys` file, and set `ssh_key_only` when that is your actual SSH policy. Set `web_roots` to small application roots that you want to watch.
+4. Verify and start. The first poll checkpoints logs at EOF and establishes the current authorized-key baseline. Future polls read appended entries.
+
+```sh
+sudo vpsguard doctor --config /etc/vpsguard/agent.json
+sudo vpsguard agent --config /etc/vpsguard/agent.json --once --dry-run
+sudo install -m 0644 deploy/vpsguard-agent.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now vpsguard-agent
+sudo vpsguard status --config /etc/vpsguard/agent.json
+```
+
+For cron, run `agent --once` on a regular schedule with the same config and state directory. Run one agent per host firewall. The state directory must be dedicated to VPSGuard and writable only by its service account.
+
+## Safe blocking
+
+Keep dry-run enabled until log attribution, alerts, allowlist and backend behavior are verified. Review shared gateways, CDN addresses and management networks before enabling live blocking. VPSGuard refuses loopback, private and link-local IPs, static allows, and active SSH peers. If live SSH peer inspection fails, the agent refuses to add a rule. Session inspection and firewall mutation are separate OS operations. Maintain out-of-band access when enabling live response.
+
+Live bans have a TTL and stay in a persistent rollback registry. An hourly fuse pauses new bans at the configured limit, including manual requests. Keep the agent or cron running to remove expired rules. Use a dedicated host or serialize changes with other firewall managers. UFW verifies ownership from the rule list before deleting by rule specification. Serialize UFW changes with other firewall managers. The firewalld adapter applies runtime rules to the default zone. A reload can remove them. The iptables adapter uses owned rules and a dedicated chain. Cleanup may leave an empty owned chain and jump in place.
+
+```sh
+sudo vpsguard ban 192.0.2.15 --ttl 24h --reason "Operator-reviewed source" --config /etc/vpsguard/agent.json
+sudo vpsguard unban 192.0.2.15 --config /etc/vpsguard/agent.json
+sudo vpsguard cleanup --config /etc/vpsguard/agent.json
+```
+
+The example uses a documentation address. Run `cleanup` before disabling live mode or removing the agent when you want to remove all tracked rules. Dry-run, including `agent --dry-run`, leaves both new and existing host rules untouched.
+
+## Notifications
+
+Set `notifications` to a list of channels. Keep the configuration file private. Each channel receives a batch per poll, with a default 30-minute cooldown for the same rule and source.
+
+| Type | Fields |
+| --- | --- |
+| `feishu` | `url`, optional signing `secret` |
+| `webhook` | `url`, optional `headers`, `format` of `generic`, `dingtalk`, `wecom` or `slack` |
+| `sms` | `url`, `headers`, `body`, `format` of `json`, `form` or `raw` |
+| `telegram` | `token`, `chat_id` |
+
+SMS supports `{{message}}` in URL queries, header values and the body. For JSON templates put the placeholder inside a quoted string, for example `{"text":"{{message}}"}`. HTTP timeouts and redirects are handled locally. Delivery is best effort. Check service logs and use `vpsguard test-notify --config /etc/vpsguard/agent.json` to verify each provider.
+
+## Optional fleet hub
+
+`vpsguard init --mode hub --config hub.json` generates distinct read/write tokens in a mode-0600 file. Run `vpsguard hub --config hub.json`, then open `http://127.0.0.1:18990` and paste the read token into the dashboard. For each agent configure `hub.url` and `hub.write_token`. Use HTTPS through a trusted reverse proxy or a private tunnel for remote access. Keep the default loopback bind when using a local proxy.
+
+For the [hub systemd unit](deploy/vpsguard-hub.service), store the config at `/etc/vpsguard/hub.json` and set its `state_dir` to `/var/lib/vpsguard-hub`. The hub uses a separate state directory from the agent. The API and alert rules are listed in the [current specification](docs/CURRENT.md).
+
+## Verify and build
+
+```sh
+go vet ./...
+go test -race -v ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o vpsguard ./cmd/vpsguard
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vpsguard ./cmd/vpsguard
+```
+
+[MIT License](LICENSE)

@@ -1,0 +1,19 @@
+[Unit]
+Description=VPSGuard node agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vpsguard agent --config /etc/vpsguard/agent.json
+StateDirectory=vpsguard-agent
+WorkingDirectory=/var/lib/vpsguard-agent
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

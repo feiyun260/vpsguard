@@ -1,47 +1,57 @@
-# VPSGuard 现行架构与规格基线
+# VPSGuard v0.1.0 现行规格
 
-> 本文件是仓库内唯一现行规格真源；任何核心业务、接口契约、模块边界或部署形态变更，须在同一次 Git commit 同步更新。
+本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
-## 1. 系统定位与技术栈
-- **定位**：面向中小团队与独立站长（含宝塔 / 1Panel / 裸机 Linux）的零侵入服务器安全哨兵——单二进制同时支持「节点轻探针（检测 + 多通道告警 + 防误封自动封禁）」与「可选轻量中心看台（多机状态与告警聚合）」。
-- **技术栈**：Go（纯标准库优先、`CGO_ENABLED=0` 静态单二进制，内置 `embed.FS` 离线看板，零外部数据库依赖，使用原子 JSON/JSONL 状态文件）。
-- **测试与校验命令**：
-  - `go vet ./...`
-  - `go test -race ./...`
-  - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/vpsguard-linux-amd64 ./cmd/vpsguard`
+## 部署形态与模块边界
 
-## 2. 目录所有权与依赖方向
-| 目录 | 唯一职责 | 允许依赖 | 禁止依赖 |
-|---|---|---|---|
-| `cmd/vpsguard` | CLI 入口（`agent` / `hub` / `init` / `doctor` / `ban` / `unban` / `test-notify` / `version`） | `internal/*` | 业务规则硬编码 |
-| `internal/config` | 配置解析、校验、默认模板与初始化向导 | 标准库 | 其他业务层 |
-| `internal/model` | 统一事件、告警级别（P0/P1/P2）、封禁记录与心跳数据结构 | 标准库 | 其他内部包 |
-| `internal/detector` | 多攻击面检测器（Nginx SQLi/RCE/敏感路径/后台爆破/404扫描、SSH 爆破/密码登录/陌生密钥指纹/新增密钥、Webshell 落地新增 PHP） | `internal/model`, `internal/config` | 防火墙/通知/HTTP |
-| `internal/firewall` | 防火墙适配器（`ufw` / `firewalld` / `iptables` / `noop-dryrun`）、白名单豁免、TTL 到期自动解封与封禁率熔断 | `internal/model`, `internal/config` | 检测器/HTTP |
-| `internal/notify` | 多通道通知与冷却去重（飞书 Webhook、通用 Webhook、钉钉/企业微信兼容、自定义短信 HTTP 网关、Telegram） | `internal/model`, `internal/config` | 检测器/防火墙 |
-| `internal/engine` | 编排单轮/常驻巡检状态机（读取偏移量增量消费日志 → 跑检测器 → 冷却去重 → 触发安全封禁 → 发告警 → 上报中心） | `internal/*` | `cmd/*` |
-| `internal/hub` | 可选轻量中心看台服务（Token 鉴权上报 API + 内置零外链只读 Web UI 看板 + 离线节点告警） | `internal/model`, `internal/config`, `internal/store`, `internal/notify` | `internal/detector`, `internal/firewall` |
-| `internal/store` | 轻量并发安全状态持久化（日志读取偏移、活跃封禁表、历史告警环形缓冲） | `internal/model` | 外部数据库 |
+Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm64 可用 `CGO_ENABLED=0` 交叉编译。实封依赖目标 Linux 现有 UFW、firewalld 或 iptables/ip6tables；dry-run 不执行防火墙修改。单机 JSON 状态使用锁、私有文件和原子替换，依赖本地磁盘。
 
-## 3. 外部契约硬边界
-- **CLI 子命令**：`vpsguard agent` / `vpsguard hub` / `vpsguard init` / `vpsguard doctor` / `vpsguard ban <ip>` / `vpsguard unban <ip>` / `vpsguard status` / `vpsguard test-notify` / `vpsguard version`
-- **配置文件**：JSON（零第三方依赖）或极简结构化配置（默认 `vpsguard.json`），支持自动发现宝塔面板站点日志（`/www/wwwlogs/*.log`）与宝塔别名（`/www/server/panel/config/config.json` `title` 字段）
-- **Hub HTTP API**（Bearer Token 鉴权）：
-  - `POST /api/v1/heartbeat`（节点状态与摘要上报）
-  - `POST /api/v1/events`（告警与封禁事件上报）
-  - `GET /api/v1/overview`（多机总览 JSON，含主机、在线状态、近期告警与当前封禁）
-  - `GET /`（内置 `embed.FS` 轻量单页只读看板，零外链 CDN）
+| 目录 | 职责 |
+| --- | --- |
+| `cmd/vpsguard` | 解析参数、处理 SIGINT/SIGTERM、启动轮询或 HTTP 服务 |
+| `internal/hub` | 鉴权上报、聚合、离线提醒和 embed.FS 看板 |
+| `internal/engine` | 编排增量监控、去重、封禁、状态、通知和上报 |
+| `internal/detector` | 日志识别、密钥基线和 Web 文件巡检 |
+| `internal/firewall` | 所有封禁入口共用的白名单、命令适配、持久 TTL 和熔断 |
+| `internal/notify`、`internal/store`、`internal/config` | 通知协议、持久化原语、唯一配置 Schema |
+| `internal/model` | 各层共享的事件、封禁和心跳数据结构 |
 
-## 4. 核心安全防线与防误封铁律
-- **检测覆盖（汲取真实线上攻防经验）**：
-  1. **Web 攻击面（Nginx 增量读取）**：低频精准 SQL 注入（`UNION SELECT` / `extractvalue` / `updatexml` / `SLEEP(` / `INTO OUTFILE`）、RCE/代码执行（`invokefunction` / `call_user_func` / `eval(` / `base64_decode` / `pearcmd`）、后台登录爆破（可配置合理阈值，支持按单 IP 统计且不依赖 UA）、高频 404/403 扫描、敏感文件（`/.env` / `/.git`）探测；
-  2. **SSH 攻击面**：SSH 暴力破解（高频失败登录）、密码登录成功 P0 告警、非白名单公钥指纹登录 P0 告警、`authorized_keys` 异常新增公钥 P0 告警；
-  3. **Webshell / 文件落地**：指定 webroot（自动排除 `runtime` / `vendor` / `.git` / `node_modules`）下新创建/修改的可疑脚本文件（`.php`/`.jsp`/`.asp`）P0 告警（带内容特征辅助判断）。
-- **防误封铁律**：
-  - 永不封禁回环/私网/静态白名单/活跃 SSH 客户端 IP；
-  - 仅对高置信度攻击或达到显式阈值的 IP 执行封禁，支持 `dry_run` 模式与单周期最大封禁数熔断；
-  - 所有封禁默认带 TTL（如 1h / 24h）并持久化，重启后自动续管到期解封。
+入口依赖编排层或共用基础模块，编排层依赖检测器和防火墙，检测和防火墙层可使用基础模块。基础模块只依赖标准库和共享数据结构。Hub 不导入检测器、防火墙或 agent 编排。
 
-## 5. 开发与发布约定
-- 开发分支：`test`；发布分支：`main`（推 GitHub 公开仓须老板明确授权）
-- 开源脱敏红线：零真实 IP、零真实域名、零真实凭据、中英文 README + MIT License + GitHub Actions CI（`go vet` + `go test -race` + Linux 交叉构建）。
+## 命令与默认值
+
+- `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
+- `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
+- `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。
+- `ban <ip> [--ttl 24h] [--reason "..."]`、`unban <ip>`、`cleanup`、`status`、`test-notify`、`hub`、`version`。除 version 外可用 `--config`，默认 `vpsguard.json`。相对状态目录以配置文件目录为基准；相对监控路径以进程工作目录为基准。
+- 通知支持飞书签名、通用 Webhook、钉钉/企业微信/Slack 格式、自定义 HTTP 短信模板和 Telegram。HTTP 单次超时 5 秒，不跟随 3xx。送达失败写服务错误日志，当前版本无持久重试队列。
+
+## 检测、封禁和状态
+
+| 检测 | 分级与动作 |
+| --- | --- |
+| `SQLI`、`RCE` | HTTP 请求目标 URL 解码后匹配明确特征，P0，可候选封禁 |
+| `ADMIN_BRUTE` | 单源 POST 到配置登录路径，5 分钟内默认 30 次，P1，可候选封禁 |
+| `SCAN_404`、`SENSITIVE_PROBE` | 单源 403/404 默认 60 次、敏感路径默认 5 次，P1，可候选封禁 |
+| `SSH_BRUTE` | 单源 OpenSSH 失败认证默认 20 次，P1，可候选封禁 |
+| `SSH_PASSWORD_LOGIN`、`SSH_UNKNOWN_KEY`、`SSH_KEY_ADDED` | 确认接受密码（仅密钥策略）、缺少白名单指纹、首次基线后新增未授权公钥，P0，只告警 |
+| `WEBSHELL_DROP` | 近期新增或修改的 PHP/JSP/ASP 脚本，检测到危险函数为 P0，其他近期改动为 P1，只告警 |
+
+- 首次发现的日志从 EOF 开始，之后按设备号、inode、offset 处理追加；替换或观测到文件变短后从头读。轮转前未读取的旧文件尾部可能遗漏。默认每轮合计读 512 KiB，单行上限 32 KiB。Nginx combined 前缀的首列必须是可信客户端地址。Web 行以日志时间做新鲜度检查，阈值以探针消费时间计入窗口。OpenSSH 使用可读文本日志。
+- Web 根目录只读扫描改动窗口内的脚本（默认 10 分钟）。跳过目录 `runtime`、`vendor`、`.git`、`node_modules`、`cache` 和符号链接。每根目录每轮最多检查 50,000 个条目，读取单个文件前 64 KiB。规则是启发式，应用发布时可能产生告警。
+- 封禁 IP 经 `netip.ParseAddr` 校验后以参数方式传给系统命令。自动和手动入口共享回环、私网、链路本地、静态 IP/CIDR、`SSH_CONNECTION`、`SSH_CLIENT` 和活跃会话豁免。实封前读取 `ss`，失败时保守豁免 proc TCP 表中的活动对端。无法读取时拒绝实封。SSH 会话快照与防火墙命令之间存在系统级时间差。
+- 默认 TTL 1 小时，1 小时最多 50 次实封尝试。达到阈值记录一次 P0 `BAN_FUSE`。写入回滚记录后才调用后端。到期或出现豁免时，运行中的 agent 尝试解封，失败留记录重试。模拟记录可出现在告警，永不成为活跃规则。回滚针对登记过的规则，UFW 需避免同时外部改规则，iptables 保留专用空链及跳转。规则到期依赖 agent 持续运行。
+- 单轮最多 128 条告警，持久历史保留最近 512 条。按规则与 IP 去重，无源 IP 的文件和密钥事件区分各变动对象。检测规则、事件正文和命令均不得含实际业务域名、服务器 IP 或凭据。
+
+## Hub HTTP
+
+默认监听 `127.0.0.1:18990`，上报与查询使用各自的 Bearer 令牌。Body 上限 1 MiB，单 hub 64 个节点，默认 1 分钟无心跳判为离线。状态文件保留最新心跳和 512 条近期事件。
+
+| 方法与路径 | 访问 | 内容 |
+| --- | --- | --- |
+| POST `/api/v1/heartbeat` | 写令牌 | `{node_id, alias, bans}`，bans 是该节点的最新实封快照，成功返回 204 |
+| POST `/api/v1/events` | 写令牌 | `{node_id, events}`，每批 1–128 条，成功返回 204 |
+| GET `/api/v1/overview` | 读令牌 | `{nodes, events}`，节点含 `online`、`last_seen` 和最后一次上报的 `bans` |
+| GET `/` | 公开静态页面 | 内置界面只读取查询 API，令牌不写浏览器存储，无外链 |
+
+发布门禁使用 `go vet ./...`、`go test -race -v ./...`、Linux amd64/arm64 静态交叉编译。实封后端需在隔离 Linux 上检查系统规则与回滚，再进入发布验收。

@@ -1,0 +1,231 @@
+package detector
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"vpsguard/internal/config"
+	"vpsguard/internal/model"
+)
+
+func wantRule(t *testing.T, events []model.Event, rule string, level model.Severity) {
+	t.Helper()
+	if len(events) != 1 || events[0].Rule != rule || events[0].Severity != level {
+		t.Fatalf("want %s/%s, got %+v", rule, level, events)
+	}
+}
+
+func TestWebSignatures(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	network := Network{Config: config.Defaults(), Counters: make(map[string]Counter)}
+	tests := []struct{ target, rule string }{
+		{"/search?q=UNION%20SELECT", SQLI},
+		{"/search?q=extractvalue%28", SQLI},
+		{"/search?q=updatexml%28", SQLI},
+		{"/search?q=INTO+OUTFILE", SQLI},
+		{"/search?q=sleep%28", SQLI},
+		{"/search?q=benchmark%28", SQLI},
+		{"/search?q=unIon%2F%2A%2A%2Fselect", SQLI},
+		{"/search?q=invokefunction", RCE},
+		{"/search?q=call_user_func", RCE},
+		{"/search?q=think%5Capp", RCE},
+		{"/search?q=eval%28", RCE},
+		{"/search?q=base64_decode", RCE},
+		{"/search?q=pearcmd", RCE},
+		{"/search?q=%253C%253Fphp", RCE},
+		{"/search?q=..%2F..%2Fetc%2Fpasswd", RCE},
+		{"/search?q=union+selection+asleep+evaluation+pears", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.target, func(t *testing.T) {
+			events := network.Web(webLine(now, "192.0.2.10", "GET", tc.target, 200), now)
+			if tc.rule != "" {
+				wantRule(t, events, tc.rule, model.P0)
+			} else if len(events) != 0 {
+				t.Fatalf("unexpected signature: %+v", events)
+			}
+		})
+	}
+}
+
+func webLine(at time.Time, ip, method, target string, status int) string {
+	return fmt.Sprintf(`%s - - [%s] "%s %s HTTP/1.1" %d 250 "-" "Mozilla/5.0"`,
+		ip, at.Format("02/Jan/2006:15:04:05 -0700"), method, target, status)
+}
+
+func TestWebSlidingWindows(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cfg := config.Defaults()
+	cfg.Window, cfg.AdminThreshold, cfg.ScanThreshold, cfg.SensitiveThreshold = "5s", 2, 2, 2
+	net := Network{Config: cfg, Counters: make(map[string]Counter)}
+	request := func(t time.Time, ip, method, path string, status int) []model.Event {
+		return net.Web(webLine(t, ip, method, path, status), t)
+	}
+	for _, req := range []struct{ ip, method string }{
+		{"192.0.2.3", "GET"}, {"192.0.2.3", "POST"}, {"192.0.2.4", "POST"},
+	} {
+		if e := request(now, req.ip, req.method, "/admin/login", 200); len(e) != 0 {
+			t.Fatalf("counted an unrelated attempt: %+v", e)
+		}
+	}
+	wantRule(t, request(now.Add(time.Second), "192.0.2.3", "POST", "/admin/login?from=settings", 200), AdminBrute, model.P1)
+	net.Prune(now.Add(6 * time.Second))
+	if len(net.Counters) != 0 {
+		t.Fatal("old counters were not pruned")
+	}
+	for _, tc := range []struct {
+		path   string
+		status int
+		rule   string
+	}{{"/missing", 404, Scan404}, {"/.git/config", 200, SensitiveProbe}, {"/.env", 200, SensitiveProbe}} {
+		net.Counters = make(map[string]Counter)
+		if len(request(now, "192.0.2.5", "GET", tc.path, tc.status)) != 0 {
+			t.Fatal("alerted before threshold")
+		}
+		wantRule(t, request(now, "192.0.2.5", "GET", tc.path, tc.status), tc.rule, model.P1)
+	}
+}
+
+func TestSSH(t *testing.T) {
+	now := time.Now()
+	cfg := config.Defaults()
+	cfg.SSHThreshold, cfg.SSHKeyOnly = 2, true
+	known := "SHA256:" + strings.Repeat("A", 43)
+	cfg.SSHKeyAllow = []string{known}
+	n := Network{Config: cfg, Counters: make(map[string]Counter)}
+	const header = "host sshd-session[42]: "
+	if len(n.SSH(header+"Invalid user guest from 2001:db8::4 port 1234", now)) != 0 {
+		t.Fatal("double counted sshd invalid user marker")
+	}
+	failure := header + "Failed password for invalid user guest from 2001:db8::4 port 1234 ssh2"
+	if len(n.SSH(failure, now)) != 0 {
+		t.Fatal("alerted before threshold")
+	}
+	events := n.SSH(header+"Failed password for invalid user text from 192.0.2.60 port 42 from 2001:db8::4 port 1234 ssh2", now)
+	wantRule(t, events, SSHBrute, model.P1)
+	if events[0].TargetIP != "2001:db8::4" {
+		t.Fatal("used a username fragment as the source address")
+	}
+	wantRule(t, n.SSH(header+"Accepted password for operator from 192.0.2.6 port 1234 ssh2", now), SSHPassword, model.P0)
+	accepted := header + "Accepted publickey for operator from 192.0.2.6 port 1234 ssh2: ED25519 "
+	if len(n.SSH(accepted+known, now)) != 0 {
+		t.Fatal("alerted on allowlisted key")
+	}
+	wantRule(t, n.SSH(accepted+"SHA256:"+strings.Repeat("B", 43), now), SSHUnknownKey, model.P0)
+	wantRule(t, n.SSH(accepted, now), SSHUnknownKey, model.P0)
+}
+
+func TestKeyChangesAndWebFiles(t *testing.T) {
+	now := time.Now().Add(time.Second)
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "authorized_keys")
+	key := func(id byte) string {
+		encoded := binary.BigEndian.AppendUint32(nil, uint32(len("ssh-ed25519")))
+		encoded = append(encoded, []byte("ssh-ed25519")...)
+		encoded = binary.BigEndian.AppendUint32(encoded, 32)
+		encoded = append(encoded, []byte(strings.Repeat(string(id), 32))...)
+		return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(encoded)
+	}
+	write(t, keyPath, key('a')+" comment\n")
+	before, events, err := KeyChanges(keyPath, nil, false, nil, now)
+	if err != nil || len(events) != 0 || len(before) != 1 {
+		t.Fatalf("key baseline: %v %v %v", before, events, err)
+	}
+	write(t, keyPath, key('a')+" edited-comment\ncommand=\"safe operation\" "+key('b')+"\n")
+	after, events, err := KeyChanges(keyPath, before, true, nil, now)
+	if err != nil || len(after) != 2 || after[0] != before[0] {
+		t.Fatalf("updated fingerprint set: %v %v", after, err)
+	}
+	wantRule(t, events, SSHKeyAdded, model.P0)
+	_, events, err = KeyChanges(keyPath, before, true, after[1:], now)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("allowlisted key addition: %v %v", events, err)
+	}
+	for _, excluded := range []string{"runtime", "vendor", ".git", "node_modules", "cache"} {
+		if err := os.Mkdir(filepath.Join(dir, excluded), 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, excluded, "ignored.php"), "eval(")
+	}
+	write(t, filepath.Join(dir, "changed.php"), "base64_decode(")
+	write(t, filepath.Join(dir, "changed.jsp"), "ordinary markup")
+	if err := os.Symlink("changed.php", filepath.Join(dir, "symlink.php")); err != nil {
+		t.Fatal(err)
+	}
+	marks := make(map[string]FileMark)
+	var web []model.Event
+	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, func(e model.Event) { web = append(web, e) }); err != nil {
+		t.Fatal(err)
+	}
+	levels := make(map[model.Severity]int)
+	for _, e := range web {
+		if e.Rule != WebshellDrop {
+			t.Fatalf("unexpected rule %s", e.Rule)
+		}
+		levels[e.Severity]++
+	}
+	if len(web) != 2 || levels[model.P0] != 1 || levels[model.P1] != 1 {
+		t.Fatalf("incorrect file detection: %+v", web)
+	}
+	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, func(e model.Event) { t.Errorf("repeated finding: %v", e) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func write(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadLogRotationBudgetAndPartialLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	write(t, path, "first\nsecond\n")
+	var cursor Offset
+	var lines []string
+	read := func(budget int, startAtEnd bool) int {
+		t.Helper()
+		next, used, err := ReadLog(path, cursor, budget, startAtEnd, func(line string) { lines = append(lines, line) })
+		if err != nil || used > budget {
+			t.Fatalf("read used=%d budget=%d err=%v", used, budget, err)
+		}
+		cursor = next
+		return used
+	}
+	read(8, false)
+	read(5, false)
+	if !reflect.DeepEqual(lines, []string{"first", "second"}) || cursor.Position != 13 {
+		t.Fatalf("lines=%v cursor=%+v", lines, cursor)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, "rotated with a longer line\n")
+	read(100, true)
+	write(t, path, "short\n")
+	read(100, true)
+	if !reflect.DeepEqual(lines, []string{"first", "second", "rotated with a longer line", "short"}) {
+		t.Fatalf("lines after rotations: %v", lines)
+	}
+	cursor, lines = Offset{}, nil
+	write(t, path, strings.Repeat("x", maxLine+1)+"\nok\n")
+	for read(4096, false) != 0 {
+	}
+	if !reflect.DeepEqual(lines, []string{"ok"}) {
+		t.Fatalf("oversized log line was not discarded: %d lines", len(lines))
+	}
+	cursor, lines = Offset{}, nil
+	read(100, true)
+	if cursor.Position == 0 || len(lines) != 0 {
+		t.Fatal("new source did not start at EOF")
+	}
+}
