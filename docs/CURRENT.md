@@ -1,4 +1,4 @@
-# VPSGuard v0.2.0 现行规格
+# VPSGuard v0.3.0 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -62,6 +62,11 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | GET `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer | 返回 `{policy,stats,last_cleanup_at,last_cleanup_removed,last_cleanup_freed_bytes}` |
 | PUT `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |
 | POST `/api/v1/settings/retention/cleanup` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 立即只清理普通审计日志与过期普通事件；返回 `{removed,freed_bytes}` |
+| GET `/api/v1/settings/notifications` | Cookie 会话或读令牌 Bearer | 返回脱敏后的动态通知渠道列表、本地白名单前缀与冷却时长（绝不回显密钥/Token 明文） |
+| POST `/api/v1/settings/notifications` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增通知渠道（飞书/钉钉/企微/短信/Telegram/Slack/Webhook），持久化到 `StateDir/notifications.json`（0600），记入安全审计 |
+| PUT `/api/v1/settings/notifications/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 更新通知渠道；留空敏感字段（URL/密钥/Token/已脱敏请求头）自动沿用原值，记入安全审计 |
+| DELETE `/api/v1/settings/notifications/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 删除通知渠道，记入安全审计 |
+| POST `/api/v1/settings/notifications/{id}/test` | 管理员会话 + `X-VPSGuard-Action: 1` | 通过该渠道发送一条 P2 测试消息（单渠道 10s 限频），返回 `{ok,error?}` 并记入安全审计 |
 | GET `/`、`/app.js`、`/style.css`、`/favicon.svg`、`/favicon.ico` | 公开静态页面 | embed.FS 同源资源。CSP 为 `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`；无外链。仅语言和主题使用浏览器本地存储。
 
 发布门禁使用 `gofmt -l .`、`go vet ./...`、`go test -race -v ./...`、Linux amd64/arm64 静态交叉编译。实封后端需在隔离 Linux 上检查系统规则与回滚，再进入发布验收。
@@ -70,3 +75,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 ### Hub 安全日志与清理
 
 默认安全日志策略为只读 `keep_security_forever: true`；后台 PUT 不能变更 `security_days`、`security_rotate_mb`、`security_max_total_mb` 或关闭永久保护。超过单文件阈值后先原子改名暂存，再无损 gzip 压缩到 `archives/*.jsonl.gz`，确认归档落盘后才删除暂存文件。归档不会被普通清理删除。所有安全文件及归档计入总量上限；达到上限后保留既有记录并拒绝新安全日志写入，不会为了腾空间删旧文件。普通审计支持按 `normal_days` 与 `normal_max_mb` 清理，`cleanup_interval` 有效范围为 5 分钟至 168 小时。安全日志防护说明在看板始终可见。
+
+### Hub 统一通知代发与安全护栏
+
+Hub 收到节点上报事件与离线事件后，通过有界异步队列统一按渠道勾选的严重级别（`P0`/`P1`/`P2`，短信默认 `P0`，其余默认 `P0`+`P1`）分流代发，内置 5 分钟「渠道+节点+规则+目标 IP」冷却去重与单渠道每小时发送上限熔断（短信默认 20/h，其余默认 60/h）。动态渠道持久化于 `StateDir/notifications.json`（0600，跨进程 `notifications` 锁），若文件不存在则回退读取只读配置中的 `notifications`。安全护栏：默认仅允许公网 `https://` 目标并在拨号阶段复验解析 IP（严格按 IANA 排除回环、私网、CGNAT、广播/组播、保留与 `169.254.0.0/16` 云元数据 SSRF），仅当只读配置 `hub.allow_local_notify_urls` 显式放行字面回环或私网 IP 前缀时才允许对应本地目标（如本地短信中转服务）；启用管理员密码登录后，通知渠道增删改测仅允许密码会话操作（拒绝携带 `Authorization` 读令牌）且所有变更记入永久 `security` 审计日志。

@@ -69,6 +69,7 @@
         <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" tabindex="-1" data-t="alerts">告警记录</button>
         <button type="button" role="tab" id="tab-bans" aria-controls="panel-bans" aria-selected="false" tabindex="-1" data-t="activeBans">活跃封禁</button>
         <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1" data-t="audit">操作审计</button>
+        <button type="button" role="tab" id="tab-notifications" aria-controls="panel-notifications" aria-selected="false" tabindex="-1" data-t="notifications">通知渠道</button>
         <button type="button" role="tab" id="tab-retention" aria-controls="panel-retention" aria-selected="false" tabindex="-1" data-t="retention">日志清理策略</button>
       </nav>
       <section id="panel-nodes" role="tabpanel" aria-labelledby="tab-nodes">
@@ -90,6 +91,41 @@
         <div id="audit-stats" class="stats" hidden></div>
         <p class="footnote" data-t="auditScope">最多显示 200 条未归档的审计记录。</p>
         <div id="audit-table"></div>
+      </section>
+      <section id="panel-notifications" class="panel" role="tabpanel" aria-labelledby="tab-notifications" hidden>
+        <h2 data-t="notifications">通知渠道</h2>
+        <div class="notice info protection"><strong data-t="notifyGuardTitle">看台统一代发全部节点告警与离线通知</strong><p id="notify-guard-note" data-t="notifyGuardNote">默认仅允许公网 HTTPS 地址（拦截内网与云元数据地址），已保存密钥脱敏隐藏，内置 5 分钟冷却去重与每小时发送上限熔断。</p><p id="notify-local-allow" hidden></p></div>
+        <p id="notify-message" class="notice" role="status" hidden></p>
+        <div id="notify-table"></div>
+        <form id="notify-form" class="sub-form" method="post" action="/api/v1/settings/notifications">
+          <div class="panel-heading"><h3 id="nf-heading" data-t="addChannel">新增通知渠道</h3><button type="button" id="nf-cancel" data-t="cancelEdit" hidden>取消编辑</button></div>
+          <div class="filters">
+            <label class="field"><span data-t="channelType">渠道类型</span><select id="nf-kind"><option value="feishu" data-t="kindFeishu">飞书机器人</option><option value="dingtalk" data-t="kindDingtalk">钉钉机器人</option><option value="wecom" data-t="kindWecom">企业微信机器人</option><option value="sms" data-t="kindSms">短信接口 (HTTP)</option><option value="telegram" data-t="kindTelegram">Telegram 机器人</option><option value="slack" data-t="kindSlack">Slack</option><option value="webhook" data-t="kindWebhook">自定义 Webhook</option></select></label>
+            <label class="field"><span data-t="channelName">渠道名称</span><input id="nf-name" maxlength="64" data-placeholder="channelNamePh" required></label>
+            <label class="field"><span data-t="maxPerHour">每小时上限（条）</span><input id="nf-max" type="number" min="1" max="1000" step="1" value="60" required></label>
+          </div>
+          <div id="nf-url-wrap" class="field"><label for="nf-url" data-t="channelUrl">Webhook / 接口地址</label><input id="nf-url" autocomplete="off" spellcheck="false" data-placeholder="channelUrlPh"><span id="nf-url-hint" class="footnote" hidden></span></div>
+          <div id="nf-secret-wrap" class="field"><label for="nf-secret" data-t="feishuSecret">飞书加签密钥（可选）</label><input id="nf-secret" type="password" autocomplete="off" data-placeholder="optionalSecretPh"><label id="nf-clear-secret-wrap" class="check" hidden><input type="checkbox" id="nf-clear-secret"><span data-t="clearSecret">清除已存密钥</span></label></div>
+          <div id="nf-tg-wrap" class="filters" hidden>
+            <label class="field"><span data-t="tgToken">Bot Token</span><input id="nf-tg-token" type="password" autocomplete="off"></label>
+            <label class="field"><span data-t="tgChat">Chat ID</span><input id="nf-tg-chat" autocomplete="off"></label>
+          </div>
+          <div id="nf-sms-wrap" class="sms-fields" hidden>
+            <div class="filters">
+              <label class="field"><span data-t="smsFormat">短信请求格式</span><select id="nf-sms-format"><option value="json">JSON</option><option value="form">Form</option><option value="raw">Plain Text</option></select></label>
+            </div>
+            <label class="field"><span data-t="smsBody">请求体模板（可选，支持 {{message}} / {{node}} / {{severity}} / {{rule}}）</span><textarea id="nf-sms-body" rows="2" spellcheck="false" placeholder='{"message":"{{message}}"}'></textarea></label>
+            <label class="field"><span data-t="extraHeaders">自定义请求头（可选，每行 Key: Value）</span><textarea id="nf-headers" rows="2" spellcheck="false" placeholder="X-Api-Key: your-key"></textarea></label>
+          </div>
+          <div class="sev-row">
+            <span class="field-label" data-t="recvSeverities">接收级别</span>
+            <label class="check"><input type="checkbox" id="nf-sev-p0" value="P0" checked><span>P0</span></label>
+            <label class="check"><input type="checkbox" id="nf-sev-p1" value="P1" checked><span>P1</span></label>
+            <label class="check"><input type="checkbox" id="nf-sev-p2" value="P2"><span>P2</span></label>
+            <label class="check"><input type="checkbox" id="nf-enabled" checked><span data-t="channelEnabled">启用此渠道</span></label>
+          </div>
+          <div class="toolbar"><button type="submit" id="nf-submit" class="primary" data-t="saveChannel">保存渠道</button></div>
+        </form>
       </section>
       <section id="panel-retention" class="panel" role="tabpanel" aria-labelledby="tab-retention" hidden>
         <h2 data-t="retention">日志清理策略</h2>

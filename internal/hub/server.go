@@ -21,7 +21,6 @@ import (
 
 	"vpsguard/internal/config"
 	"vpsguard/internal/model"
-	"vpsguard/internal/notify"
 	"vpsguard/internal/store"
 )
 
@@ -69,6 +68,12 @@ type Hub struct {
 	cleanupRemoved int
 	cleanupFreed   int64
 	cleanupReset   chan struct{}
+	notifyMu       sync.Mutex
+	channels       []config.Channel
+	notifySource   string
+	channelState   map[string]*channelRuntime
+	notifyCooldown map[string]time.Time
+	notifyCh       chan []model.Event
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -77,7 +82,8 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	h := &Hub{
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
-		state: data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
+		notifyCh: make(chan []model.Event, 256),
+		state:    data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
 	}
 	if err := store.Read(h.path, &h.state); err != nil {
 		return nil, err
@@ -102,6 +108,9 @@ func Open(cfg config.Config) (*Hub, error) {
 	} else if cfg.Hub.Retention != nil {
 		h.policy = policyFromConfig(cfg.Hub.Retention)
 	}
+	if err := h.loadNotifications(); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -124,6 +133,11 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/settings/retention", h.protected(h.getRetention))
 	mux.HandleFunc("PUT /api/v1/settings/retention", h.protected(h.putRetention))
 	mux.HandleFunc("POST /api/v1/settings/retention/cleanup", h.protected(h.manualCleanup))
+	mux.HandleFunc("GET /api/v1/settings/notifications", h.protected(h.getNotifications))
+	mux.HandleFunc("POST /api/v1/settings/notifications", h.adminWrite(h.createNotification))
+	mux.HandleFunc("PUT /api/v1/settings/notifications/{id}", h.adminWrite(h.updateNotification))
+	mux.HandleFunc("DELETE /api/v1/settings/notifications/{id}", h.adminWrite(h.deleteNotification))
+	mux.HandleFunc("POST /api/v1/settings/notifications/{id}/test", h.adminWrite(h.testNotification))
 	mux.HandleFunc("POST /api/v1/login", h.login)
 	mux.HandleFunc("POST /api/v1/logout", h.logout)
 	mux.HandleFunc("GET /api/v1/overview", h.overviewAuth)
@@ -305,6 +319,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			h.appendSecurityEvent(event)
 		}
 	}
+	h.enqueueNotify(batch.Events)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -319,6 +334,14 @@ func (h *Hub) snapshot(now time.Time) Overview {
 	slices.SortFunc(out.Nodes, func(a, b Node) int { return strings.Compare(a.NodeID, b.NodeID) })
 	slices.Reverse(out.Events)
 	return out
+}
+
+func (h *Hub) readTokenDigest() [sha256.Size]byte {
+	return sha256.Sum256([]byte("Bearer " + h.cfg.Hub.ReadToken))
+}
+
+func constantEqualDigest(a, b [sha256.Size]byte) bool {
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
 
 func (h *Hub) protected(next http.HandlerFunc) http.HandlerFunc {
@@ -413,6 +436,7 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
+	go h.notifyWorker(ctx, logError)
 	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))
 	cleanupTicker := time.NewTicker(config.Duration(h.policy.CleanupInterval))
 	defer ticker.Stop()
@@ -437,8 +461,8 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 			events, err := h.offlineEvents(now)
 			if err != nil {
 				logError(fmt.Errorf("persist offline alerts: %w", err))
-			} else if err := notify.Send(ctx, h.cfg.Notifications, events, now); err != nil && ctx.Err() == nil {
-				logError(fmt.Errorf("offline alerts: %w", err))
+			} else if len(events) > 0 {
+				h.enqueueNotify(events)
 			}
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

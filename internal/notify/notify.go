@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -21,6 +23,225 @@ import (
 	"vpsguard/internal/config"
 	"vpsguard/internal/model"
 )
+
+var (
+	nonPublicIPv4 = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.31.196.0/24"),
+		netip.MustParsePrefix("192.52.193.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("192.175.48.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	ipv6GlobalUnicast = netip.MustParsePrefix("2000::/3")
+	nonPublicIPv6     = []netip.Prefix{
+		netip.MustParsePrefix("2001::/23"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("2620:4f:8000::/48"),
+		netip.MustParsePrefix("3fff::/20"),
+		netip.MustParsePrefix("5f00::/16"),
+	}
+)
+
+func isLinkLocalOrMetadata(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
+func isAllowedLocalIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsValid() && ip.Zone() == "" && (ip.IsLoopback() || ip.IsPrivate())
+}
+
+func isPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip.Is4() {
+		for _, p := range nonPublicIPv4 {
+			if p.Contains(ip) {
+				return false
+			}
+		}
+		return true
+	}
+	if !ipv6GlobalUnicast.Contains(ip) {
+		return false
+	}
+	for _, p := range nonPublicIPv6 {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func defaultPort(scheme string) string {
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func matchesAllowPrefix(target *url.URL, allowLocalPrefixes []string) bool {
+	if target == nil || target.User != nil || target.Fragment != "" {
+		return false
+	}
+	targetIP, err := netip.ParseAddr(target.Hostname())
+	if err != nil || !isAllowedLocalIP(targetIP) {
+		return false
+	}
+	targetIP = targetIP.Unmap()
+	targetPort := target.Port()
+	if targetPort == "" {
+		targetPort = defaultPort(target.Scheme)
+	}
+	targetPath := target.Path
+	if targetPath == "" {
+		targetPath = "/"
+	}
+	escaped := strings.ToLower(target.EscapedPath())
+	if strings.Contains(escaped, "..") || strings.Contains(escaped, "%2e") || strings.Contains(escaped, "%2f") || strings.Contains(escaped, "\\") || strings.Contains(escaped, "%5c") {
+		return false
+	}
+	for _, raw := range allowLocalPrefixes {
+		p, err := url.Parse(raw)
+		if err != nil || p.Scheme != target.Scheme || p.User != nil || p.Fragment != "" {
+			continue
+		}
+		pIP, err := netip.ParseAddr(p.Hostname())
+		if err != nil || !isAllowedLocalIP(pIP) || pIP.Unmap() != targetIP {
+			continue
+		}
+		pPort := p.Port()
+		if pPort == "" {
+			pPort = defaultPort(p.Scheme)
+		}
+		if pPort != targetPort {
+			continue
+		}
+		pPath := p.Path
+		if pPath == "" {
+			pPath = "/"
+		}
+		if targetPath == pPath || strings.HasPrefix(targetPath, strings.TrimRight(pPath, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateTargetURL checks whether a dynamically configured notification URL
+// satisfies the public-HTTPS / explicit-local-allowlist SSRF guard.
+func ValidateTargetURL(rawURL string, allowLocalPrefixes []string) error {
+	sample := strings.NewReplacer("{{message}}", "example", "{{node}}", "node1", "{{severity}}", "P0", "{{rule}}", "TEST").Replace(rawURL)
+	u, err := url.Parse(sample)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return errors.New("invalid notification URL")
+	}
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if isLinkLocalOrMetadata(ip) {
+			return errors.New("link-local and metadata addresses are blocked")
+		}
+	}
+	if matchesAllowPrefix(u, allowLocalPrefixes) {
+		return nil
+	}
+	if u.Scheme != "https" {
+		return errors.New("notification URL must use https unless explicitly allowlisted")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !isPublicIP(ip) {
+			return errors.New("private or local notification target is not allowlisted")
+		}
+	} else if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return errors.New("localhost notification target is not allowlisted")
+	}
+	return nil
+}
+
+func safeClient(rawURL string, allowLocalPrefixes []string) (*http.Client, error) {
+	sample := strings.NewReplacer("{{message}}", "example", "{{node}}", "node1", "{{severity}}", "P0", "{{rule}}", "TEST").Replace(rawURL)
+	u, err := url.Parse(sample)
+	if err != nil {
+		return nil, errors.New("invalid notification URL")
+	}
+	allowLocal := matchesAllowPrefix(u, allowLocalPrefixes)
+	var allowedIP netip.Addr
+	if allowLocal {
+		if parsed, parseErr := netip.ParseAddr(u.Hostname()); parseErr == nil {
+			allowedIP = parsed.Unmap()
+		}
+	}
+	if !allowLocal && u.Scheme != "https" {
+		return nil, errors.New("notification URL must use https unless explicitly allowlisted")
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			var addrs []netip.Addr
+			if ip, err := netip.ParseAddr(host); err == nil {
+				addrs = []netip.Addr{ip}
+			} else {
+				addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil || len(addrs) == 0 {
+					return nil, errors.New("cannot resolve notification host")
+				}
+			}
+			var selected netip.Addr
+			for _, ip := range addrs {
+				ip = ip.Unmap()
+				if isLinkLocalOrMetadata(ip) {
+					return nil, errors.New("blocked link-local or metadata IP")
+				}
+				if allowLocal {
+					if !isAllowedLocalIP(ip) || ip != allowedIP {
+						return nil, errors.New("blocked non-allowlisted local IP")
+					}
+				} else if !isPublicIP(ip) {
+					return nil, errors.New("blocked non-public notification IP")
+				}
+				if !selected.IsValid() {
+					selected = ip
+				}
+			}
+			if !selected.IsValid() {
+				return nil, errors.New("no valid notification IP")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(selected.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
 
 func Client() *http.Client {
 	return &http.Client{
@@ -68,6 +289,9 @@ func Send(ctx context.Context, channels []config.Channel, events []model.Event, 
 	results := make([]error, len(channels))
 	var pending sync.WaitGroup
 	for i, channel := range channels {
+		if !channel.IsEnabled() {
+			continue
+		}
 		pending.Add(1)
 		go func(idx int, ch config.Channel) {
 			defer pending.Done()
@@ -78,6 +302,29 @@ func Send(ctx context.Context, channels []config.Channel, events []model.Event, 
 	}
 	pending.Wait()
 	return errors.Join(results...)
+}
+
+// SendChannelSafe sends events to a single channel with SSRF-safe DNS/IP validation.
+func SendChannelSafe(ctx context.Context, ch config.Channel, events []model.Event, at time.Time, allowLocalPrefixes []string) error {
+	if len(events) == 0 || !ch.IsEnabled() {
+		return nil
+	}
+	targetURL := ch.URL
+	if ch.Type == "telegram" {
+		targetURL = "https://api.telegram.org/bot" + ch.Token + "/sendMessage"
+	} else {
+		if err := ValidateTargetURL(targetURL, allowLocalPrefixes); err != nil {
+			return err
+		}
+	}
+	client, err := safeClient(targetURL, allowLocalPrefixes)
+	if err != nil {
+		return err
+	}
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
+	return send(ctx, client, ch, events, at)
 }
 
 func summary(events []model.Event) string {
@@ -116,18 +363,40 @@ func send(ctx context.Context, client *http.Client, ch config.Channel, events []
 		payload = map[string]string{"chat_id": ch.ChatID, "text": text}
 	case "sms":
 		compact := strings.Join(strings.Fields(text), " ")
-		endpoint = strings.ReplaceAll(endpoint, "{{message}}", url.QueryEscape(compact))
-		content := compact
+		node, sev, rule := "", "", ""
+		if len(events) > 0 {
+			node, sev, rule = events[0].NodeID, string(events[0].Severity), events[0].Rule
+		}
+		endpoint = strings.NewReplacer(
+			"{{message}}", url.QueryEscape(compact),
+			"{{node}}", url.QueryEscape(node),
+			"{{severity}}", url.QueryEscape(sev),
+			"{{rule}}", url.QueryEscape(rule),
+		).Replace(endpoint)
+		encodeField := func(v string) string {
+			switch ch.Format {
+			case "form":
+				return url.QueryEscape(v)
+			case "raw":
+				return v
+			default:
+				encoded, _ := json.Marshal(v)
+				return string(encoded[1 : len(encoded)-1])
+			}
+		}
 		switch ch.Format {
 		case "form":
-			contentType, content = "application/x-www-form-urlencoded", url.QueryEscape(content)
+			contentType = "application/x-www-form-urlencoded"
 		case "raw":
 			contentType = "text/plain; charset=utf-8"
-		default:
-			encoded, _ := json.Marshal(content)
-			content = string(encoded[1 : len(encoded)-1])
 		}
-		body = []byte(strings.ReplaceAll(ch.Body, "{{message}}", content))
+		content := encodeField(compact)
+		body = []byte(strings.NewReplacer(
+			"{{message}}", content,
+			"{{node}}", encodeField(node),
+			"{{severity}}", encodeField(sev),
+			"{{rule}}", encodeField(rule),
+		).Replace(ch.Body))
 		if ch.Body == "" {
 			switch ch.Format {
 			case "form":

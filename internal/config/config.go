@@ -54,27 +54,63 @@ type Firewall struct {
 }
 
 type Channel struct {
-	Type    string            `json:"type"`
-	URL     string            `json:"url,omitempty"`
-	Format  string            `json:"format,omitempty"`
-	Secret  string            `json:"secret,omitempty"`
-	Token   string            `json:"token,omitempty"`
-	ChatID  string            `json:"chat_id,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    string            `json:"body,omitempty"`
+	ID         string            `json:"id,omitempty"`
+	Name       string            `json:"name,omitempty"`
+	Enabled    *bool             `json:"enabled,omitempty"`
+	Type       string            `json:"type"`
+	URL        string            `json:"url,omitempty"`
+	Format     string            `json:"format,omitempty"`
+	Secret     string            `json:"secret,omitempty"`
+	Token      string            `json:"token,omitempty"`
+	ChatID     string            `json:"chat_id,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       string            `json:"body,omitempty"`
+	Severities []string          `json:"severities,omitempty"`
+	MaxPerHour int               `json:"max_per_hour,omitempty"`
+}
+
+func (ch Channel) IsEnabled() bool {
+	return ch.Enabled == nil || *ch.Enabled
+}
+
+func (ch Channel) AcceptsSeverity(sev string) bool {
+	if len(ch.Severities) == 0 {
+		return true
+	}
+	for _, s := range ch.Severities {
+		if s == sev {
+			return true
+		}
+	}
+	return false
+}
+
+func DefaultSeverities(chType string) []string {
+	if chType == "sms" {
+		return []string{"P0"}
+	}
+	return []string{"P0", "P1"}
+}
+
+func DefaultMaxPerHour(chType string) int {
+	if chType == "sms" {
+		return 20
+	}
+	return 60
 }
 
 type Hub struct {
-	Listen       string            `json:"listen"`
-	URL          string            `json:"url,omitempty"`
-	WriteToken   string            `json:"write_token,omitempty"`
-	NodeTokens   map[string]string `json:"node_tokens,omitempty"`
-	ReadToken    string            `json:"read_token,omitempty"`
-	OfflineAfter string            `json:"offline_after"`
-	UIUsers      []UIUser          `json:"ui_users,omitempty"`
-	SessionTTL   string            `json:"session_ttl,omitempty"`
-	TrustProxy   bool              `json:"trust_proxy,omitempty"`
-	Retention    *RetentionPolicy  `json:"retention,omitempty"`
+	Listen               string            `json:"listen"`
+	URL                  string            `json:"url,omitempty"`
+	WriteToken           string            `json:"write_token,omitempty"`
+	NodeTokens           map[string]string `json:"node_tokens,omitempty"`
+	ReadToken            string            `json:"read_token,omitempty"`
+	OfflineAfter         string            `json:"offline_after"`
+	UIUsers              []UIUser          `json:"ui_users,omitempty"`
+	SessionTTL           string            `json:"session_ttl,omitempty"`
+	TrustProxy           bool              `json:"trust_proxy,omitempty"`
+	Retention            *RetentionPolicy  `json:"retention,omitempty"`
+	AllowLocalNotifyURLs []string          `json:"allow_local_notify_urls,omitempty"`
 }
 
 type UIUser struct {
@@ -230,13 +266,38 @@ func (c Config) Validate() error {
 }
 
 func (ch Channel) Validate() error {
+	if ch.ID != "" && !ValidNode(ch.ID) {
+		return errors.New("invalid channel id")
+	}
+	if len(ch.Name) > 64 {
+		return errors.New("channel name too long")
+	}
+	for _, r := range ch.Name {
+		if r < 32 || r == 127 {
+			return errors.New("channel name contains control characters")
+		}
+	}
+	if len(ch.URL) > 2048 || len(ch.Body) > 4096 || len(ch.Headers) > 16 {
+		return errors.New("channel field exceeds size limit")
+	}
+	if ch.MaxPerHour < 0 || ch.MaxPerHour > 1000 {
+		return errors.New("channel max_per_hour must be 0..1000")
+	}
+	seenSev := map[string]bool{}
+	for _, s := range ch.Severities {
+		if (s != "P0" && s != "P1" && s != "P2") || seenSev[s] {
+			return errors.New("invalid or duplicate channel severity")
+		}
+		seenSev[s] = true
+	}
 	switch ch.Type {
 	case "telegram":
 		if ch.Token == "" || strings.ContainsAny(ch.Token, "/?#% \r\n") || ch.ChatID == "" {
 			return errors.New("telegram requires a bot token and chat_id")
 		}
 	case "webhook", "feishu", "sms":
-		if !HTTPURL(strings.ReplaceAll(ch.URL, "{{message}}", "example")) {
+		sample := strings.NewReplacer("{{message}}", "example", "{{node}}", "node1", "{{severity}}", "P0", "{{rule}}", "TEST").Replace(ch.URL)
+		if !HTTPURL(sample) {
 			return errors.New("channel requires an HTTP(S) URL")
 		}
 	default:
@@ -288,6 +349,22 @@ func (h Hub) validateUI() error {
 		d, e := time.ParseDuration(h.SessionTTL)
 		if e != nil || d < 10*time.Minute || d > 720*time.Hour {
 			return errors.New("hub.session_ttl must be between 10m and 720h")
+		}
+	}
+	if len(h.AllowLocalNotifyURLs) > 16 {
+		return errors.New("hub.allow_local_notify_urls supports at most 16 entries")
+	}
+	for _, raw := range h.AllowLocalNotifyURLs {
+		if !HTTPURL(raw) {
+			return errors.New("invalid hub.allow_local_notify_urls entry")
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return errors.New("invalid hub.allow_local_notify_urls entry")
+		}
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil || ip.Zone() != "" || !(ip.Unmap().IsLoopback() || ip.Unmap().IsPrivate()) {
+			return errors.New("hub.allow_local_notify_urls must use a literal loopback or private IP host")
 		}
 	}
 	return validateRetention(h.Retention)

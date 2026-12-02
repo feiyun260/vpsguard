@@ -56,7 +56,15 @@ button, input, select, summary, .check, .panel-heading a {
   font: inherit;
   color: inherit;
 }
-button, input, select { border: 1px solid var(--border); border-radius: .4375rem; background: var(--surface); padding: .375rem .75rem; }
+button, input, select, textarea { border: 1px solid var(--border); border-radius: .4375rem; background: var(--surface); padding: .375rem .75rem; font: inherit; color: inherit; }
+textarea { width: 100%; resize: vertical; font-family: var(--mono); font-size: .8125rem; }
+.sub-form { margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--border); display: grid; gap: .75rem; }
+.sub-form h3 { margin: 0; font-size: .95rem; }
+.sms-fields { display: grid; gap: .75rem; }
+.sev-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+.field-label { color: var(--muted); font-weight: 600; }
+.row-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.row-actions button { min-height: 30px; padding: .2rem .55rem; font-size: .8125rem; }
 button, summary, select { cursor: pointer; }
 button { font-weight: 600; }
 button:not(:disabled):hover { background: var(--surface-2); border-color: var(--muted); }
