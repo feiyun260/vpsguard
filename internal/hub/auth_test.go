@@ -9,6 +9,34 @@ import (
 	"vpsguard/internal/config"
 )
 
+func TestLoginRateLimitLocksAfterFiveFailures(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"nobody","password":"wrong"}`))
+		req.RemoteAddr = "192.0.2.3:1234"
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if i < 4 && w.Code != 401 {
+			t.Fatalf("attempt %d: %d", i, w.Code)
+		}
+		if i == 4 && (w.Code != 429 || w.Header().Get("Retry-After") == "") {
+			t.Fatalf("lock response: %d %v", w.Code, w.Header())
+		}
+	}
+	rows := readAudit(h.auditPath("security"))
+	if len(rows) == 0 || rows[len(rows)-1].Action != "LOGIN_LOCKED" {
+		t.Fatalf("missing lock audit: %+v", rows)
+	}
+}
+
 func TestSessionUnauthenticatedAndLogin(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()

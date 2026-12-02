@@ -201,6 +201,17 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			ttlText = cfg.Firewall.TTL
 		}
 		ban, err := engine.Manage(ctx, cfg, command, ip, reason, config.Duration(ttlText))
+		action := map[string]string{"ban": "CLI_BAN", "unban": "CLI_UNBAN", "cleanup": "CLI_CLEANUP"}[command]
+		entry := map[string]any{"at": time.Now().UTC(), "level": "security", "action": action, "actor": "cli", "result": "success", "target_ip": ip}
+		if err != nil {
+			entry["result"] = "failure"
+		}
+		if command == "ban" {
+			entry["detail"] = sanitizeCLI(reason)
+		}
+		if e := appendCLIAudit(cfg.StateDir, entry); e != nil {
+			fmt.Fprintln(stderr, e)
+		}
 		if ban != nil {
 			err = errors.Join(err, json.NewEncoder(out).Encode(ban))
 		} else if err == nil && command == "ban" {

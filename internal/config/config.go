@@ -87,6 +87,8 @@ type RetentionPolicy struct {
 	CleanupInterval     string `json:"cleanup_interval"`
 	KeepSecurityForever bool   `json:"keep_security_forever"`
 	SecurityDays        int    `json:"security_days"`
+	SecurityRotateMB    int    `json:"security_rotate_mb"`
+	SecurityMaxTotalMB  int    `json:"security_max_total_mb"`
 }
 
 func Defaults() Config {
@@ -100,7 +102,7 @@ func Defaults() Config {
 		Window:     "5m", WebWindow: "10m", Cooldown: "30m",
 		AdminThreshold: 30, ScanThreshold: 60, SensitiveThreshold: 5, SSHThreshold: 20,
 		Firewall: Firewall{Backend: "auto", DryRun: true, TTL: "1h", Window: "1h", Limit: 50},
-		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m", SessionTTL: "168h", Retention: &RetentionPolicy{NormalDays: 30, NormalMaxMB: 20, CleanupInterval: "1h", KeepSecurityForever: true, SecurityDays: 365}},
+		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m", SessionTTL: "168h", Retention: &RetentionPolicy{NormalDays: 30, NormalMaxMB: 20, CleanupInterval: "1h", KeepSecurityForever: true, SecurityDays: 365, SecurityRotateMB: 20, SecurityMaxTotalMB: 200}},
 	}
 }
 

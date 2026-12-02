@@ -2,12 +2,17 @@ package hub
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type auditEntry struct {
@@ -20,6 +25,19 @@ type auditEntry struct {
 	Detail   string    `json:"detail"`
 }
 
+var auditMu sync.Mutex
+
+func logError(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+}
+
+var overviewDedup = struct {
+	sync.Mutex
+	m map[string]time.Time
+}{m: make(map[string]time.Time)}
+
 func (h *Hub) auditPath(level string) string {
 	n := "audit_normal.jsonl"
 	if level == "security" {
@@ -27,54 +45,227 @@ func (h *Hub) auditPath(level string) string {
 	}
 	return filepath.Join(h.cfg.StateDir, n)
 }
-func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
-	clean := func(s string, max int) string {
-		s = strings.Map(func(r rune) rune {
-			if r < 32 || r == 127 {
-				return -1
-			}
-			return r
-		}, s)
-		if len(s) > max {
-			s = s[:max]
+func sanitizeAudit(s string, max int) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 32 || r == 127 {
+			continue
 		}
-		return s
+		if b.Len()+utf8.RuneLen(r) > max {
+			break
+		}
+		b.WriteRune(r)
 	}
-	e := auditEntry{time.Now().UTC(), level, clean(action, 64), clean(actor, 64), clean(ip, 64), clean(result, 64), clean(detail, 256)}
-	f, err := os.OpenFile(h.auditPath(level), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	return b.String()
+}
+func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
+	e := auditEntry{time.Now().UTC(), level, sanitizeAudit(action, 64), sanitizeAudit(actor, 64), sanitizeAudit(ip, 64), sanitizeAudit(result, 64), sanitizeAudit(detail, 256)}
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	if level == "normal" && action == "OVERVIEW_VIEW" {
+		k := e.Actor + "\x00" + e.SourceIP
+		now := time.Now()
+		overviewDedup.Lock()
+		for x, t := range overviewDedup.m {
+			if now.Sub(t) >= 10*time.Minute {
+				delete(overviewDedup.m, x)
+			}
+		}
+		if t, ok := overviewDedup.m[k]; ok && now.Sub(t) < 10*time.Minute {
+			overviewDedup.Unlock()
+			return
+		}
+		if len(overviewDedup.m) >= 1024 {
+			var oldest string
+			var at time.Time
+			for x, t := range overviewDedup.m {
+				if oldest == "" || t.Before(at) {
+					oldest, at = x, t
+				}
+			}
+			delete(overviewDedup.m, oldest)
+		}
+		overviewDedup.m[k] = now
+		overviewDedup.Unlock()
+	}
+	p := h.auditPath(level)
+	if level == "security" {
+		h.policyMu.RLock()
+		cap := int64(h.policy.SecurityMaxTotalMB) * 1024 * 1024
+		h.policyMu.RUnlock()
+		if total, _ := h.securityBytes(); total+256 > cap {
+			logError(fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached"))
+			return
+		}
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
+		logError(fmt.Errorf("append audit: %w", err))
 		return
 	}
-	_ = json.NewEncoder(f).Encode(e)
-	_ = f.Close()
+	err = json.NewEncoder(f).Encode(e)
+	if ce := f.Close(); err == nil {
+		err = ce
+	}
+	if err != nil {
+		logError(fmt.Errorf("write audit: %w", err))
+		return
+	}
+	if level == "normal" {
+		h.policyMu.RLock()
+		cap := int64(h.policy.NormalMaxMB) * 1024 * 1024
+		h.policyMu.RUnlock()
+		if st, err := os.Stat(p); err != nil {
+			logError(err)
+		} else if st.Size() > cap {
+			if _, _, err = h.trimAudit("normal", time.Time{}, cap*8/10); err != nil {
+				logError(err)
+			}
+		}
+	}
+}
+func readAudit(p string) []auditEntry {
+	f, e := os.Open(p)
+	if e != nil {
+		return nil
+	}
+	defer f.Close()
+	var rows []auditEntry
+	s := bufio.NewScanner(f)
+	s.Buffer(make([]byte, 4096), 1<<20)
+	for s.Scan() {
+		var v auditEntry
+		if json.Unmarshal(s.Bytes(), &v) == nil {
+			rows = append(rows, v)
+		}
+	}
+	if e := s.Err(); e != nil {
+		logError(e)
+	}
+	return rows
+}
+func (h *Hub) trimAudit(level string, before time.Time, maxBytes int64) (int, int64, error) {
+	p := h.auditPath(level)
+	src, e := os.ReadFile(p)
+	if os.IsNotExist(e) {
+		return 0, 0, nil
+	}
+	if e != nil {
+		return 0, 0, e
+	}
+	type line struct {
+		start, end int
+		at         time.Time
+	}
+	lines := make([]line, 0, bytes.Count(src, []byte{'\n'}))
+	for start := 0; start < len(src); {
+		i := bytes.IndexByte(src[start:], '\n')
+		end := len(src)
+		if i >= 0 {
+			end = start + i + 1
+		}
+		var v struct {
+			At time.Time `json:"at"`
+		}
+		if json.Unmarshal(src[start:end], &v) == nil {
+			lines = append(lines, line{start, end, v.At})
+		}
+		start = end
+	}
+	keep := make([]bool, len(lines))
+	var budget int64
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := lines[i]
+		size := int64(ln.end - ln.start)
+		if maxBytes >= 0 && budget+size > maxBytes {
+			break
+		}
+		if !before.IsZero() && ln.at.Before(before) {
+			continue
+		}
+		keep[i] = true
+		budget += size
+	}
+	var out []byte
+	removed := 0
+	var freed int64
+	for i, ln := range lines {
+		size := int64(ln.end - ln.start)
+		if keep[i] {
+			out = append(out, src[ln.start:ln.end]...)
+		} else {
+			removed++
+			freed += size
+		}
+	}
+	if e := atomicAuditWrite(h.cfg.StateDir, p, out); e != nil {
+		return removed, freed, e
+	}
+	return removed, freed, nil
+}
+func (h *Hub) auditStats() map[string]int64 {
+	stats := map[string]int64{}
+	for _, level := range []string{"security", "normal"} {
+		p := h.auditPath(level)
+		if st, err := os.Stat(p); err == nil {
+			stats[level+"_bytes"] = st.Size()
+		}
+		stats[level+"_count"] = int64(len(readAudit(p)))
+	}
+	for _, name := range []string{"security_events.jsonl", "archives"} {
+		p := filepath.Join(h.cfg.StateDir, name)
+		if name == "archives" {
+			p = filepath.Join(p, "*.gz")
+		}
+		files, _ := filepath.Glob(p)
+		for _, f := range files {
+			if st, err := os.Stat(f); err == nil {
+				stats[map[bool]string{true: "archives", false: "security_events"}[name == "archives"]+"_bytes"] += st.Size()
+				if name == "archives" {
+					stats["archives_count"]++
+				} else {
+					stats["security_events_count"] += int64(len(readAudit(f)))
+				}
+			}
+		}
+	}
+	return stats
 }
 func (h *Hub) audit(w http.ResponseWriter, r *http.Request) {
 	level := r.URL.Query().Get("level")
 	if level == "" {
 		level = "all"
 	}
+	if level != "all" && level != "normal" && level != "security" {
+		http.Error(w, "invalid level", 400)
+		return
+	}
 	limit := 200
+	if x := r.URL.Query().Get("limit"); x != "" {
+		if _, e := fmt.Sscanf(x, "%d", &limit); e != nil || limit < 1 || limit > 1000 {
+			http.Error(w, "invalid limit", 400)
+			return
+		}
+	}
 	var rows []auditEntry
-	for _, l := range []string{"security", "normal"} {
-		if level != "all" && level != l {
-			continue
-		}
-		f, e := os.Open(h.auditPath(l))
-		if e != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			var v auditEntry
-			if json.Unmarshal(sc.Bytes(), &v) == nil {
-				rows = append(rows, v)
+	if level != "normal" {
+		for _, e := range readAudit(h.auditPath("security")) {
+			if e.Level == "security" {
+				rows = append(rows, e)
 			}
 		}
-		_ = f.Close()
 	}
+	if level != "security" {
+		for _, e := range readAudit(h.auditPath("normal")) {
+			if e.Level == "normal" {
+				rows = append(rows, e)
+			}
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].At.After(rows[j].At) })
 	if len(rows) > limit {
-		rows = rows[len(rows)-limit:]
+		rows = rows[:limit]
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"entries": rows, "stats": map[string]int{"entries": len(rows)}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"entries": rows, "stats": h.auditStats()})
 }

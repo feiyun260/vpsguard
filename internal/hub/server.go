@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -51,10 +52,18 @@ type Overview struct {
 }
 
 type Hub struct {
-	cfg   config.Config
-	path  string
-	mu    sync.Mutex
-	state data
+	cfg            config.Config
+	path           string
+	mu             sync.Mutex
+	state          data
+	authMu         sync.Mutex
+	failures       map[string][]time.Time
+	policyMu       sync.RWMutex
+	policy         config.RetentionPolicy
+	lastCleanup    time.Time
+	cleanupRemoved int
+	cleanupFreed   int64
+	cleanupReset   chan struct{}
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -62,7 +71,7 @@ func Open(cfg config.Config) (*Hub, error) {
 		return nil, err
 	}
 	h := &Hub{
-		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"),
+		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
 		state: data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
 	}
 	if err := store.Read(h.path, &h.state); err != nil {
@@ -73,6 +82,17 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	if h.state.OfflineSent == nil {
 		h.state.OfflineSent = make(map[string]bool)
+	}
+	h.failures = make(map[string][]time.Time)
+	h.policy = defaultRetention()
+	if b, err := os.ReadFile(filepath.Join(cfg.StateDir, "retention.json")); err == nil {
+		if json.Unmarshal(b, &h.policy) != nil || validatePolicy(h.policy) != nil {
+			return nil, errors.New("invalid retention policy")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else if cfg.Hub.Retention != nil {
+		h.policy = policyFromConfig(cfg.Hub.Retention)
 	}
 	return h, nil
 }
@@ -91,6 +111,9 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("POST /api/v1/events", h.writeAuth(h.events))
 	mux.HandleFunc("GET /api/v1/session", h.sessionEndpoint)
 	mux.HandleFunc("GET /api/v1/audit", h.protected(h.audit))
+	mux.HandleFunc("GET /api/v1/settings/retention", h.protected(h.getRetention))
+	mux.HandleFunc("PUT /api/v1/settings/retention", h.protected(h.putRetention))
+	mux.HandleFunc("POST /api/v1/settings/retention/cleanup", h.protected(h.manualCleanup))
 	mux.HandleFunc("POST /api/v1/login", h.login)
 	mux.HandleFunc("POST /api/v1/logout", h.logout)
 	mux.HandleFunc("GET /api/v1/overview", h.overviewAuth)
@@ -266,6 +289,11 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
 	}
+	for _, event := range batch.Events {
+		if event.Severity == model.P0 || slices.Contains([]string{"SQLI", "RCE", "WEBSHELL_DROP", "SSH_PASSWORD_LOGIN", "SSH_UNKNOWN_KEY", "SSH_KEY_ADDED", "BAN_FUSE"}, event.Rule) {
+			h.appendSecurityEvent(event)
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -310,6 +338,9 @@ func (h *Hub) overviewAuth(w http.ResponseWriter, r *http.Request) {
 	} else if _, _, ok := h.session(r); !ok {
 		unauthorized(w)
 		return
+	}
+	if user, _, ok := h.session(r); ok {
+		h.appendAudit("normal", "OVERVIEW_VIEW", user, clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
 	}
 	h.overview(w, r)
 }
@@ -367,11 +398,23 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
 	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))
+	cleanupTicker := time.NewTicker(config.Duration(h.policy.CleanupInterval))
 	defer ticker.Stop()
+	defer cleanupTicker.Stop()
 	for {
 		select {
 		case err := <-done:
 			return err
+		case <-h.cleanupReset:
+			d := h.cleanupDuration()
+			cleanupTicker.Stop()
+			select {
+			case <-cleanupTicker.C:
+			default:
+			}
+			cleanupTicker.Reset(d)
+		case <-cleanupTicker.C:
+			h.clean(time.Now())
 		case now := <-ticker.C:
 			events, err := h.offlineEvents(now)
 			if err != nil {

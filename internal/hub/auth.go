@@ -7,7 +7,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -101,11 +103,17 @@ type loginRequest struct {
 
 func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var v loginRequest
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	var v loginRequest
 	if d.Decode(&v) != nil {
 		http.Error(w, "invalid request", 400)
+		return
+	}
+	ip := clientIP(r, h.cfg.Hub.TrustProxy)
+	ki, ku := "ip:"+ip, "user:"+v.Username
+	if retry := h.locked(ki, ku, time.Now()); retry > 0 {
+		h.loginLocked(w, r, retry)
 		return
 	}
 	var user, method string
@@ -120,13 +128,13 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 		for _, u := range h.cfg.Hub.UIUsers {
 			if u.Username == v.Username {
 				found = true
+				user = u.Username
 				parts := strings.Split(u.PasswordHash, "$")
 				salt, _ := hex.DecodeString(parts[2])
 				want, _ := hex.DecodeString(parts[3])
 				iter, _ := strconv.Atoi(parts[1])
 				got, _ := pbkdf2.Key(sha256.New, v.Password, salt, iter, 32)
 				valid = subtle.ConstantTimeCompare(got, want) == 1
-				user = u.Username
 			}
 		}
 		if !found {
@@ -137,9 +145,17 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 		method = "password"
 	}
 	if !valid {
+		retry := h.loginFailure(ki, ku, time.Now())
+		h.appendAudit("normal", "LOGIN_FAIL", v.Username, ip, "failure", "authentication failed")
+		if retry > 0 {
+			h.loginLocked(w, r, retry)
+			return
+		}
 		http.Error(w, "unauthorized", 401)
 		return
 	}
+	h.clearFailures(ki, ku)
+	h.appendAudit("normal", "LOGIN_SUCCESS", user, ip, "success", "authentication succeeded")
 	b := make([]byte, 32)
 	if _, e := rand.Read(b); e != nil {
 		http.Error(w, "internal error", 500)
@@ -180,12 +196,7 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(200)
 }
 func (h *Hub) logout(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-VPSGuard-Action") != "1" {
-		http.Error(w, "action required", 403)
-		return
-	}
-	if o := r.Header.Get("Origin"); o != "" && !sameOrigin(o, r.Host) {
-		http.Error(w, "origin mismatch", 403)
+	if !actionAllowed(w, r) {
 		return
 	}
 	if c, e := r.Cookie("vpsguard_session"); e == nil {
@@ -194,6 +205,90 @@ func (h *Hub) logout(w http.ResponseWriter, r *http.Request) {
 		delete(m, hex.EncodeToString(sum[:]))
 		_ = h.saveSessions(m)
 	}
+	h.appendAudit("normal", "LOGOUT", "session", clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
 	http.SetCookie(w, &http.Cookie{Name: "vpsguard_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	w.WriteHeader(204)
+}
+func clientIP(r *http.Request, trust bool) string {
+	host, _, e := net.SplitHostPort(r.RemoteAddr)
+	if e != nil {
+		host = r.RemoteAddr
+	}
+	if parsed, err := netip.ParseAddr(host); err == nil {
+		host = parsed.Unmap().String()
+	}
+	remote, err := netip.ParseAddr(host)
+	if trust && err == nil && (remote.IsLoopback() || remote.IsPrivate()) {
+		candidate := strings.TrimSpace(r.Header.Get("X-Real-IP"))
+		if candidate == "" {
+			candidate = strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
+		}
+		if ip, e := netip.ParseAddr(candidate); e == nil && ip.Zone() == "" {
+			host = ip.String()
+		}
+	}
+	return sanitizeAudit(host, 64)
+}
+func (h *Hub) locked(a, b string, now time.Time) int {
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	for k, v := range h.failures {
+		n := v[:0]
+		for _, t := range v {
+			if now.Sub(t) < 5*time.Minute {
+				n = append(n, t)
+			}
+		}
+		if len(n) == 0 {
+			delete(h.failures, k)
+		} else {
+			h.failures[k] = n
+		}
+	}
+	for _, k := range []string{a, b} {
+		if len(h.failures[k]) >= 5 {
+			d := h.failures[k][len(h.failures[k])-1].Add(15 * time.Minute).Sub(now)
+			if d > 0 {
+				return int(d.Seconds()) + 1
+			}
+		}
+	}
+	return 0
+}
+func (h *Hub) loginFailure(a, b string, now time.Time) int {
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	for _, k := range []string{a, b} {
+		if _, exists := h.failures[k]; !exists && len(h.failures) >= 1024 {
+			old := ""
+			var at time.Time
+			for x, v := range h.failures {
+				if len(v) > 0 && (old == "" || v[0].Before(at)) {
+					old = x
+					at = v[0]
+				}
+			}
+			delete(h.failures, old)
+		}
+		h.failures[k] = append(h.failures[k], now)
+	}
+	for _, k := range []string{a, b} {
+		if len(h.failures[k]) >= 5 {
+			return 900
+		}
+	}
+	return 0
+}
+func (h *Hub) clearFailures(a, b string) {
+	h.authMu.Lock()
+	delete(h.failures, a)
+	delete(h.failures, b)
+	h.authMu.Unlock()
+}
+func (h *Hub) loginLocked(w http.ResponseWriter, r *http.Request, retry int) {
+	h.appendAudit("security", "LOGIN_LOCKED", "unknown", clientIP(r, h.cfg.Hub.TrustProxy), "locked", "login rate limit")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", strconv.Itoa(retry))
+	w.WriteHeader(429)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many login attempts; try again later"})
 }

@@ -12,7 +12,7 @@ func validateRetention(p *RetentionPolicy) error {
 	if p == nil {
 		return nil
 	}
-	if p.NormalDays < 1 || p.NormalDays > 3650 || p.NormalMaxMB < 1 || p.NormalMaxMB > 500 || p.SecurityDays < 7 || p.SecurityDays > 3650 {
+	if p.NormalDays < 1 || p.NormalDays > 3650 || p.NormalMaxMB < 1 || p.NormalMaxMB > 500 || p.SecurityDays < 7 || p.SecurityDays > 3650 || p.SecurityRotateMB < 1 || p.SecurityRotateMB > 200 || p.SecurityMaxTotalMB < 10 || p.SecurityMaxTotalMB > 2000 {
 		return errors.New("invalid hub.retention range")
 	}
 	d, e := time.ParseDuration(p.CleanupInterval)
