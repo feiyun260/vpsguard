@@ -6,14 +6,17 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"vpsguard/internal/config"
 )
 
 func TestAppendCLIAuditSanitizesAndRestrictsPermissions(t *testing.T) {
-	dir := t.TempDir()
-	if err := appendCLIAudit(dir, map[string]any{"action": "CLI_BAN", "level": "security", "detail": sanitizeCLI("safe\nvalue")}); err != nil {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	if err := appendCLIAudit(cfg, map[string]any{"action": "CLI_BAN", "level": "security", "detail": sanitizeCLI("safe\nvalue")}); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "audit_security.jsonl")
+	path := filepath.Join(cfg.StateDir, "audit_security.jsonl")
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)

@@ -9,9 +9,57 @@ import (
 	"path/filepath"
 	"time"
 
+	"vpsguard/internal/config"
 	"vpsguard/internal/model"
 	"vpsguard/internal/store"
 )
+
+func EffectiveRetention(cfg config.Config) config.RetentionPolicy {
+	return policyFromConfig(cfg.Hub.Retention)
+}
+
+func AppendSecurityAudit(dir string, policy config.RetentionPolicy, entry any) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	lock, err := store.Lock(dir, "audit")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	capBytes := int64(policy.SecurityMaxTotalMB) * 1024 * 1024
+	if capBytes <= 0 {
+		capBytes = int64(defaultRetention().SecurityMaxTotalMB) * 1024 * 1024
+	}
+	total, _, err := securityBytesDir(dir)
+	if err != nil {
+		return err
+	}
+	if total+int64(len(b)) > capBytes {
+		return fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached")
+	}
+	p := filepath.Join(dir, "audit_security.jsonl")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(b)
+	}
+	if ce := f.Close(); err == nil {
+		err = ce
+	}
+	if err != nil {
+		return err
+	}
+	rotateSecurityDir(dir, policy, p, "audit_security")
+	return nil
+}
 
 func atomicAuditWrite(dir, path string, b []byte) error {
 	f, e := os.CreateTemp(dir, "audit-*")
@@ -111,18 +159,25 @@ func (h *Hub) rotateSecurityLocked(path, name string) {
 	h.policyMu.RLock()
 	p := h.policy
 	h.policyMu.RUnlock()
+	rotateSecurityDir(h.cfg.StateDir, p, path, name)
+}
+func rotateSecurityDir(stateDir string, p config.RetentionPolicy, path, name string) {
+	rotateMB := p.SecurityRotateMB
+	if rotateMB <= 0 {
+		rotateMB = defaultRetention().SecurityRotateMB
+	}
 	st, e := os.Stat(path)
 	if e != nil {
 		logError(e)
 		return
 	}
-	if st.Size() >= int64(p.SecurityRotateMB)*1024*1024 {
-		archiveDir := filepath.Join(h.cfg.StateDir, "archives")
+	if st.Size() >= int64(rotateMB)*1024*1024 {
+		archiveDir := filepath.Join(stateDir, "archives")
 		if e = os.MkdirAll(archiveDir, 0700); e != nil {
 			logError(e)
 			return
 		}
-		stagePath := filepath.Join(h.cfg.StateDir, fmt.Sprintf(".%s-%s.stage", name, time.Now().UTC().Format("20060102T150405.000000000Z")))
+		stagePath := filepath.Join(stateDir, fmt.Sprintf(".%s-%s.stage", name, time.Now().UTC().Format("20060102T150405.000000000Z")))
 		if e = os.Rename(path, stagePath); e != nil {
 			logError(e)
 			return
@@ -134,6 +189,7 @@ func (h *Hub) rotateSecurityLocked(path, name string) {
 			logError(e)
 			return
 		}
+		tmpPath := tmp.Name()
 		_ = tmp.Chmod(0600)
 		gz := gzip.NewWriter(tmp)
 		src, e := os.Open(stagePath)
@@ -150,32 +206,41 @@ func (h *Hub) rotateSecurityLocked(path, name string) {
 		if ce := tmp.Close(); e == nil {
 			e = ce
 		}
+		renamed := false
 		if e == nil {
-			e = os.Rename(tmp.Name(), target)
+			e = os.Rename(tmpPath, target)
+			renamed = e == nil
 		}
 		if e != nil {
-			_ = os.Remove(tmp.Name())
-			_ = os.Rename(stagePath, path)
+			if !renamed {
+				_ = os.Remove(tmpPath)
+				_ = os.Rename(stagePath, path)
+			}
 			logError(e)
 			return
 		}
-		if e = os.Remove(stagePath); e != nil {
-			logError(e)
+		if _, statErr := os.Stat(target); statErr == nil {
+			if e = os.Remove(stagePath); e != nil {
+				logError(e)
+			}
 		}
 	}
 	// A cap warning is emitted on the next append attempt; existing archives are never pruned.
 }
 func (h *Hub) securityBytes() (int64, int, error) {
+	return securityBytesDir(h.cfg.StateDir)
+}
+func securityBytesDir(stateDir string) (int64, int, error) {
 	var total int64
 	count := 0
 	for _, name := range []string{"audit_security.jsonl", "security_events.jsonl"} {
-		if s, e := os.Stat(filepath.Join(h.cfg.StateDir, name)); e == nil {
+		if s, e := os.Stat(filepath.Join(stateDir, name)); e == nil {
 			total += s.Size()
 		} else if !os.IsNotExist(e) {
 			return total, count, e
 		}
 	}
-	files, err := filepath.Glob(filepath.Join(h.cfg.StateDir, "archives", "*.jsonl.gz"))
+	files, err := filepath.Glob(filepath.Join(stateDir, "archives", "*.jsonl.gz"))
 	if err != nil {
 		return total, count, err
 	}

@@ -164,8 +164,9 @@ func (h *Hub) trimAudit(level string, before time.Time, maxBytes int64) (int, in
 	type line struct {
 		start, end int
 		at         time.Time
+		hasAt      bool
 	}
-	lines := make([]line, 0, bytes.Count(src, []byte{'\n'}))
+	lines := make([]line, 0, bytes.Count(src, []byte{'\n'})+1)
 	for start := 0; start < len(src); {
 		i := bytes.IndexByte(src[start:], '\n')
 		end := len(src)
@@ -175,9 +176,8 @@ func (h *Hub) trimAudit(level string, before time.Time, maxBytes int64) (int, in
 		var v struct {
 			At time.Time `json:"at"`
 		}
-		if json.Unmarshal(src[start:end], &v) == nil {
-			lines = append(lines, line{start, end, v.At})
-		}
+		hasAt := json.Unmarshal(src[start:end], &v) == nil && !v.At.IsZero()
+		lines = append(lines, line{start, end, v.At, hasAt})
 		start = end
 	}
 	keep := make([]bool, len(lines))
@@ -188,7 +188,7 @@ func (h *Hub) trimAudit(level string, before time.Time, maxBytes int64) (int, in
 		if maxBytes >= 0 && budget+size > maxBytes {
 			break
 		}
-		if !before.IsZero() && ln.at.Before(before) {
+		if ln.hasAt && !before.IsZero() && ln.at.Before(before) {
 			continue
 		}
 		keep[i] = true

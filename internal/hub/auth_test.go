@@ -179,4 +179,31 @@ func TestClientIPRightmostPublicXFF(t *testing.T) {
 	if got := clientIP(req, false); got != "127.0.0.1" {
 		t.Fatalf("untrusted proxy should return 127.0.0.1, got %q", got)
 	}
+	// Private X-Real-IP is ignored in favor of rightmost public XFF.
+	req.Header.Set("X-Real-IP", "10.0.0.5")
+	if got := clientIP(req, true); got != "203.0.113.9" {
+		t.Fatalf("private X-Real-IP must fall back to rightmost public XFF, got %q", got)
+	}
+}
+
+func TestLockedRateTableFailsClosedInsteadOfEvicting(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i := 0; i < 1024; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", i/256, i%256)
+		h.ipRate[ip] = &rateEntry{lockedUntil: now.Add(15 * time.Minute), lastSeen: now}
+	}
+	if retry := h.loginFailure("203.0.113.200", "", now.Add(time.Second)); retry <= 0 {
+		t.Fatalf("expected saturated locked table to fail closed, got retry=%d", retry)
+	}
+	if retry := h.locked("198.51.0.0", "", now.Add(time.Second)); retry <= 0 {
+		t.Fatalf("existing locked IP was evicted: retry=%d", retry)
+	}
 }

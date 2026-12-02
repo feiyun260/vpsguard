@@ -209,7 +209,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		if command == "ban" {
 			entry["detail"] = sanitizeCLI(reason)
 		}
-		if e := appendCLIAudit(cfg.StateDir, entry); e != nil {
+		if e := appendCLIAudit(cfg, entry); e != nil {
 			fmt.Fprintln(stderr, e)
 		}
 		if ban != nil {

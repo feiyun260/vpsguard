@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vpsguard/internal/store"
 )
 
 type rateEntry struct {
@@ -149,11 +151,15 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 				found = true
 				user = u.Username
 				parts := strings.Split(u.PasswordHash, "$")
-				salt, _ := hex.DecodeString(parts[2])
-				want, _ := hex.DecodeString(parts[3])
-				iter, _ := strconv.Atoi(parts[1])
-				got, _ := pbkdf2.Key(sha256.New, v.Password, salt, iter, 32)
-				valid = subtle.ConstantTimeCompare(got, want) == 1
+				if len(parts) == 4 && parts[0] == "pbkdf2-sha256" {
+					salt, errSalt := hex.DecodeString(parts[2])
+					want, errWant := hex.DecodeString(parts[3])
+					iter, errIter := strconv.Atoi(parts[1])
+					if errSalt == nil && errWant == nil && errIter == nil && iter >= 100000 && len(salt) >= 16 && len(want) == 32 {
+						got, errKey := pbkdf2.Key(sha256.New, v.Password, salt, iter, 32)
+						valid = errKey == nil && subtle.ConstantTimeCompare(got, want) == 1
+					}
+				}
 			}
 		}
 		if !found {
@@ -184,6 +190,12 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256([]byte(id))
 	h.sessionMu.Lock()
 	defer h.sessionMu.Unlock()
+	lock, lockErr := store.Lock(h.cfg.StateDir, "sessions")
+	if lockErr != nil {
+		http.Error(w, "internal error", 500)
+		return
+	}
+	defer lock.Close()
 	m, e := h.sessions()
 	if e != nil {
 		http.Error(w, "internal error", 500)
@@ -231,17 +243,21 @@ func (h *Hub) logout(w http.ResponseWriter, r *http.Request) {
 		sum := sha256.Sum256([]byte(c.Value))
 		key := hex.EncodeToString(sum[:])
 		h.sessionMu.Lock()
-		m, err := h.sessions()
-		if err == nil {
-			if rec, ok := m[key]; ok {
-				if rec.Username != "" {
-					actor = rec.Username
-				} else if rec.Method == "token" {
-					actor = "read_token"
+		lock, lockErr := store.Lock(h.cfg.StateDir, "sessions")
+		if lockErr == nil {
+			m, err := h.sessions()
+			if err == nil {
+				if rec, ok := m[key]; ok {
+					if rec.Username != "" {
+						actor = rec.Username
+					} else if rec.Method == "token" {
+						actor = "read_token"
+					}
+					delete(m, key)
+					_ = h.saveSessions(m)
 				}
-				delete(m, key)
-				_ = h.saveSessions(m)
 			}
+			lock.Close()
 		}
 		h.sessionMu.Unlock()
 	}
@@ -259,7 +275,12 @@ func clientIP(r *http.Request, trust bool) string {
 	}
 	remote, err := netip.ParseAddr(host)
 	if trust && err == nil && (remote.IsLoopback() || remote.IsPrivate()) {
-		candidate := strings.TrimSpace(r.Header.Get("X-Real-IP"))
+		var candidate string
+		if raw := strings.TrimSpace(r.Header.Get("X-Real-IP")); raw != "" {
+			if ip, e := netip.ParseAddr(raw); e == nil && ip.Zone() == "" && !ip.IsLoopback() && !ip.IsPrivate() {
+				candidate = ip.String()
+			}
+		}
 		if candidate == "" {
 			xff := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
 			for i := len(xff) - 1; i >= 0; i-- {
@@ -270,8 +291,8 @@ func clientIP(r *http.Request, trust bool) string {
 				}
 			}
 		}
-		if ip, e := netip.ParseAddr(candidate); e == nil && ip.Zone() == "" {
-			host = ip.String()
+		if candidate != "" {
+			host = candidate
 		}
 	}
 	return sanitizeAudit(host, 64)
@@ -307,22 +328,18 @@ func recordRateFailure(m map[string]*rateEntry, key string, now time.Time, maxKe
 	entry := m[key]
 	if entry == nil {
 		if maxKeys > 0 && len(m) >= maxKeys {
-			var oldestUnlocked, oldestAny string
-			var atUnlocked, atAny time.Time
+			var oldestUnlocked string
+			var atUnlocked time.Time
 			for k, v := range m {
-				t := v.lastSeen
-				if oldestAny == "" || t.Before(atAny) {
-					oldestAny, atAny = k, t
-				}
-				if !v.lockedUntil.After(now) && (oldestUnlocked == "" || t.Before(atUnlocked)) {
-					oldestUnlocked, atUnlocked = k, t
+				if !v.lockedUntil.After(now) && (oldestUnlocked == "" || v.lastSeen.Before(atUnlocked)) {
+					oldestUnlocked, atUnlocked = k, v.lastSeen
 				}
 			}
-			if oldestUnlocked != "" {
-				delete(m, oldestUnlocked)
-			} else if oldestAny != "" {
-				delete(m, oldestAny)
+			if oldestUnlocked == "" {
+				// All slots hold active lockouts: fail closed rather than evicting an active lock.
+				return int((15 * time.Minute).Seconds())
 			}
+			delete(m, oldestUnlocked)
 		}
 		entry = &rateEntry{}
 		m[key] = entry

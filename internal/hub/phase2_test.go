@@ -250,3 +250,17 @@ func TestCleanRollbackOnWriteFailure(t *testing.T) {
 		t.Fatalf("expected intact rollback of events on write failure, got %+v", h.state.Events)
 	}
 }
+
+func TestAppendSecurityAuditEnforcesCap(t *testing.T) {
+	dir := t.TempDir()
+	p := defaultRetention()
+	p.SecurityMaxTotalMB = 1
+	p.SecurityRotateMB = 10
+	if err := os.WriteFile(filepath.Join(dir, "audit_security.jsonl"), make([]byte, 1024*1024), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := AppendSecurityAudit(dir, p, map[string]any{"action": "CLI_BAN", "level": "security"})
+	if err == nil || !strings.Contains(err.Error(), "SECURITY_LOG_CAP_REACHED") {
+		t.Fatalf("expected cap error, got %v", err)
+	}
+}

@@ -60,8 +60,8 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events}`，节点含 `online`、`last_seen` 和最近一次上报的 `bans` |
 | GET `/api/v1/audit?level=all\|normal\|security&limit=200` | Cookie 会话或读令牌 Bearer | 活动审计条目 `{entries,stats}`；最多 1000 条。统计含活动安全/普通日志、gzip 归档及安全事件文件 |
 | GET `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer | 返回 `{policy,stats,last_cleanup_at,last_cleanup_removed,last_cleanup_freed_bytes}` |
-| PUT `/api/v1/settings/retention` | Cookie 会话 + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |
-| POST `/api/v1/settings/retention/cleanup` | Cookie 会话 + `X-VPSGuard-Action: 1` | 立即只清理普通审计日志与过期普通事件；返回 `{removed,freed_bytes}` |
+| PUT `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |
+| POST `/api/v1/settings/retention/cleanup` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 立即只清理普通审计日志与过期普通事件；返回 `{removed,freed_bytes}` |
 | GET `/`、`/app.js`、`/style.css` | 公开静态页面 | embed.FS 同源资源。CSP 为 `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`；无外链。仅语言和主题使用浏览器本地存储。
 
 发布门禁使用 `gofmt -l .`、`go vet ./...`、`go test -race -v ./...`、Linux amd64/arm64 静态交叉编译。实封后端需在隔离 Linux 上检查系统规则与回滚，再进入发布验收。
