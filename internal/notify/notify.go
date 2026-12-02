@@ -69,12 +69,12 @@ func Send(ctx context.Context, channels []config.Channel, events []model.Event, 
 	var pending sync.WaitGroup
 	for i, channel := range channels {
 		pending.Add(1)
-		go func() {
+		go func(idx int, ch config.Channel) {
 			defer pending.Done()
-			if err := send(ctx, client, channel, events, at); err != nil {
-				results[i] = fmt.Errorf("notification %d (%s): %w", i+1, channel.Type, err)
+			if err := send(ctx, client, ch, events, at); err != nil {
+				results[idx] = fmt.Errorf("notification %d (%s): %w", idx+1, ch.Type, err)
 			}
-		}()
+		}(i, channel)
 	}
 	pending.Wait()
 	return errors.Join(results...)

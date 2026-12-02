@@ -27,21 +27,29 @@ func TestWebSignatures(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	network := Network{Config: config.Defaults(), Counters: make(map[string]Counter)}
 	tests := []struct{ target, rule string }{
-		{"/search?q=UNION%20SELECT", SQLI},
+		{"/search?q=UNION%20SELECT%201%2C2", SQLI},
 		{"/search?q=extractvalue%28", SQLI},
 		{"/search?q=updatexml%28", SQLI},
 		{"/search?q=INTO+OUTFILE", SQLI},
-		{"/search?q=sleep%28", SQLI},
-		{"/search?q=benchmark%28", SQLI},
+		{"/search?q=%27+OR+sleep%285%29--", SQLI},
+		{"/search?q=1+AND+SLEEP%285%29", SQLI},
+		{"/search?q=1%3Bbenchmark%28", SQLI},
+		{"/search?q=into+dumpfile", SQLI},
 		{"/search?q=unIon%2F%2A%2A%2Fselect", SQLI},
 		{"/search?q=invokefunction", RCE},
-		{"/search?q=call_user_func", RCE},
+		{"/search?q=call_user_func%28", RCE},
 		{"/search?q=think%5Capp", RCE},
-		{"/search?q=eval%28", RCE},
-		{"/search?q=base64_decode", RCE},
+		{"/search?q=eval%28%24_POST%5B1%5D%29", RCE},
+		{"/search?q=base64_decode%28", RCE},
 		{"/search?q=pearcmd", RCE},
 		{"/search?q=%253C%253Fphp", RCE},
-		{"/search?q=..%2F..%2Fetc%2Fpasswd", RCE},
+		{"/search?q=..%2Fetc%2Fpasswd", RCE},
+		{"/search?q=..%2F..%2Fetc%2Fshadow", RCE},
+		{"/?q=sleep(8)", ""},
+		{"/?q=how+to+read+and+sleep(8)", ""},
+		{"/?q=how+to+use+eval(x)", ""},
+		{"/?doc=base64_decode", ""},
+		{"/?doc=call_user_func", ""},
 		{"/search?q=union+selection+asleep+evaluation+pears", ""},
 	}
 	for _, tc := range tests {
@@ -139,6 +147,14 @@ func TestKeyChangesAndWebFiles(t *testing.T) {
 	if err != nil || len(events) != 0 || len(before) != 1 {
 		t.Fatalf("key baseline: %v %v %v", before, events, err)
 	}
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	preserved, events, err := KeyChanges(keyPath, before, true, nil, now)
+	if err != nil || len(events) != 0 || !reflect.DeepEqual(preserved, before) {
+		t.Fatalf("temporary key file disappearance changed the baseline: %v %v %v", preserved, events, err)
+	}
+	before = preserved
 	write(t, keyPath, key('a')+" edited-comment\ncommand=\"safe operation\" "+key('b')+"\n")
 	after, events, err := KeyChanges(keyPath, before, true, nil, now)
 	if err != nil || len(after) != 2 || after[0] != before[0] {
@@ -227,5 +243,41 @@ func TestReadLogRotationBudgetAndPartialLines(t *testing.T) {
 	read(100, true)
 	if cursor.Position == 0 || len(lines) != 0 {
 		t.Fatal("new source did not start at EOF")
+	}
+}
+
+func TestReadLogDrainsMatchingRotatedTailWithinBudget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	write(t, path, "head\nold-")
+	var lines []string
+	collect := func(line string) { lines = append(lines, line) }
+	previous, _, err := ReadLog(path, Offset{}, 20, false, collect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, "head\nold-tail\nsecond-old\n")
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, "new-entry\n")
+
+	draining, used, err := ReadLog(path, previous, 6, false, collect)
+	if err != nil || used != 6 || draining.Inode != previous.Inode || draining.Position != previous.Position+6 {
+		t.Fatalf("old checkpoint: %+v bytes=%d err=%v", draining, used, err)
+	}
+	current, used, err := ReadLog(path, draining, 25, false, collect)
+	want := []string{"head", "old-tail", "second-old", "new-entry"}
+	if err != nil || used > 25 || current.Inode == previous.Inode || !reflect.DeepEqual(lines, want) {
+		t.Fatalf("new checkpoint: %+v bytes=%d err=%v lines=%v", current, used, err, lines)
+	}
+
+	// A candidate rotated filename must match the previously tracked inode.
+	lines = nil
+	if err := os.Rename(path+".1", path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path+".1", "wrong history\n")
+	if _, _, err := ReadLog(path, previous, 100, false, collect); err != nil || !reflect.DeepEqual(lines, []string{"new-entry"}) {
+		t.Fatalf("unrelated rotated file was consumed: %v %v", lines, err)
 	}
 }

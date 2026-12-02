@@ -109,3 +109,22 @@ func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {
 	lines = append(lines, fmt.Sprintf("notification configuration: %d valid channel(s)", len(cfg.Notifications)))
 	return lines, result
 }
+
+// ConfigPermissionWarning treats webhook URLs and custom headers as potentially credential-bearing.
+func ConfigPermissionWarning(path string, cfg config.Config) (string, error) {
+	hasSecrets := cfg.Hub.WriteToken != "" || cfg.Hub.ReadToken != "" || len(cfg.Hub.NodeTokens) != 0
+	for _, channel := range cfg.Notifications {
+		hasSecrets = hasSecrets || channel.Token != "" || channel.Secret != "" || channel.URL != "" || len(channel.Headers) != 0
+	}
+	if !hasSecrets {
+		return "", nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return "warning: configuration may expose credentials to group or other users; restrict it with chmod 600", nil
+	}
+	return "", nil
+}

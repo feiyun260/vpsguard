@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,27 @@ func TestInitAndStrictLoad(t *testing.T) {
 		}
 		if _, err := Load(path); err == nil {
 			t.Fatalf("accepted invalid config %q", body)
+		}
+	}
+}
+
+func TestValidatePerNodeHubTokens(t *testing.T) {
+	cfg := Defaults()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	secret := strings.Repeat("a", 32)
+	cfg.Hub.NodeTokens = map[string]string{"node-a": secret}
+	if err := cfg.Hub.ValidateServer(); err != nil {
+		t.Fatalf("node tokens should not require a shared write token: %v", err)
+	}
+	for _, tokens := range []map[string]string{
+		{"node-a": cfg.Hub.ReadToken},
+		{"bad node": secret},
+		{"node-a": "short"},
+		{"node-a": secret, "node-b": secret},
+	} {
+		cfg.Hub.NodeTokens = tokens
+		if cfg.Hub.ValidateServer() == nil || cfg.Validate() == nil {
+			t.Fatal("accepted invalid or ambiguous node tokens")
 		}
 	}
 }

@@ -80,7 +80,77 @@ func TestHubAuthorizationAggregationAndLimits(t *testing.T) {
 	if len(got.Nodes) != 1 || got.Nodes[0].Online || len(got.Events) != 1 {
 		t.Fatalf("restart/expiry: %+v", got)
 	}
-	if len(reopened.offlineEvents(later)) != 1 || len(reopened.offlineEvents(later)) != 0 {
-		t.Fatal("offline transition repeated")
+	events, err := reopened.offlineEvents(later)
+	if err != nil || len(events) != 1 || events[0].Rule != "NODE_OFFLINE" {
+		t.Fatalf("offline transition: %v %v", events, err)
+	}
+	reopened, err = Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = reopened.snapshot(later)
+	if len(got.Events) != 2 || got.Events[0].Rule != "NODE_OFFLINE" {
+		t.Fatalf("offline event did not survive restart: %v", got.Events)
+	}
+	if events, err := reopened.offlineEvents(later); err != nil || len(events) != 0 {
+		t.Fatalf("offline transition repeated after restart: %v %v", events, err)
+	}
+	handler = reopened.Handler()
+	request("POST", "/api/v1/heartbeat", cfg.Hub.WriteToken, hb, 204)
+	reopened, err = Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events, err := reopened.offlineEvents(later.Add(time.Minute)); err != nil || len(events) != 1 {
+		t.Fatalf("heartbeat did not clear persisted offline state: %v %v", events, err)
+	}
+}
+
+func TestNodeTokensBindHeartbeatAndEvents(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+	token := strings.Repeat("a", 32)
+	cfg.Hub.NodeTokens = map[string]string{"node-a": token, "node-b": strings.Repeat("b", 32)}
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	for _, tc := range []struct {
+		path     string
+		makeBody func(string) any
+	}{
+		{"/api/v1/heartbeat", func(id string) any { return model.Heartbeat{NodeID: id} }},
+		{"/api/v1/events", func(id string) any {
+			return model.EventBatch{NodeID: id, Events: []model.Event{{At: time.Now(), Rule: "TEST", Severity: model.P2, NodeID: "ignored"}}}
+		}},
+	} {
+		for _, claim := range []struct {
+			id, token string
+			want      int
+		}{
+			{"node-b", token, 403},
+			{"node-a", cfg.Hub.WriteToken, 401},
+			{"node-a", cfg.Hub.ReadToken, 401},
+			{"node-a", token, 204},
+		} {
+			body, err := json.Marshal(tc.makeBody(claim.id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("POST", tc.path, strings.NewReader(string(body)))
+			req.Header.Set("Authorization", "Bearer "+claim.token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != claim.want {
+				t.Fatalf("%s claiming %s: HTTP %d, want %d", tc.path, claim.id, w.Code, claim.want)
+			}
+		}
+	}
+	got := h.snapshot(time.Now())
+	if len(got.Nodes) != 1 || got.Nodes[0].NodeID != "node-a" ||
+		len(got.Events) != 1 || got.Events[0].NodeID != "node-a" {
+		t.Fatalf("invalid events or heartbeats were accepted: %+v", got)
 	}
 }

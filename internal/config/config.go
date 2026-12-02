@@ -65,11 +65,12 @@ type Channel struct {
 }
 
 type Hub struct {
-	Listen       string `json:"listen"`
-	URL          string `json:"url,omitempty"`
-	WriteToken   string `json:"write_token,omitempty"`
-	ReadToken    string `json:"read_token,omitempty"`
-	OfflineAfter string `json:"offline_after"`
+	Listen       string            `json:"listen"`
+	URL          string            `json:"url,omitempty"`
+	WriteToken   string            `json:"write_token,omitempty"`
+	NodeTokens   map[string]string `json:"node_tokens,omitempty"`
+	ReadToken    string            `json:"read_token,omitempty"`
+	OfflineAfter string            `json:"offline_after"`
 }
 
 func Defaults() Config {
@@ -193,6 +194,9 @@ func (c Config) Validate() error {
 	if c.Hub.URL != "" && (!HTTPURL(c.Hub.URL) || strings.ContainsAny(c.Hub.URL, "?#") || !ValidToken(c.Hub.WriteToken)) {
 		return errors.New("hub.url requires an HTTP(S) base URL and a valid write_token")
 	}
+	if err := c.Hub.validateNodeTokens(); err != nil {
+		return err
+	}
 	if len(c.Notifications) > 16 {
 		return errors.New("at most 16 notification channels are supported")
 	}
@@ -244,8 +248,28 @@ func ValidToken(value string) bool {
 }
 
 func (h Hub) ValidateServer() error {
-	if !ValidToken(h.ReadToken) || !ValidToken(h.WriteToken) || h.ReadToken == h.WriteToken {
+	if !ValidToken(h.ReadToken) {
+		return errors.New("hub requires a read_token with 24–256 visible ASCII characters")
+	}
+	if len(h.NodeTokens) != 0 {
+		return h.validateNodeTokens()
+	}
+	if !ValidToken(h.WriteToken) || h.ReadToken == h.WriteToken {
 		return errors.New("hub requires distinct read_token and write_token values (24–256 visible ASCII characters)")
+	}
+	return nil
+}
+
+func (h Hub) validateNodeTokens() error {
+	if len(h.NodeTokens) > 64 {
+		return errors.New("hub.node_tokens supports at most 64 nodes")
+	}
+	used := map[string]bool{h.ReadToken: true}
+	for id, token := range h.NodeTokens {
+		if !ValidNode(id) || !ValidToken(token) || used[token] {
+			return errors.New("hub.node_tokens requires valid node IDs and distinct tokens independent of the read_token")
+		}
+		used[token] = true
 	}
 	return nil
 }
@@ -276,8 +300,16 @@ func (c Config) NodeAlias() string {
 			var panel struct {
 				Title string `json:"title"`
 			}
-			if json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&panel) == nil && len(panel.Title) <= 256 && panel.Title != "" {
-				return panel.Title
+			if json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&panel) == nil {
+				title := strings.TrimSpace(strings.Map(func(c rune) rune {
+					if c < 0x20 || c == 0x7f {
+						return -1
+					}
+					return c
+				}, panel.Title))
+				if title != "" && len(title) <= 256 {
+					return title
+				}
 			}
 		}
 	}

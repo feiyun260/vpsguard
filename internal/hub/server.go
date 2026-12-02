@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -39,8 +40,9 @@ type Node struct {
 }
 
 type data struct {
-	Nodes  map[string]Node `json:"nodes"`
-	Events []model.Event   `json:"events"`
+	Nodes       map[string]Node `json:"nodes"`
+	Events      []model.Event   `json:"events"`
+	OfflineSent map[string]bool `json:"offline_sent,omitempty"`
 }
 
 type Overview struct {
@@ -49,11 +51,10 @@ type Overview struct {
 }
 
 type Hub struct {
-	cfg         config.Config
-	path        string
-	mu          sync.Mutex
-	state       data
-	offlineSent map[string]bool
+	cfg   config.Config
+	path  string
+	mu    sync.Mutex
+	state data
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -62,13 +63,16 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	h := &Hub{
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"),
-		state: data{Nodes: make(map[string]Node)}, offlineSent: make(map[string]bool),
+		state: data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
 	}
 	if err := store.Read(h.path, &h.state); err != nil {
 		return nil, err
 	}
 	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory {
 		return nil, errors.New("invalid stored hub state")
+	}
+	if h.state.OfflineSent == nil {
+		h.state.OfflineSent = make(map[string]bool)
 	}
 	return h, nil
 }
@@ -83,8 +87,8 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("GET /{$}", files)
 	mux.Handle("GET /app.js", files)
 	mux.Handle("GET /style.css", files)
-	mux.Handle("POST /api/v1/heartbeat", auth(h.cfg.Hub.WriteToken, h.heartbeat))
-	mux.Handle("POST /api/v1/events", auth(h.cfg.Hub.WriteToken, h.events))
+	mux.Handle("POST /api/v1/heartbeat", h.writeAuth(h.heartbeat))
+	mux.Handle("POST /api/v1/events", h.writeAuth(h.events))
 	mux.Handle("GET /api/v1/overview", auth(h.cfg.Hub.ReadToken, h.overview))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -96,15 +100,57 @@ func (h *Hub) Handler() http.Handler {
 }
 
 func auth(token string, next http.HandlerFunc) http.Handler {
+	want := sha256.Sum256([]byte("Bearer " + token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		want := "Bearer " + token
-		values := r.Header.Values("Authorization")
-		if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(want)) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		got, ok := authorizationDigest(r)
+		if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			unauthorized(w)
 			return
 		}
 		next(w, r)
+	})
+}
+
+func authorizationDigest(r *http.Request) ([sha256.Size]byte, bool) {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256([]byte(values[0])), true
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+func (h *Hub) writeAuth(next func(http.ResponseWriter, *http.Request, string)) http.Handler {
+	if len(h.cfg.Hub.NodeTokens) == 0 {
+		return auth(h.cfg.Hub.WriteToken, func(w http.ResponseWriter, r *http.Request) {
+			next(w, r, "")
+		})
+	}
+	tokens := make(map[string][sha256.Size]byte, len(h.cfg.Hub.NodeTokens))
+	for id, token := range h.cfg.Hub.NodeTokens {
+		tokens[id] = sha256.Sum256([]byte("Bearer " + token))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, ok := authorizationDigest(r)
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		var nodeID string
+		for id, want := range tokens {
+			if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+				nodeID = id
+			}
+		}
+		if nodeID == "" {
+			unauthorized(w)
+			return
+		}
+		next(w, r, nodeID)
 	})
 }
 
@@ -140,9 +186,13 @@ func validBan(b model.Ban) bool {
 		slices.Contains([]string{"ufw", "firewalld", "iptables", "noop"}, b.Backend)
 }
 
-func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 	var hb model.Heartbeat
 	if !decode(w, r, &hb) {
+		return
+	}
+	if nodeID != "" && nodeID != hb.NodeID {
+		http.Error(w, "token is not valid for this node", http.StatusForbidden)
 		return
 	}
 	if !config.ValidNode(hb.NodeID) || len(hb.Alias) > 256 || len(hb.Bans) > 512 {
@@ -163,22 +213,30 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.state.Nodes[hb.NodeID] = Node{Heartbeat: hb, LastSeen: time.Now().UTC(), Online: true}
+	offline := h.state.OfflineSent[hb.NodeID]
+	delete(h.state.OfflineSent, hb.NodeID)
 	if err := store.Write(h.path, h.state); err != nil {
 		if exists {
 			h.state.Nodes[hb.NodeID] = old
 		} else {
 			delete(h.state.Nodes, hb.NodeID)
 		}
+		if offline {
+			h.state.OfflineSent[hb.NodeID] = true
+		}
 		http.Error(w, "cannot persist heartbeat", http.StatusInsufficientStorage)
 		return
 	}
-	delete(h.offlineSent, hb.NodeID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Hub) events(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	var batch model.EventBatch
 	if !decode(w, r, &batch) {
+		return
+	}
+	if nodeID != "" && nodeID != batch.NodeID {
+		http.Error(w, "token is not valid for this node", http.StatusForbidden)
 		return
 	}
 	if !config.ValidNode(batch.NodeID) || len(batch.Events) == 0 || len(batch.Events) > 128 {
@@ -198,10 +256,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	old := h.state.Events
-	h.state.Events = append(h.state.Events, batch.Events...)
-	if len(h.state.Events) > maxHistory {
-		h.state.Events = slices.Clone(h.state.Events[len(h.state.Events)-maxHistory:])
-	}
+	h.appendEvents(batch.Events)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
@@ -232,20 +287,39 @@ func (h *Hub) online(now time.Time, node Node) bool {
 	return now.Sub(node.LastSeen) < config.Duration(h.cfg.Hub.OfflineAfter)
 }
 
-func (h *Hub) offlineEvents(now time.Time) []model.Event {
+func (h *Hub) appendEvents(events []model.Event) {
+	h.state.Events = append(h.state.Events, events...)
+	if len(h.state.Events) > maxHistory {
+		h.state.Events = slices.Clone(h.state.Events[len(h.state.Events)-maxHistory:])
+	}
+}
+
+func (h *Hub) offlineEvents(now time.Time) ([]model.Event, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var events []model.Event
 	for id, node := range h.state.Nodes {
-		if !h.online(now, node) && !h.offlineSent[id] {
-			h.offlineSent[id] = true
+		if !h.online(now, node) && !h.state.OfflineSent[id] {
+			h.state.OfflineSent[id] = true
 			events = append(events, model.Event{
 				At: now, Rule: "NODE_OFFLINE", Severity: model.P1, NodeID: id,
 				Message: "No heartbeat received within the configured interval",
 			})
 		}
 	}
-	return events
+	if len(events) == 0 {
+		return nil, nil
+	}
+	old := h.state.Events
+	h.appendEvents(events)
+	if err := store.Write(h.path, h.state); err != nil {
+		for _, event := range events {
+			delete(h.state.OfflineSent, event.NodeID)
+		}
+		h.state.Events = old
+		return nil, err
+	}
+	return events, nil
 }
 
 func (h *Hub) Run(ctx context.Context, logError func(error)) error {
@@ -263,10 +337,11 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 		case err := <-done:
 			return err
 		case now := <-ticker.C:
-			if len(h.cfg.Notifications) != 0 {
-				if err := notify.Send(ctx, h.cfg.Notifications, h.offlineEvents(now), now); err != nil && ctx.Err() == nil {
-					logError(fmt.Errorf("offline alerts: %w", err))
-				}
+			events, err := h.offlineEvents(now)
+			if err != nil {
+				logError(fmt.Errorf("persist offline alerts: %w", err))
+			} else if err := notify.Send(ctx, h.cfg.Notifications, events, now); err != nil && ctx.Err() == nil {
+				logError(fmt.Errorf("offline alerts: %w", err))
 			}
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

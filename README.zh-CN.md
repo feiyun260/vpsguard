@@ -43,9 +43,9 @@ sudo vpsguard status --config /etc/vpsguard/agent.json
 
 ## 防误封与回滚
 
-先在 dry-run 核对 IP 归属、告警和防火墙，再考虑实封。内置豁免覆盖回环、私网、链路本地地址、配置白名单和活跃 SSH 来源。无法核实活跃 SSH 来源时拒绝新增实封。会话检查与防火墙改规则是两个系统操作，启用时应保留带外运维入口。
+先在 dry-run 核对 IP 归属、告警和防火墙，再考虑实封。内置豁免覆盖回环、私网、链路本地地址、运营商级 NAT 地址、部分保留网段、配置白名单和活跃 SSH 来源。无法核实活跃 SSH 来源时拒绝新增实封。会话检查与防火墙改规则是两个系统操作，启用时应保留带外运维入口。
 
-封禁记录先写盘再改规则。TTL 到期后由持续运行的探针或 cron 负责解封。单位时间达到上限会暂停新增封禁，包括手工操作。UFW 先核验规则归属，再按规则内容删除，避免与其他工具同时改规则。firewalld 在默认 zone 中使用运行时 rich rule，重载可能清除规则。iptables 仅在独立链中增删封禁，清理后可能保留空链和专用跳转。
+封禁记录先写盘再改规则。TTL 到期后由持续运行的探针或 cron 负责解封。单位时间达到上限会暂停新增封禁，包括手工操作。UFW 先核验规则归属，再按规则内容删除，避免与其他工具同时改规则。firewalld 对所有活跃 zone 下发运行时规则，没有活跃 zone 时使用默认 zone。同一次系统启动中重载防火墙后，探针会恢复未到期且仍通过白名单检查的规则。主机重启后不会恢复上一轮启动留下的 firewalld 封禁。iptables 仅在独立链中增删封禁，清理后可能保留空链和专用跳转。
 
 ```sh
 sudo vpsguard ban 192.0.2.15 --ttl 24h --reason "已核对来源" --config /etc/vpsguard/agent.json
@@ -71,6 +71,8 @@ sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 ## 多机只读看板
 
 运行 `vpsguard init --mode hub --config hub.json` 生成独立的读、写令牌和权限为 0600 的配置文件。启动 `vpsguard hub --config hub.json`，打开 `http://127.0.0.1:18990`，在看板输入读令牌。每台探针配置 `hub.url` 和 `hub.write_token`。远程访问请使用受信 HTTPS 反向代理或专用隧道。本地反向代理可继续用默认回环监听。
+
+需要限制单个节点的上报权限时，在 Hub 的 `hub.node_tokens` 中按节点 `node_id` 配置各自独立的密钥。探针把分配给自己的密钥填到本机 `hub.write_token`。映射非空时 Hub 仅接受节点令牌，冒用其他节点上报返回 HTTP 403。映射为空时继续使用共享写令牌。未配置通知通道时，节点掉线记录仍可在看板告警流水中查看。可用 `doctor` 检查含凭据配置的文件权限。
 
 用 [hub systemd 单元](deploy/vpsguard-hub.service) 时，配置放在 `/etc/vpsguard/hub.json`，把 `state_dir` 设为 `/var/lib/vpsguard-hub`，与探针分开。接口、规则和运行限制见[现行规格](docs/CURRENT.md)。
 

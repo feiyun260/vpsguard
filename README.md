@@ -43,9 +43,9 @@ For cron, run `agent --once` on a regular schedule with the same config and stat
 
 ## Safe blocking
 
-Keep dry-run enabled until log attribution, alerts, allowlist and backend behavior are verified. Review shared gateways, CDN addresses and management networks before enabling live blocking. VPSGuard refuses loopback, private and link-local IPs, static allows, and active SSH peers. If live SSH peer inspection fails, the agent refuses to add a rule. Session inspection and firewall mutation are separate OS operations. Maintain out-of-band access when enabling live response.
+Keep dry-run enabled until log attribution, alerts, allowlist and backend behavior are verified. Review shared gateways, CDN addresses and management networks before enabling live blocking. VPSGuard refuses loopback, private, link-local, CGNAT and selected reserved addresses, static allows, and active SSH peers. If live SSH peer inspection fails, the agent refuses to add a rule. Session inspection and firewall mutation are separate OS operations. Maintain out-of-band access when enabling live response.
 
-Live bans have a TTL and stay in a persistent rollback registry. An hourly fuse pauses new bans at the configured limit, including manual requests. Keep the agent or cron running to remove expired rules. Use a dedicated host or serialize changes with other firewall managers. UFW verifies ownership from the rule list before deleting by rule specification. Serialize UFW changes with other firewall managers. The firewalld adapter applies runtime rules to the default zone. A reload can remove them. The iptables adapter uses owned rules and a dedicated chain. Cleanup may leave an empty owned chain and jump in place.
+Live bans have a TTL and stay in a persistent rollback registry. An hourly fuse pauses new bans at the configured limit, including manual requests. Keep the agent or cron running to remove expired rules. Use a dedicated host or serialize changes with other firewall managers. UFW verifies ownership from the rule list before deleting by rule specification. Serialize UFW changes with other firewall managers. The firewalld adapter applies runtime rules to all active zones, or the default zone when none are listed. The agent restores tracked unexpired rules after a reload on the same boot. A host reboot clears these runtime bans, including when the agent starts again. The iptables adapter uses owned rules and a dedicated chain. Cleanup may leave an empty owned chain and jump in place.
 
 ```sh
 sudo vpsguard ban 192.0.2.15 --ttl 24h --reason "Operator-reviewed source" --config /etc/vpsguard/agent.json
@@ -71,6 +71,8 @@ SMS supports `{{message}}` in URL queries, header values and the body. For JSON 
 ## Optional fleet hub
 
 `vpsguard init --mode hub --config hub.json` generates distinct read/write tokens in a mode-0600 file. Run `vpsguard hub --config hub.json`, then open `http://127.0.0.1:18990` and paste the read token into the dashboard. For each agent configure `hub.url` and `hub.write_token`. Use HTTPS through a trusted reverse proxy or a private tunnel for remote access. Keep the default loopback bind when using a local proxy.
+
+To give each node its own write access, configure `hub.node_tokens` on the hub as a JSON object mapping each agent's `node_id` to a distinct secret. Each agent uses its assigned secret in its own `hub.write_token`. When `node_tokens` is nonempty, the hub accepts only those per-node credentials. Using one node's token to post another node's heartbeat or events returns HTTP 403. Leave the map empty to use the shared write token. Offline transitions appear in the dashboard's recent alerts, even when no notification channels are configured. Run `doctor` to check the permissions on credential-bearing configuration.
 
 For the [hub systemd unit](deploy/vpsguard-hub.service), store the config at `/etc/vpsguard/hub.json` and set its `state_dir` to `/var/lib/vpsguard-hub`. The hub uses a separate state directory from the agent. The API and alert rules are listed in the [current specification](docs/CURRENT.md).
 

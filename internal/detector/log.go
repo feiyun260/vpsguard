@@ -21,27 +21,66 @@ type Offset struct {
 // ReadLog checkpoints partial lines and never allocates proportional to the log size.
 // New sources, if requested, start at EOF while replaced/truncated sources start at zero.
 func ReadLog(path string, previous Offset, budget int, startAtEnd bool, line func(string)) (Offset, int, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, current, size, err := openLog(path)
 	if err != nil {
 		return previous, 0, err
 	}
 	defer f.Close()
+	if previous.Inode == 0 && startAtEnd {
+		current.Position = size
+		return current, 0, nil
+	}
+
+	used := 0
+	same := previous.Device == current.Device && previous.Inode == current.Inode
+	if !same && previous.Inode != 0 && previous.Position >= 0 {
+		old, identity, oldSize, openErr := openLog(path + ".1")
+		if openErr == nil {
+			defer old.Close()
+			if identity.Device == previous.Device && identity.Inode == previous.Inode && oldSize > previous.Position {
+				oldBudget := min(int64(budget), oldSize-previous.Position)
+				drained, read, err := consumeLog(old, previous, int(oldBudget), line)
+				if err != nil || drained.Position < oldSize {
+					return drained, read, err
+				}
+				used = read
+			}
+		} else if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, errNotRegularLog) {
+			return previous, 0, openErr
+		}
+	}
+	if same && previous.Position >= 0 && previous.Position <= size {
+		current = previous
+	}
+	next, read, err := consumeLog(f, current, budget-used, line)
+	if err != nil && used == 0 {
+		return previous, read, err
+	}
+	return next, used + read, err
+}
+
+var errNotRegularLog = errors.New("log is not a regular file")
+
+func openLog(path string) (*os.File, Offset, int64, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, Offset{}, 0, err
+	}
 	info, err := f.Stat()
 	if err != nil {
-		return previous, 0, err
+		f.Close()
+		return nil, Offset{}, 0, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.Mode().IsRegular() {
-		return previous, 0, errors.New("log is not a regular file")
+		f.Close()
+		return nil, Offset{}, 0, errNotRegularLog
 	}
-	dev, inode := uint64(stat.Dev), uint64(stat.Ino)
-	cursor := previous
-	switch {
-	case previous.Inode == 0 && startAtEnd:
-		return Offset{Device: dev, Inode: inode, Position: info.Size()}, 0, nil
-	case previous.Device != dev || previous.Inode != inode || previous.Position < 0 || previous.Position > info.Size():
-		cursor = Offset{Device: dev, Inode: inode}
-	}
+	return f, Offset{Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}, info.Size(), nil
+}
+
+func consumeLog(f *os.File, cursor Offset, budget int, line func(string)) (Offset, int, error) {
+	previous := cursor
 	if _, err := f.Seek(cursor.Position, io.SeekStart); err != nil {
 		return previous, 0, err
 	}

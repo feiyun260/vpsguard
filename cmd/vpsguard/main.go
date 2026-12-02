@@ -113,6 +113,13 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		}
 		return h.Run(ctx, func(err error) { fmt.Fprintln(stderr, err) })
 	case "doctor":
+		warning, err := engine.ConfigPermissionWarning(*path, cfg)
+		if err != nil {
+			return err
+		}
+		if warning != "" {
+			fmt.Fprintln(out, warning)
+		}
 		if mode == "hub" {
 			if err := cfg.Hub.ValidateServer(); err != nil {
 				return err
@@ -136,6 +143,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		ban, err := engine.Manage(ctx, cfg, command, ip, reason, config.Duration(ttlText))
 		if ban != nil {
 			err = errors.Join(err, json.NewEncoder(out).Encode(ban))
+		} else if err == nil && command == "ban" {
+			fmt.Fprintln(out, "ban not applied; check the rate limit and tracked bans with vpsguard status")
 		} else if err == nil {
 			fmt.Fprintln(out, "completed; use vpsguard status to inspect tracked bans")
 		}

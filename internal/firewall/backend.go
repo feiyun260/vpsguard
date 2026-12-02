@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -178,32 +179,6 @@ func (b backend) ufw(ctx context.Context, ip netip.Addr, add bool, before func()
 	return err
 }
 
-func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
-	family := "ipv6"
-	if ip.Is4() {
-		family = "ipv4"
-	}
-	// The logging prefix provides ownership in the rich-rule syntax.
-	rule := fmt.Sprintf(`rule family="%s" priority="-100" source address="%s" log prefix="VPSGUARD" limit value="1/m" drop`, family, ip)
-	out, err := b.run(ctx, "firewall-cmd", "--query-rich-rule", rule)
-	present := err == nil && strings.TrimSpace(out) == "yes"
-	if !present && (strings.TrimSpace(out) != "no" || !exitOne(err)) {
-		return errors.Join(err, errors.New("cannot inspect firewalld rule"))
-	}
-	if present == add {
-		return nil
-	}
-	action := "--remove-rich-rule"
-	if add {
-		if err := before(); err != nil {
-			return err
-		}
-		action = "--add-rich-rule"
-	}
-	_, err = b.run(ctx, "firewall-cmd", action, rule)
-	return err
-}
-
 func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
 	bin := "ip6tables"
 	if ip.Is4() {
@@ -217,8 +192,12 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before f
 	if err != nil {
 		return err
 	}
-	chain, hook := false, false
+	chain, priorAccept := false, false
+	hook, inputPosition := 0, 0
 	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "-A INPUT ") {
+			inputPosition++
+		}
 		switch {
 		case line == "-N "+tag:
 			chain = true
@@ -226,7 +205,12 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before f
 			if line != "-A INPUT "+owner+" -j "+tag {
 				return errors.New("iptables INPUT has an unowned VPSGUARD jump")
 			}
-			hook = true
+			if hook != 0 {
+				return errors.New("iptables INPUT has duplicate VPSGUARD jumps")
+			}
+			hook = inputPosition
+		case hook == 0 && strings.HasPrefix(line, "-A INPUT ") && strings.Contains(line+" ", " -j ACCEPT "):
+			priorAccept = true
 		case strings.HasPrefix(line, "-A "+tag+" ") && !strings.Contains(line, " "+owner+" -j DROP"):
 			return errors.New("iptables VPSGUARD chain contains an unowned rule")
 		}
@@ -246,8 +230,21 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before f
 	}
 	present := err == nil
 	if add {
-		if !hook {
-			if _, err := run("-I", "INPUT", "1", "-m", "comment", "--comment", tag, "-j", tag); err != nil {
+		if hook == 0 || priorAccept {
+			jump := []string{"-m", "comment", "--comment", tag, "-j", tag}
+			if hook != 0 {
+				if err := before(); err != nil {
+					return err
+				}
+				if _, err := run(append([]string{"-D", "INPUT"}, jump...)...); err != nil {
+					return err
+				}
+			}
+			if _, err := run(append([]string{"-I", "INPUT", "1"}, jump...)...); err != nil {
+				if hook != 0 {
+					_, restoreErr := run(append([]string{"-I", "INPUT", strconv.Itoa(hook)}, jump...)...)
+					return errors.Join(err, restoreErr)
+				}
 				return err
 			}
 		}

@@ -27,8 +27,8 @@ const (
 )
 
 var (
-	sqli        = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+outfile\b|(?:extractvalue|updatexml|sleep|benchmark)\s*\()`)
-	rce         = regexp.MustCompile(`(?i)\b(?:invokefunction|call_user_func(?:_array)?|think\\+app|base64_decode|pearcmd)\b|\beval\s*\(|<\?php\b|\.\./\.\./(?:\.\./)*etc/passwd\b`)
+	sqli        = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark)\s*\(`)
+	rce         = regexp.MustCompile(`(?i)\b(?:invokefunction|think\\+app|pearcmd)\b|\b(?:call_user_func(?:_array)?|base64_decode)\s*\(|\beval\s*\(\s*(?:\$|['"]|(?:base64_decode|gzinflate|str_rot13|chr)\s*\()|<\?php\b|(?:\.\./)+etc/(?:passwd|shadow)\b`)
 	sqlComment  = regexp.MustCompile(`/\*[^*]{0,512}\*/`)
 	nginx       = regexp.MustCompile(`^([^\s]+) \S+ \S+ \[([^\]]+)\] "([^\s"]+) ([^\s"]+) HTTP/[0-9.]+" ([0-9]{3})(?:\s|$)`)
 	ssh         = regexp.MustCompile(`(?:^|\s)sshd(?:-session|-auth)?(?:\[[0-9]+\])?: (Failed (?:password|publickey|keyboard-interactive[/a-z]*)|Accepted (?:password|publickey))\b[^\r\n]*\bfrom ([0-9a-fA-F:.]+) port [0-9]+\b(.*)$`)

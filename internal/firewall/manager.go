@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"vpsguard/internal/config"
@@ -13,12 +16,16 @@ import (
 	"vpsguard/internal/store"
 )
 
-var ErrDryRun = errors.New("dry-run leaves firewall rules unchanged")
+var (
+	ErrDryRun        = errors.New("dry-run leaves firewall rules unchanged")
+	ErrAlreadyBanned = errors.New("IP is already banned")
+)
 
 type registry struct {
-	Active map[string]model.Ban `json:"active"`
-	Recent []time.Time          `json:"recent"`
-	Fused  bool                 `json:"fused"`
+	Active        map[string]model.Ban `json:"active"`
+	Recent        []time.Time          `json:"recent"`
+	Fused         bool                 `json:"fused"`
+	FirewalldBoot string               `json:"firewalld_boot,omitempty"`
 }
 
 type Manager struct {
@@ -29,6 +36,7 @@ type Manager struct {
 	state          registry
 	selectBackend  func(context.Context, string) (Firewall, error)
 	resolve        func(string) (Firewall, error)
+	bootID         func() (string, error)
 	selected       bool
 	backend        Firewall
 	backendErr     error
@@ -45,7 +53,7 @@ func Open(dir string, cfg config.Firewall, forceDry bool) (*Manager, error) {
 	m := &Manager{
 		guard: guard, cfg: cfg, dry: forceDry || cfg.DryRun || cfg.Backend == "noop",
 		path: filepath.Join(dir, "bans.json"), state: registry{Active: make(map[string]model.Ban)},
-		selectBackend: Select, resolve: recorded,
+		selectBackend: Select, resolve: recorded, bootID: readBootID,
 	}
 	if err := store.Read(m.path, &m.state); err != nil {
 		return nil, err
@@ -90,7 +98,10 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, exists := m.state.Active[ip.String()]; exists {
+	if existing, exists := m.state.Active[ip.String()]; exists {
+		if rule == "MANUAL_BAN" {
+			return nil, nil, fmt.Errorf("%w until %s", ErrAlreadyBanned, existing.ExpiresAt.UTC().Format(time.RFC3339))
+		}
 		return nil, nil, nil
 	}
 	ban := model.Ban{IP: ip.String(), Rule: rule, Reason: reason, CreatedAt: now, ExpiresAt: now.Add(ttl), Backend: "noop", DryRun: m.dry}
@@ -116,6 +127,11 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 		return nil, nil, m.backendErr
 	}
 	target := m.backend
+	if target.Name() == "firewalld" {
+		if err := m.syncFirewalldBoot(); err != nil {
+			return nil, nil, err
+		}
+	}
 	if _, err := m.guard.Check(ctx, ban.IP, true); err != nil {
 		return nil, nil, err
 	}
@@ -193,13 +209,80 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 	if inspectErr != nil {
 		result = fmt.Errorf("inspect SSH sessions: %w", inspectErr)
 	}
+	var candidates []netip.Addr
 	for _, ban := range m.Active() {
 		ip, err := m.guard.Check(ctx, ban.IP, false)
 		if errors.Is(err, ErrProtected) || peers[ip] || !ban.ExpiresAt.After(now) {
 			result = errors.Join(result, m.Unban(ctx, ban.IP))
+		} else if err == nil && ban.Backend == "firewalld" && !ban.DryRun && inspectErr == nil {
+			candidates = append(candidates, ip)
 		}
 	}
-	return result
+	if len(candidates) == 0 {
+		return result
+	}
+	if err := m.syncFirewalldBoot(); err != nil {
+		return errors.Join(result, err)
+	}
+	ips := candidates[:0]
+	for _, ip := range candidates {
+		if _, active := m.state.Active[ip.String()]; active {
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) == 0 {
+		return result
+	}
+	target, err := m.resolve("firewalld")
+	if err != nil {
+		return errors.Join(result, err)
+	}
+	reconciler, ok := target.(interface {
+		reconcileRichRules(context.Context, []netip.Addr, func(netip.Addr) error) error
+	})
+	if !ok {
+		return errors.Join(result, errors.New("firewalld reconciliation is unavailable"))
+	}
+	return errors.Join(result, reconciler.reconcileRichRules(ctx, ips, func(ip netip.Addr) error {
+		_, err := m.guard.Check(ctx, ip.String(), true)
+		return err
+	}))
+}
+
+func readBootID() (string, error) {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	id := strings.TrimSpace(string(raw))
+	if err != nil || len(id) != 36 {
+		return "", errors.Join(err, errors.New("cannot verify Linux boot ID"))
+	}
+	return id, nil
+}
+
+// Runtime firewalld bans are recoverable after reload on the same boot.
+// A host reboot remains an escape hatch, including when the agent auto-starts.
+func (m *Manager) syncFirewalldBoot() error {
+	id, err := m.bootID()
+	if err != nil {
+		return err
+	}
+	if id == m.state.FirewalldBoot {
+		return nil
+	}
+	next := m.state
+	next.FirewalldBoot = id
+	if m.state.FirewalldBoot != "" {
+		next.Active = maps.Clone(m.state.Active)
+		for key, ban := range next.Active {
+			if ban.Backend == "firewalld" {
+				delete(next.Active, key)
+			}
+		}
+	}
+	if err := store.Write(m.path, next); err != nil {
+		return err
+	}
+	m.state = next
+	return nil
 }
 
 func (m *Manager) Cleanup(ctx context.Context) error {

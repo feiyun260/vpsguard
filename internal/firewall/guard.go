@@ -43,8 +43,23 @@ func ParseIP(raw string) (netip.Addr, error) {
 	return addr.Unmap(), nil
 }
 
+var reserved = [...]netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
 func staticProtected(ip netip.Addr) bool {
-	return !ip.IsGlobalUnicast() || ip.IsPrivate()
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return true
+	}
+	for _, prefix := range reserved {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g Guard) Check(ctx context.Context, raw string, inspect bool) (netip.Addr, error) {

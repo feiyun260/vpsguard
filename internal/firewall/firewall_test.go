@@ -24,7 +24,7 @@ func TestGuardProtectsPrivateLocalCIDRAndSSH(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, ip := range []string{"127.9.8.7", "::1", "10.1.2.3", "172.16.5.2", "192.168.1.1", "fd00::1", "169.254.1.1",
-		"fe80::24", "198.51.100.123", "2001:db8:1::8", "::ffff:127.0.0.1", "203.0.113.55", "192.0.2.140", "192.0.2.141", "192.0.2.142"} {
+		"fe80::24", "100.64.0.1", "100.127.255.254", "192.0.0.9", "240.0.0.5", "::ffff:100.64.0.1", "198.51.100.123", "2001:db8:1::8", "::ffff:127.0.0.1", "203.0.113.55", "192.0.2.140", "192.0.2.141", "192.0.2.142"} {
 		if _, err := g.Check(ctx, ip, true); !errors.Is(err, ErrProtected) {
 			t.Errorf("%s should be protected: %v", ip, err)
 		}
@@ -97,6 +97,9 @@ func TestManagerPersistenceTTLAndRateFuse(t *testing.T) {
 	m := open(false)
 	if ban, fuse := add(m, "192.0.2.1", now); !ban || fuse {
 		t.Fatal("first ban should succeed without fuse")
+	}
+	if ban, _, err := m.Ban(ctx, "192.0.2.1", "MANUAL_BAN", "Example", time.Hour, now); ban != nil || !errors.Is(err, ErrAlreadyBanned) {
+		t.Fatalf("duplicate manual ban: %v %v", ban, err)
 	}
 	if ban, fuse := add(m, "192.0.2.2", now); !ban || !fuse {
 		t.Fatal("reaching rate threshold should emit one fuse event")
@@ -172,42 +175,11 @@ func TestProcFallbackPeerParsing(t *testing.T) {
 	}
 }
 
-func TestFirewalldRichRuleAndIPTablesNamespace(t *testing.T) {
+func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 	ctx := context.Background()
 	ip := netip.MustParseAddr("2001:db8::123")
 	present := false
-	rule := ""
-	fw := backend{name: "firewalld", run: func(_ context.Context, bin string, args ...string) (string, error) {
-		if bin != "firewall-cmd" || len(args) != 2 {
-			t.Fatalf("unexpected firewalld call: %s %v", bin, args)
-		}
-		if rule != "" && rule != args[1] {
-			t.Fatal("rich rule identity changed")
-		}
-		rule = args[1]
-		switch args[0] {
-		case "--query-rich-rule":
-			if present {
-				return "yes\n", nil
-			}
-			return "no\n", commandStatus(1)
-		case "--add-rich-rule":
-			present = true
-		case "--remove-rich-rule":
-			present = false
-		default:
-			t.Fatalf("unexpected firewalld action %q", args[0])
-		}
-		return "", nil
-	}}
 	before := func() error { return nil }
-	if err := fw.ban(ctx, ip, before); err != nil || !present || !strings.Contains(rule, `family="ipv6"`) ||
-		!strings.Contains(rule, `address="2001:db8::123"`) || !strings.Contains(rule, "VPSGUARD") {
-		t.Fatalf("rich rule failed: %q %v", rule, err)
-	}
-	if err := fw.unban(ctx, ip); err != nil || present {
-		t.Fatalf("rich rule cleanup failed: %v", err)
-	}
 
 	const chainAndHook = "-N VPSGUARD\n-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n"
 	var commands []string
@@ -230,7 +202,9 @@ func TestFirewalldRichRuleAndIPTablesNamespace(t *testing.T) {
 			case "-A":
 				present = true
 			case "-D":
-				present = false
+				if args[3] != "INPUT" {
+					present = false
+				}
 			}
 		default:
 			t.Fatalf("unexpected iptables action %q", args[2])
@@ -244,6 +218,10 @@ func TestFirewalldRichRuleAndIPTablesNamespace(t *testing.T) {
 	if err := ipt.ban(ctx, ip, before); err != nil {
 		t.Fatal(err)
 	}
+	current = strings.Replace(current, "-A INPUT", "-A INPUT -p tcp -j ACCEPT\n-A INPUT", 1)
+	if err := ipt.ban(ctx, ip, before); err != nil {
+		t.Fatal(err)
+	}
 	if err := ipt.unban(ctx, ip); err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +229,8 @@ func TestFirewalldRichRuleAndIPTablesNamespace(t *testing.T) {
 		"-N VPSGUARD",
 		"-I INPUT 1 -m comment --comment VPSGUARD -j VPSGUARD",
 		"-A VPSGUARD -s 2001:db8::123 -m comment --comment VPSGUARD -j DROP",
+		"-D INPUT -m comment --comment VPSGUARD -j VPSGUARD",
+		"-I INPUT 1 -m comment --comment VPSGUARD -j VPSGUARD",
 		"-D VPSGUARD -s 2001:db8::123 -m comment --comment VPSGUARD -j DROP",
 	}
 	if !reflect.DeepEqual(commands, want) {

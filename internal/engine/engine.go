@@ -208,8 +208,8 @@ func Round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time)
 	if err != nil {
 		return Report{}, err
 	}
-	defer lock.Close()
 	report, roundErr := runLocked(ctx, cfg, forceDry, now)
+	roundErr = errors.Join(roundErr, lock.Close())
 	if ctx.Err() != nil || report.Bans == nil {
 		return report, roundErr
 	}
@@ -239,7 +239,7 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 		if !detector.BanEligible(event.Rule) {
 			continue
 		}
-		ban, transition, err := manager.Ban(ctx, event.TargetIP, event.Rule, event.Message, config.Duration(cfg.Firewall.TTL), time.Now())
+		ban, transition, err := manager.Ban(ctx, event.TargetIP, event.Rule, event.Message, config.Duration(cfg.Firewall.TTL), now)
 		if err != nil && !errors.Is(err, firewall.ErrProtected) {
 			result = errors.Join(result, fmt.Errorf("ban %s: %w", event.TargetIP, err))
 		}
@@ -282,10 +282,9 @@ func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, t
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Close()
 	m, err := firewall.Open(cfg.StateDir, cfg.Firewall, false)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, lock.Close())
 	}
 	var ban *model.Ban
 	var events []model.Event
@@ -316,5 +315,11 @@ func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, t
 		}
 	}
 	report := Report{Events: events, Bans: m.Active(), DryRun: m.Dry()}
+	if closeErr := lock.Close(); closeErr != nil {
+		return ban, errors.Join(err, closeErr)
+	}
+	if errors.Is(err, firewall.ErrAlreadyBanned) {
+		return nil, err
+	}
 	return ban, errors.Join(err, Deliver(ctx, cfg, report, now))
 }

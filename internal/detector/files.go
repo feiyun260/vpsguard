@@ -25,7 +25,7 @@ import (
 func KeyChanges(path string, previous []string, initialized bool, allowed []string, now time.Time) ([]string, []model.Event, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return []string{}, nil, nil
+		return previous, nil, nil
 	}
 	if err != nil {
 		return nil, nil, err
