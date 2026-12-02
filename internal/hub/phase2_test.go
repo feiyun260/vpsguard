@@ -142,9 +142,9 @@ func TestRetentionImmutableAndCleanupPreservesSecurity(t *testing.T) {
 	}
 	h.appendAudit("security", "KEEP", "", "", "", "")
 	h.appendAudit("security", "KEEP", "", "", "", "")
-	n, _ := h.clean(time.Now().Add(4000 * 24 * time.Hour))
-	if n != 0 {
-		t.Fatalf("cleanup removed security entries: %d %v", n, e)
+	n, _, cleanErr := h.clean(time.Now().Add(4000 * 24 * time.Hour))
+	if cleanErr != nil || n != 0 {
+		t.Fatalf("cleanup removed security entries: n=%d err=%v", n, cleanErr)
 	}
 	if _, e = os.Stat(filepath.Join(cfg.StateDir, "audit_security.jsonl")); e != nil {
 		t.Fatal(e)
@@ -214,7 +214,7 @@ func TestConcurrentSecurityLogCapAndCleanup(t *testing.T) {
 				h.appendAudit("security", "LOGIN_LOCKED", fmt.Sprintf("u%d", id), "192.0.2.1", "locked", "cap test")
 				h.appendSecurityEvent(model.Event{At: time.Now(), NodeID: fmt.Sprintf("n%d", id), Rule: "SQLI", Severity: model.P0, TargetIP: fmt.Sprintf("198.51.100.%d", j+1), Message: "test"})
 				if j%5 == 0 {
-					h.clean(time.Now())
+					_, _, _ = h.clean(time.Now())
 				}
 			}
 			done <- struct{}{}
@@ -245,7 +245,12 @@ func TestCleanRollbackOnWriteFailure(t *testing.T) {
 	}
 	// Point h.path at a nonexistent subdirectory to force store.Write error.
 	h.path = filepath.Join(cfg.StateDir, "missing-dir", "hub.json")
-	h.clean(time.Now())
+	if _, _, cleanErr := h.clean(time.Now()); cleanErr == nil {
+		t.Fatal("expected clean error on write failure")
+	}
+	if !h.lastCleanup.IsZero() {
+		t.Fatalf("lastCleanup should remain zero when clean fails, got %v", h.lastCleanup)
+	}
 	if len(h.state.Events) != 2 || h.state.Events[0].Rule != "SCAN_404" || h.state.Events[1].Rule != "SQLI" {
 		t.Fatalf("expected intact rollback of events on write failure, got %+v", h.state.Events)
 	}

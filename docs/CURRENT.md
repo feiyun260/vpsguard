@@ -69,4 +69,4 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 ### Hub 安全日志与清理
 
-默认安全日志策略为只读 `keep_security_forever: true`；后台 PUT 不能变更 `security_days`、`security_rotate_mb`、`security_max_total_mb` 或关闭永久保护。超过单文件阈值后将活动安全审计或事件文件压缩到 `archives/*.jsonl.gz` 并清空活动文件。归档不会被普通清理删除。所有安全文件及归档计入总量上限；达到上限后保留既有记录并拒绝新安全日志写入，不会为了腾空间删旧文件。普通审计支持按 `normal_days` 与 `normal_max_mb` 清理，`cleanup_interval` 有效范围为 5 分钟至 168 小时。安全日志防护说明在看板始终可见。
+默认安全日志策略为只读 `keep_security_forever: true`；后台 PUT 不能变更 `security_days`、`security_rotate_mb`、`security_max_total_mb` 或关闭永久保护。超过单文件阈值后先原子改名暂存，再无损 gzip 压缩到 `archives/*.jsonl.gz`，确认归档落盘后才删除暂存文件。归档不会被普通清理删除。所有安全文件及归档计入总量上限；达到上限后保留既有记录并拒绝新安全日志写入，不会为了腾空间删旧文件。普通审计支持按 `normal_days` 与 `normal_max_mb` 清理，`cleanup_interval` 有效范围为 5 分钟至 168 小时。安全日志防护说明在看板始终可见。

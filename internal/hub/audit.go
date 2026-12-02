@@ -62,28 +62,19 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 		return
 	}
 	defer lock.Close()
+	dedupKey := ""
+	dedupNow := time.Time{}
 	if level == "normal" && action == "OVERVIEW_VIEW" {
-		k := e.Actor + "\x00" + e.SourceIP
-		now := time.Now()
+		dedupKey = e.Actor + "\x00" + e.SourceIP
+		dedupNow = time.Now()
 		for x, t := range h.overviewDedup {
-			if now.Sub(t) >= 10*time.Minute {
+			if dedupNow.Sub(t) >= 10*time.Minute {
 				delete(h.overviewDedup, x)
 			}
 		}
-		if t, ok := h.overviewDedup[k]; ok && now.Sub(t) < 10*time.Minute {
+		if t, ok := h.overviewDedup[dedupKey]; ok && dedupNow.Sub(t) < 10*time.Minute {
 			return
 		}
-		if len(h.overviewDedup) >= 1024 {
-			var oldest string
-			var at time.Time
-			for x, t := range h.overviewDedup {
-				if oldest == "" || t.Before(at) {
-					oldest, at = x, t
-				}
-			}
-			delete(h.overviewDedup, oldest)
-		}
-		h.overviewDedup[k] = now
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
@@ -104,18 +95,22 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 			return
 		}
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		logError(fmt.Errorf("append audit: %w", err))
-		return
-	}
-	_, err = f.Write(b)
-	if ce := f.Close(); err == nil {
-		err = ce
-	}
-	if err != nil {
+	if err := appendLineChecked(p, b); err != nil {
 		logError(fmt.Errorf("write audit: %w", err))
 		return
+	}
+	if dedupKey != "" {
+		if len(h.overviewDedup) >= 1024 {
+			var oldest string
+			var at time.Time
+			for x, t := range h.overviewDedup {
+				if oldest == "" || t.Before(at) {
+					oldest, at = x, t
+				}
+			}
+			delete(h.overviewDedup, oldest)
+		}
+		h.overviewDedup[dedupKey] = dedupNow
 	}
 	if level == "security" {
 		h.rotateSecurityLocked(p, "audit_security")
@@ -207,7 +202,7 @@ func (h *Hub) trimAudit(level string, before time.Time, maxBytes int64) (int, in
 		}
 	}
 	if e := atomicAuditWrite(h.cfg.StateDir, p, out); e != nil {
-		return removed, freed, e
+		return 0, 0, e
 	}
 	return removed, freed, nil
 }

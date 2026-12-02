@@ -428,7 +428,9 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 			}
 			cleanupTicker.Reset(d)
 		case <-cleanupTicker.C:
-			h.clean(time.Now())
+			if _, _, err := h.clean(time.Now()); err != nil {
+				logError(fmt.Errorf("scheduled cleanup: %w", err))
+			}
 		case now := <-ticker.C:
 			events, err := h.offlineEvents(now)
 			if err != nil {

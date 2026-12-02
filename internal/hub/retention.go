@@ -167,7 +167,12 @@ func (h *Hub) manualCleanup(w http.ResponseWriter, r *http.Request) {
 	if !actionAllowed(w, r) {
 		return
 	}
-	n, b := h.clean(time.Now())
+	n, b, err := h.clean(time.Now())
+	if err != nil {
+		h.appendAudit("security", "MANUAL_CLEANUP", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "failure", "cleanup failed")
+		http.Error(w, "cleanup failed", 500)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	h.appendAudit("security", "MANUAL_CLEANUP", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", "cleanup completed")
 	_ = json.NewEncoder(w).Encode(map[string]any{"removed": n, "freed_bytes": b})
@@ -180,22 +185,25 @@ func (h *Hub) cleanupDuration() time.Duration {
 func isSecurityEvent(x model.Event) bool {
 	return x.Severity == model.P0 || x.Rule == "SQLI" || x.Rule == "RCE" || x.Rule == "WEBSHELL_DROP" || x.Rule == "SSH_PASSWORD_LOGIN" || x.Rule == "SSH_UNKNOWN_KEY" || x.Rule == "SSH_KEY_ADDED" || x.Rule == "BAN_FUSE"
 }
-func (h *Hub) clean(now time.Time) (int, int64) {
+func (h *Hub) clean(now time.Time) (int, int64, error) {
 	h.policyMu.RLock()
 	p := h.policy
 	h.policyMu.RUnlock()
 	cutoff := now.Add(-time.Duration(p.NormalDays) * 24 * time.Hour)
 	var n int
 	var b int64
+	var errs []error
 	h.logMu.Lock()
 	lock, lockErr := store.Lock(h.cfg.StateDir, "audit")
 	if lockErr != nil {
 		logError(lockErr)
+		errs = append(errs, lockErr)
 	} else {
 		var e error
 		n, b, e = h.trimAudit("normal", cutoff, int64(p.NormalMaxMB)*1024*1024)
 		if e != nil {
 			logError(e)
+			errs = append(errs, e)
 		}
 		lock.Close()
 	}
@@ -216,17 +224,21 @@ func (h *Hub) clean(now time.Time) (int, int64) {
 		if e := store.Write(h.path, h.state); e != nil {
 			logError(e)
 			h.state.Events = old
+			errs = append(errs, e)
 		} else {
 			n += removedEvents
 		}
 	}
 	h.mu.Unlock()
-	h.policyMu.Lock()
-	h.lastCleanup = now
-	h.cleanupRemoved = n
-	h.cleanupFreed = b
-	h.policyMu.Unlock()
-	return n, b
+	joined := errors.Join(errs...)
+	if joined == nil {
+		h.policyMu.Lock()
+		h.lastCleanup = now
+		h.cleanupRemoved = n
+		h.cleanupFreed = b
+		h.policyMu.Unlock()
+	}
+	return n, b, joined
 }
 func actionAllowed(w http.ResponseWriter, r *http.Request) bool {
 	if r.Header.Get("X-VPSGuard-Action") != "1" {

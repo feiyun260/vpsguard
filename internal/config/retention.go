@@ -27,7 +27,7 @@ func validPasswordHash(v string) bool {
 		return false
 	}
 	n, e := strconv.Atoi(a[1])
-	if e != nil || n < 100000 {
+	if e != nil || n < 100000 || n > 2000000 {
 		return false
 	}
 	salt, e := hex.DecodeString(a[2])

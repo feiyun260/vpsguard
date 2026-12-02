@@ -18,6 +18,27 @@ func EffectiveRetention(cfg config.Config) config.RetentionPolicy {
 	return policyFromConfig(cfg.Hub.Retention)
 }
 
+func appendLineChecked(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	var origSize int64
+	if st, statErr := f.Stat(); statErr == nil {
+		origSize = st.Size()
+	}
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(b)
+	}
+	if err != nil {
+		_ = f.Truncate(origSize)
+	}
+	if ce := f.Close(); err == nil {
+		err = ce
+	}
+	return err
+}
+
 func AppendSecurityAudit(dir string, policy config.RetentionPolicy, entry any) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -44,17 +65,7 @@ func AppendSecurityAudit(dir string, policy config.RetentionPolicy, entry any) e
 		return fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached")
 	}
 	p := filepath.Join(dir, "audit_security.jsonl")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(b)
-	}
-	if ce := f.Close(); err == nil {
-		err = ce
-	}
-	if err != nil {
+	if err := appendLineChecked(p, b); err != nil {
 		return err
 	}
 	rotateSecurityDir(dir, policy, p, "audit_security")
@@ -116,6 +127,11 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 	if t, ok := h.securityDedup[key]; ok && now.Sub(t) < time.Minute {
 		return
 	}
+	b = append(b, '\n')
+	if e := appendLineChecked(p, b); e != nil {
+		logError(e)
+		return
+	}
 	if len(h.securityDedup) >= 4096 {
 		var oldest string
 		var at time.Time
@@ -127,20 +143,6 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 		delete(h.securityDedup, oldest)
 	}
 	h.securityDedup[key] = now
-	b = append(b, '\n')
-	f, e := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if e != nil {
-		logError(e)
-		return
-	}
-	_, e = f.Write(b)
-	if ce := f.Close(); e == nil {
-		e = ce
-	}
-	if e != nil {
-		logError(e)
-		return
-	}
 	h.rotateSecurityLocked(p, "security_events")
 }
 
@@ -213,8 +215,11 @@ func rotateSecurityDir(stateDir string, p config.RetentionPolicy, path, name str
 		}
 		if e != nil {
 			if !renamed {
-				_ = os.Remove(tmpPath)
-				_ = os.Rename(stagePath, path)
+				if restoreErr := os.Rename(stagePath, path); restoreErr == nil {
+					_ = os.Remove(tmpPath)
+				} else {
+					logError(restoreErr)
+				}
 			}
 			logError(e)
 			return
@@ -238,6 +243,13 @@ func securityBytesDir(stateDir string) (int64, int, error) {
 			total += s.Size()
 		} else if !os.IsNotExist(e) {
 			return total, count, e
+		}
+	}
+	if staged, err := filepath.Glob(filepath.Join(stateDir, ".*.stage")); err == nil {
+		for _, f := range staged {
+			if s, e := os.Stat(f); e == nil {
+				total += s.Size()
+			}
 		}
 	}
 	files, err := filepath.Glob(filepath.Join(stateDir, "archives", "*.jsonl.gz"))

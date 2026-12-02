@@ -155,7 +155,7 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 					salt, errSalt := hex.DecodeString(parts[2])
 					want, errWant := hex.DecodeString(parts[3])
 					iter, errIter := strconv.Atoi(parts[1])
-					if errSalt == nil && errWant == nil && errIter == nil && iter >= 100000 && len(salt) >= 16 && len(want) == 32 {
+					if errSalt == nil && errWant == nil && errIter == nil && iter >= 100000 && iter <= 2000000 && len(salt) >= 16 && len(want) == 32 {
 						got, errKey := pbkdf2.Key(sha256.New, v.Password, salt, iter, 32)
 						valid = errKey == nil && subtle.ConstantTimeCompare(got, want) == 1
 					}
@@ -180,7 +180,6 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.clearFailures(ip, trackUser)
-	h.appendAudit("normal", "LOGIN_SUCCESS", auditActor, ip, "success", "authentication succeeded")
 	b := make([]byte, 32)
 	if _, e := rand.Read(b); e != nil {
 		http.Error(w, "internal error", 500)
@@ -189,15 +188,16 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 	id := hex.EncodeToString(b)
 	sum := sha256.Sum256([]byte(id))
 	h.sessionMu.Lock()
-	defer h.sessionMu.Unlock()
 	lock, lockErr := store.Lock(h.cfg.StateDir, "sessions")
 	if lockErr != nil {
+		h.sessionMu.Unlock()
 		http.Error(w, "internal error", 500)
 		return
 	}
-	defer lock.Close()
 	m, e := h.sessions()
 	if e != nil {
+		lock.Close()
+		h.sessionMu.Unlock()
 		http.Error(w, "internal error", 500)
 		return
 	}
@@ -223,9 +223,14 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request) {
 		delete(m, oldest)
 	}
 	if h.saveSessions(m) != nil {
+		lock.Close()
+		h.sessionMu.Unlock()
 		http.Error(w, "internal error", 500)
 		return
 	}
+	lock.Close()
+	h.sessionMu.Unlock()
+	h.appendAudit("normal", "LOGIN_SUCCESS", auditActor, ip, "success", "authentication succeeded")
 	secure := r.TLS != nil || h.cfg.Hub.TrustProxy && r.Header.Get("X-Forwarded-Proto") == "https"
 	c := &http.Cookie{Name: "vpsguard_session", Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure}
 	if v.Remember {
@@ -244,21 +249,33 @@ func (h *Hub) logout(w http.ResponseWriter, r *http.Request) {
 		key := hex.EncodeToString(sum[:])
 		h.sessionMu.Lock()
 		lock, lockErr := store.Lock(h.cfg.StateDir, "sessions")
-		if lockErr == nil {
-			m, err := h.sessions()
-			if err == nil {
-				if rec, ok := m[key]; ok {
-					if rec.Username != "" {
-						actor = rec.Username
-					} else if rec.Method == "token" {
-						actor = "read_token"
-					}
-					delete(m, key)
-					_ = h.saveSessions(m)
-				}
-			}
-			lock.Close()
+		if lockErr != nil {
+			h.sessionMu.Unlock()
+			http.Error(w, "internal error", 500)
+			return
 		}
+		m, err := h.sessions()
+		if err != nil {
+			lock.Close()
+			h.sessionMu.Unlock()
+			http.Error(w, "internal error", 500)
+			return
+		}
+		if rec, ok := m[key]; ok {
+			if rec.Username != "" {
+				actor = rec.Username
+			} else if rec.Method == "token" {
+				actor = "read_token"
+			}
+			delete(m, key)
+			if saveErr := h.saveSessions(m); saveErr != nil {
+				lock.Close()
+				h.sessionMu.Unlock()
+				http.Error(w, "internal error", 500)
+				return
+			}
+		}
+		lock.Close()
 		h.sessionMu.Unlock()
 	}
 	h.appendAudit("normal", "LOGOUT", actor, clientIP(r, h.cfg.Hub.TrustProxy), "success", "")
