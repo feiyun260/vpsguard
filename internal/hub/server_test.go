@@ -176,3 +176,22 @@ func TestNodeTokensBindHeartbeatAndEvents(t *testing.T) {
 		t.Fatalf("invalid events or heartbeats were accepted: %+v", got)
 	}
 }
+
+func TestFaviconEndpointsReturnOK(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	for _, path := range []string{"/favicon.svg", "/favicon.ico"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || w.Body.Len() == 0 {
+			t.Fatalf("GET %s: status=%d len=%d", path, w.Code, w.Body.Len())
+		}
+	}
+}

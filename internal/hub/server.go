@@ -115,6 +115,8 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("GET /{$}", files)
 	mux.Handle("GET /app.js", files)
 	mux.Handle("GET /style.css", files)
+	mux.Handle("GET /favicon.svg", files)
+	mux.Handle("GET /favicon.ico", files)
 	mux.Handle("POST /api/v1/heartbeat", h.writeAuth(h.heartbeat))
 	mux.Handle("POST /api/v1/events", h.writeAuth(h.events))
 	mux.HandleFunc("GET /api/v1/session", h.sessionEndpoint)
