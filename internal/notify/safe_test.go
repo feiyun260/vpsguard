@@ -87,3 +87,42 @@ func TestSendChannelSafeAndSMSPlaceholders(t *testing.T) {
 		t.Fatalf("unexpected payload key=%q body=%s", gotKey, gotBody)
 	}
 }
+
+func TestSendFeishuAppTwoStepDelivery(t *testing.T) {
+	var gotAuth, gotReceiveType, gotMsgBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"t-demo-tok"}`))
+		case "/open-apis/im/v1/messages":
+			gotAuth = r.Header.Get("Authorization")
+			gotReceiveType = r.URL.Query().Get("receive_id_type")
+			b, _ := io.ReadAll(r.Body)
+			gotMsgBody = string(b)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	origBase := feishuAPIBase
+	feishuAPIBase = srv.URL
+	defer func() { feishuAPIBase = origBase }()
+
+	ch := config.Channel{
+		Type:   "feishu",
+		Format: "app",
+		Token:  "cli_demo1234",
+		Secret: "sec_demo",
+		ChatID: "oc_demo_chat_1",
+	}
+	ev := model.Event{At: time.Now(), NodeID: "edge-1", Rule: "SQLI", Severity: model.P0, TargetIP: "198.51.100.7", Message: "probe"}
+	if err := SendChannelSafe(context.Background(), ch, []model.Event{ev}, time.Now(), []string{srv.URL + "/"}); err != nil {
+		t.Fatalf("feishu app delivery failed: %v", err)
+	}
+	if gotAuth != "Bearer t-demo-tok" || gotReceiveType != "chat_id" || !strings.Contains(gotMsgBody, `"receive_id":"oc_demo_chat_1"`) {
+		t.Fatalf("unexpected feishu app call auth=%q type=%q body=%s", gotAuth, gotReceiveType, gotMsgBody)
+	}
+}

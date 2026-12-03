@@ -219,3 +219,30 @@ func TestHubDispatchSeverityCooldownAndHourlyFuse(t *testing.T) {
 		t.Fatalf("hourly fuse failed: hits=%d status=%q", hits.Load(), h.channelState["ch-sms"].lastStatus)
 	}
 }
+
+func TestFeishuAppChannelCRUDAndMasking(t *testing.T) {
+	h, cookie, _ := makeAdminHub(t, nil)
+	handler := h.Handler()
+	req := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(`{"name":"Air App","type":"feishu","format":"app","token":"cli_demo1234","secret":"appsec01","chat_id":"oc_testchat123","severities":["P0","P1"],"max_per_hour":60}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-VPSGuard-Action", "1")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("create feishu app failed: %d %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "cli_demo1234") || strings.Contains(body, "appsec01") || !strings.Contains(body, `"token_set":true`) || !strings.Contains(body, `"secret_set":true`) {
+		t.Fatalf("bad masking in response: %s", body)
+	}
+	id := h.channels[0].ID
+	// Update severities leaving token & secret blank preserves both credentials.
+	upd := httptest.NewRequest("PUT", "/api/v1/settings/notifications/"+id, strings.NewReader(`{"name":"Air Renamed","type":"feishu","format":"app","chat_id":"oc_testchat123","severities":["P0"],"max_per_hour":30}`))
+	upd.AddCookie(cookie)
+	upd.Header.Set("X-VPSGuard-Action", "1")
+	uw := httptest.NewRecorder()
+	handler.ServeHTTP(uw, upd)
+	if uw.Code != 200 || h.channels[0].Token != "cli_demo1234" || h.channels[0].Secret != "appsec01" {
+		t.Fatalf("update failed or dropped creds: code=%d ch=%+v", uw.Code, h.channels[0])
+	}
+}

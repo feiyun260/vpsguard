@@ -295,7 +295,21 @@ func (ch Channel) Validate() error {
 		if ch.Token == "" || strings.ContainsAny(ch.Token, "/?#% \r\n") || ch.ChatID == "" {
 			return errors.New("telegram requires a bot token and chat_id")
 		}
-	case "webhook", "feishu", "sms":
+	case "feishu":
+		if ch.Format == "app" {
+			if ch.Token == "" || len(ch.Token) > 128 || strings.ContainsAny(ch.Token, " \t\r\n") ||
+				ch.Secret == "" || len(ch.Secret) > 256 || strings.ContainsAny(ch.Secret, " \t\r\n") ||
+				ch.ChatID == "" || len(ch.ChatID) > 128 || strings.ContainsAny(ch.ChatID, " \t\r\n/?#&") ||
+				!(strings.HasPrefix(ch.ChatID, "oc_") || strings.HasPrefix(ch.ChatID, "ou_") || strings.HasPrefix(ch.ChatID, "on_")) {
+				return errors.New("feishu app requires app_id (token), app_secret (secret), and receive_id (oc_/ou_/on_)")
+			}
+		} else {
+			sample := strings.NewReplacer("{{message}}", "example", "{{node}}", "node1", "{{severity}}", "P0", "{{rule}}", "TEST").Replace(ch.URL)
+			if !HTTPURL(sample) {
+				return errors.New("channel requires an HTTP(S) URL")
+			}
+		}
+	case "webhook", "sms":
 		sample := strings.NewReplacer("{{message}}", "example", "{{node}}", "node1", "{{severity}}", "P0", "{{rule}}", "TEST").Replace(ch.URL)
 		if !HTTPURL(sample) {
 			return errors.New("channel requires an HTTP(S) URL")
@@ -305,7 +319,7 @@ func (ch Channel) Validate() error {
 	}
 	switch ch.Type + ":" + ch.Format {
 	case "webhook:", "webhook:generic", "webhook:dingtalk", "webhook:wecom", "webhook:slack",
-		"sms:", "sms:json", "sms:form", "sms:raw", "telegram:", "feishu:":
+		"sms:", "sms:json", "sms:form", "sms:raw", "telegram:", "feishu:", "feishu:app":
 	default:
 		return errors.New("unsupported channel format")
 	}

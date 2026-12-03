@@ -377,7 +377,16 @@ func buildChannel(req channelPayload, existing *config.Channel) config.Channel {
 		ch.Secret = ""
 		ch.Body = ""
 		ch.Headers = nil
-		ch.ChatID = strings.TrimSpace(req.ChatID)
+		if cid := strings.TrimSpace(req.ChatID); cid != "" {
+			ch.ChatID = cid
+		}
+	} else if ch.Type == "feishu" && ch.Format == "app" {
+		ch.URL = ""
+		ch.Body = ""
+		ch.Headers = nil
+		if cid := strings.TrimSpace(req.ChatID); cid != "" {
+			ch.ChatID = cid
+		}
 	} else {
 		ch.Token = ""
 		ch.ChatID = ""
@@ -428,7 +437,7 @@ func (h *Hub) validateChannelForHub(ch config.Channel) error {
 	if len(ch.Severities) == 0 {
 		return errors.New("at least one severity is required")
 	}
-	if ch.Type != "telegram" {
+	if ch.Type != "telegram" && !(ch.Type == "feishu" && ch.Format == "app") {
 		if err := notify.ValidateTargetURL(ch.URL, h.cfg.Hub.AllowLocalNotifyURLs); err != nil {
 			return err
 		}

@@ -100,7 +100,7 @@
         <form id="notify-form" class="sub-form" method="post" action="/api/v1/settings/notifications">
           <div class="panel-heading"><h3 id="nf-heading" data-t="addChannel">新增通知渠道</h3><button type="button" id="nf-cancel" data-t="cancelEdit" hidden>取消编辑</button></div>
           <div class="filters">
-            <label class="field"><span data-t="channelType">渠道类型</span><select id="nf-kind"><option value="feishu" data-t="kindFeishu">飞书机器人</option><option value="dingtalk" data-t="kindDingtalk">钉钉机器人</option><option value="wecom" data-t="kindWecom">企业微信机器人</option><option value="sms" data-t="kindSms">短信接口 (HTTP)</option><option value="telegram" data-t="kindTelegram">Telegram 机器人</option><option value="slack" data-t="kindSlack">Slack</option><option value="webhook" data-t="kindWebhook">自定义 Webhook</option></select></label>
+            <label class="field"><span data-t="channelType">渠道类型</span><select id="nf-kind"><option value="feishu" data-t="kindFeishu">飞书机器人</option><option value="feishu_app" data-t="kindFeishuApp">飞书自建应用 (App)</option><option value="dingtalk" data-t="kindDingtalk">钉钉机器人</option><option value="wecom" data-t="kindWecom">企业微信机器人</option><option value="sms" data-t="kindSms">短信接口 (HTTP)</option><option value="telegram" data-t="kindTelegram">Telegram 机器人</option><option value="slack" data-t="kindSlack">Slack</option><option value="webhook" data-t="kindWebhook">自定义 Webhook</option></select></label>
             <label class="field"><span data-t="channelName">渠道名称</span><input id="nf-name" maxlength="64" data-placeholder="channelNamePh" required></label>
             <label class="field"><span data-t="maxPerHour">每小时上限（条）</span><input id="nf-max" type="number" min="1" max="1000" step="1" value="60" required></label>
           </div>
@@ -109,6 +109,11 @@
           <div id="nf-tg-wrap" class="filters" hidden>
             <label class="field"><span data-t="tgToken">Bot Token</span><input id="nf-tg-token" type="password" autocomplete="off"></label>
             <label class="field"><span data-t="tgChat">Chat ID</span><input id="nf-tg-chat" autocomplete="off"></label>
+          </div>
+          <div id="nf-feishu-app-wrap" class="filters" hidden>
+            <label class="field"><span data-t="feishuAppId">App ID</span><input id="nf-fa-id" type="password" autocomplete="off" placeholder="cli_..."></label>
+            <label class="field"><span data-t="feishuAppSecret">App Secret</span><input id="nf-fa-secret" type="password" autocomplete="off"></label>
+            <label class="field"><span data-t="feishuReceiveId">接收会话 ID (oc_.../ou_...)</span><input id="nf-fa-chat" autocomplete="off" placeholder="oc_..."></label>
           </div>
           <div id="nf-sms-wrap" class="sms-fields" hidden>
             <div class="filters">

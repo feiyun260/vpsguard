@@ -25,6 +25,7 @@ import (
 )
 
 var (
+	feishuAPIBase = "https://open.feishu.cn"
 	nonPublicIPv4 = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("10.0.0.0/8"),
@@ -310,8 +311,11 @@ func SendChannelSafe(ctx context.Context, ch config.Channel, events []model.Even
 		return nil
 	}
 	targetURL := ch.URL
+	base := feishuAPIBase
 	if ch.Type == "telegram" {
 		targetURL = "https://api.telegram.org/bot" + ch.Token + "/sendMessage"
+	} else if ch.Type == "feishu" && ch.Format == "app" {
+		targetURL = base + "/open-apis/auth/v3/tenant_access_token/internal"
 	} else {
 		if err := ValidateTargetURL(targetURL, allowLocalPrefixes); err != nil {
 			return err
@@ -324,7 +328,7 @@ func SendChannelSafe(ctx context.Context, ch config.Channel, events []model.Even
 	if tr, ok := client.Transport.(*http.Transport); ok {
 		defer tr.CloseIdleConnections()
 	}
-	return send(ctx, client, ch, events, at)
+	return sendWithBase(ctx, client, base, ch, events, at)
 }
 
 func summary(events []model.Event) string {
@@ -342,6 +346,10 @@ func summary(events []model.Event) string {
 }
 
 func send(ctx context.Context, client *http.Client, ch config.Channel, events []model.Event, at time.Time) error {
+	return sendWithBase(ctx, client, feishuAPIBase, ch, events, at)
+}
+
+func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, ch config.Channel, events []model.Event, at time.Time) error {
 	endpoint := ch.URL
 	text := summary(events)
 	contentType := "application/json"
@@ -350,6 +358,9 @@ func send(ctx context.Context, client *http.Client, ch config.Channel, events []
 	textPayload := map[string]string{"text": text}
 	switch ch.Type {
 	case "feishu":
+		if ch.Format == "app" {
+			return sendFeishuApp(ctx, client, feishuBase, ch, text)
+		}
 		payload := map[string]any{"msg_type": "text", "content": textPayload}
 		if ch.Secret != "" {
 			timestamp := strconv.FormatInt(at.Unix(), 10)
@@ -476,6 +487,80 @@ func send(ctx context.Context, client *http.Client, ch config.Channel, events []
 		if !accepted {
 			return errors.New("notification provider rejected the message")
 		}
+	}
+	return nil
+}
+
+func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch config.Channel, text string) error {
+	authBody, err := json.Marshal(map[string]string{"app_id": ch.Token, "app_secret": ch.Secret})
+	if err != nil {
+		return err
+	}
+	authReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/open-apis/auth/v3/tenant_access_token/internal", bytes.NewReader(authBody))
+	if err != nil {
+		return errors.New("cannot construct feishu auth request")
+	}
+	authReq.Header.Set("Content-Type", "application/json")
+	authResp, err := client.Do(authReq)
+	if err != nil {
+		return errors.New("feishu auth transport failed")
+	}
+	defer authResp.Body.Close()
+	if authResp.StatusCode < 200 || authResp.StatusCode >= 300 {
+		return fmt.Errorf("feishu auth unexpected HTTP status %d", authResp.StatusCode)
+	}
+	authData, err := io.ReadAll(io.LimitReader(authResp.Body, 8193))
+	if err != nil || len(authData) > 8192 {
+		return errors.New("cannot read feishu auth response")
+	}
+	var tokenReply struct {
+		Code              *int   `json:"code"`
+		TenantAccessToken string `json:"tenant_access_token"`
+	}
+	if json.Unmarshal(authData, &tokenReply) != nil || tokenReply.Code == nil || *tokenReply.Code != 0 || tokenReply.TenantAccessToken == "" {
+		return errors.New("feishu rejected app credentials")
+	}
+	idType := "chat_id"
+	if strings.HasPrefix(ch.ChatID, "ou_") {
+		idType = "open_id"
+	} else if strings.HasPrefix(ch.ChatID, "on_") {
+		idType = "union_id"
+	}
+	contentJSON, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		return err
+	}
+	msgBody, err := json.Marshal(map[string]string{
+		"receive_id": ch.ChatID,
+		"msg_type":   "text",
+		"content":    string(contentJSON),
+	})
+	if err != nil {
+		return err
+	}
+	msgReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/open-apis/im/v1/messages?receive_id_type="+idType, bytes.NewReader(msgBody))
+	if err != nil {
+		return errors.New("cannot construct feishu message request")
+	}
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgReq.Header.Set("Authorization", "Bearer "+tokenReply.TenantAccessToken)
+	msgResp, err := client.Do(msgReq)
+	if err != nil {
+		return errors.New("feishu message transport failed")
+	}
+	defer msgResp.Body.Close()
+	if msgResp.StatusCode < 200 || msgResp.StatusCode >= 300 {
+		return fmt.Errorf("feishu message unexpected HTTP status %d", msgResp.StatusCode)
+	}
+	msgData, err := io.ReadAll(io.LimitReader(msgResp.Body, 8193))
+	if err != nil || len(msgData) > 8192 {
+		return errors.New("cannot read feishu message response")
+	}
+	var sendReply struct {
+		Code *int `json:"code"`
+	}
+	if json.Unmarshal(msgData, &sendReply) != nil || sendReply.Code == nil || *sendReply.Code != 0 {
+		return errors.New("feishu rejected the message")
 	}
 	return nil
 }

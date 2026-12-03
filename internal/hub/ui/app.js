@@ -59,7 +59,8 @@ const copy = {
   extraHeaders: ["自定义请求头（可选，每行 Key: Value）", "Custom headers (optional, one Key: Value per line)"],
   recvSeverities: ["接收级别", "Severities"], channelEnabled: ["启用此渠道", "Enable channel"],
   saveChannel: ["保存渠道", "Save channel"], updateChannel: ["更新渠道", "Update channel"],
-  kindFeishu: ["飞书机器人", "Feishu bot"], kindDingtalk: ["钉钉机器人", "DingTalk bot"],
+  kindFeishu: ["飞书机器人", "Feishu bot"], kindFeishuApp: ["飞书自建应用 (App)", "Feishu App"], kindDingtalk: ["钉钉机器人", "DingTalk bot"],
+  feishuAppId: ["App ID", "App ID"], feishuAppSecret: ["App Secret", "App Secret"], feishuReceiveId: ["接收会话 ID (oc_.../ou_...)", "Receive ID (oc_.../ou_...)"],
   kindWecom: ["企业微信机器人", "WeCom bot"], kindSms: ["短信接口 (HTTP)", "SMS HTTP"],
   kindTelegram: ["Telegram 机器人", "Telegram bot"], kindSlack: ["Slack", "Slack"],
   kindWebhook: ["自定义 Webhook", "Generic Webhook"],
@@ -135,14 +136,15 @@ function renderOverview(){
 }
 function renderAudit(){if(!audit)return;const e=$("audit-level").value,stats=audit.stats??{},archiveBytes=stats.archives_bytes??0;$("audit-stats").hidden=false;$("audit-stats").replaceChildren(...[["securityLogs",stats.security_count??0,stats.security_bytes??0], ["normalLogs",stats.normal_count??0,stats.normal_bytes??0]].map(([label,count,size])=>{const cell=element("div");cell.append(element("span",t(label)),element("strong",t("logStats",number(count),bytes(size))));return cell;}),(()=>{const cell=element("div");cell.append(element("span",t("archives")),element("strong",t("archiveStats",number(stats.archives_count??0),bytes(archiveBytes))));return cell;})());const rows=(audit.entries??[]).filter(row=>e==="all"||row.level===e).map(row=>[timestamp(row.at),pill(t(row.level==="security"?"security":"normal"),row.level==="security"?"danger":"neutral"),named(actions,row.action),row.actor,mono(row.source_ip),pill(t(({success:"success",failure:"failure",locked:"rateLimited"})[row.result]??"normal"),row.result==="success"?"ok":row.result==="failure"||row.result==="locked"?"danger":"neutral"),row.detail]);table("audit-table","audit",["time","severity","action","actor","source","result","details"],rows,"noAudit");}
 function renderRetention(){if(!retention)return;const p=retention.policy,s=retention.stats??{},archives=s.archives_count??0;$("security-title").textContent=t("protection");$("security-stats").textContent=t("securityLimits",p.security_rotate_mb,p.security_max_total_mb,`${number(archives)} · ${bytes(s.archives_bytes??0)}`);$("last-cleanup").textContent=retention.last_cleanup_at? t("cleanupSummary",date(retention.last_cleanup_at),number(retention.last_cleanup_removed??0),bytes(retention.last_cleanup_freed_bytes??0)):t("noCleanup");if(!retentionDirty){$("normal-days").value=p.normal_days;$("normal-max").value=p.normal_max_mb;$("interval").value=p.cleanup_interval;}}
-function channelKind(ch){if(ch.type==="webhook"&&["dingtalk","wecom","slack"].includes(ch.format))return ch.format;return ch.type;}
-function channelKindLabel(kind){const map={feishu:"kindFeishu",dingtalk:"kindDingtalk",wecom:"kindWecom",sms:"kindSms",telegram:"kindTelegram",slack:"kindSlack",webhook:"kindWebhook"};return t(map[kind]??"kindWebhook");}
+function channelKind(ch){if(ch.type==="feishu"&&ch.format==="app")return "feishu_app";if(ch.type==="webhook"&&["dingtalk","wecom","slack"].includes(ch.format))return ch.format;return ch.type;}
+function channelKindLabel(kind){const map={feishu:"kindFeishu",feishu_app:"kindFeishuApp",dingtalk:"kindDingtalk",wecom:"kindWecom",sms:"kindSms",telegram:"kindTelegram",slack:"kindSlack",webhook:"kindWebhook"};return t(map[kind]??"kindWebhook");}
 function canWriteNotifications(){return !(session?.password_login_enabled&&session?.auth_method!=="password");}
 function syncNotifyFormFields(applyDefaults=false){
   const kind=$("nf-kind").value;
-  $("nf-url-wrap").hidden=kind==="telegram";
+  $("nf-url-wrap").hidden=kind==="telegram"||kind==="feishu_app";
   $("nf-secret-wrap").hidden=kind!=="feishu";
   $("nf-tg-wrap").hidden=kind!=="telegram";
+  $("nf-feishu-app-wrap").hidden=kind!=="feishu_app";
   $("nf-sms-wrap").hidden=kind!=="sms";
   if(applyDefaults&&!editingChannelId){
     const isSms=kind==="sms";
@@ -160,6 +162,7 @@ function resetNotifyForm(){
   $("nf-url").value="";$("nf-url-hint").hidden=true;
   $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").hidden=true;
   $("nf-tg-token").value="";$("nf-tg-chat").value="";
+  $("nf-fa-id").value="";$("nf-fa-secret").value="";$("nf-fa-chat").value="";
   $("nf-sms-format").value="json";$("nf-sms-body").value="";$("nf-headers").value="";
   $("nf-enabled").checked=true;
   syncNotifyFormFields(true);
@@ -175,8 +178,9 @@ function editNotifyChannel(ch){
   $("nf-max").value=ch.max_per_hour||60;
   $("nf-url").value="";
   if(ch.url_masked){$("nf-url-hint").textContent=t("keepSavedUrl",ch.url_masked);$("nf-url-hint").hidden=false;}else{$("nf-url-hint").hidden=true;}
-  $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").hidden=!ch.secret_set;
+  $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").hidden=kind!=="feishu"||!ch.secret_set;
   $("nf-tg-token").value="";$("nf-tg-chat").value=ch.chat_id||"";
+  $("nf-fa-id").value="";$("nf-fa-secret").value="";$("nf-fa-chat").value=ch.chat_id||"";
   $("nf-sms-format").value=ch.format||"json";
   $("nf-sms-body").value=ch.body||"";
   $("nf-headers").value=ch.headers_masked?Object.entries(ch.headers_masked).map(([k,v])=>`${k}: ${v}`).join("\n"):"";
@@ -204,7 +208,7 @@ function renderNotifications(){
     statusCell.append(pill(t(stKey),stTone));
     if(ch.last_sent_at)statusCell.append(element("span",relative(ch.last_sent_at),"sub"));
     if(ch.last_error)statusCell.append(element("span",ch.last_error,"sub"));
-    const targetText=ch.type==="telegram"?`Chat ${ch.chat_id}`:(ch.url_masked||"—");
+    const targetText=ch.type==="telegram"||kind==="feishu_app"?`Chat ${ch.chat_id}`:(ch.url_masked||"—");
     const ops=element("div",undefined,"row-actions");
     if(writable){
       const bTest=element("button",t("btnTest"));bTest.type="button";bTest.addEventListener("click",()=>runNotifyTest(ch,bTest));
@@ -279,15 +283,18 @@ $("notify-form").addEventListener("submit",async event=>{
   const kind=$("nf-kind").value;
   const sevs=["P0","P1","P2"].filter(s=>$(`nf-sev-${s.toLowerCase()}`).checked);
   if(!sevs.length){notice("notify-message","notifyNeedSev");return;}
-  const type=["dingtalk","wecom","slack"].includes(kind)?"webhook":kind;
-  const format=["dingtalk","wecom","slack"].includes(kind)?kind:kind==="sms"?$("nf-sms-format").value:"";
+  const type=["dingtalk","wecom","slack"].includes(kind)?"webhook":kind==="feishu_app"?"feishu":kind;
+  const format=["dingtalk","wecom","slack"].includes(kind)?kind:kind==="feishu_app"?"app":kind==="sms"?$("nf-sms-format").value:"";
   const urlVal=$("nf-url").value.trim(),tgTok=$("nf-tg-token").value.trim(),tgChat=$("nf-tg-chat").value.trim();
+  const faId=$("nf-fa-id").value.trim(),faSec=$("nf-fa-secret").value.trim(),faChat=$("nf-fa-chat").value.trim();
   if(!editingChannelId){
     if(type==="telegram"&&(!tgTok||!tgChat)){notice("notify-message","notifyNeedTarget");return;}
-    if(type!=="telegram"&&!urlVal){notice("notify-message","notifyNeedTarget");return;}
+    if(kind==="feishu_app"&&(!faId||!faSec||!faChat)){notice("notify-message","notifyNeedTarget");return;}
+    if(type!=="telegram"&&kind!=="feishu_app"&&!urlVal){notice("notify-message","notifyNeedTarget");return;}
   }
   const payload={name:$("nf-name").value.trim(),enabled:$("nf-enabled").checked,type,format,severities:sevs,max_per_hour:Number($("nf-max").value)};
   if(type==="telegram"){if(tgTok)payload.token=tgTok;payload.chat_id=tgChat;}
+  else if(kind==="feishu_app"){if(faId)payload.token=faId;if(faSec)payload.secret=faSec;payload.chat_id=faChat;}
   else{
     if(urlVal)payload.url=urlVal;
     if(type==="feishu"){const sec=$("nf-secret").value.trim();if(sec)payload.secret=sec;if($("nf-clear-secret").checked)payload.clear_secret=true;}
