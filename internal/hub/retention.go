@@ -183,7 +183,7 @@ func (h *Hub) cleanupDuration() time.Duration {
 	return config.Duration(h.policy.CleanupInterval)
 }
 func isSecurityEvent(x model.Event) bool {
-	return x.Severity == model.P0 || x.Rule == "SQLI" || x.Rule == "RCE" || x.Rule == "WEBSHELL_DROP" || x.Rule == "SSH_PASSWORD_LOGIN" || x.Rule == "SSH_UNKNOWN_KEY" || x.Rule == "SSH_KEY_ADDED" || x.Rule == "BAN_FUSE"
+	return x.Severity == model.P0 || x.Rule == "SQLI" || x.Rule == "RCE" || x.Rule == "SSH_PASSWORD_LOGIN" || x.Rule == "SSH_UNKNOWN_KEY" || x.Rule == "SSH_KEY_ADDED" || x.Rule == "BAN_FUSE"
 }
 func (h *Hub) clean(now time.Time) (int, int64, error) {
 	h.policyMu.RLock()

@@ -303,6 +303,11 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			return
 		}
 		event.NodeID = batch.NodeID
+		if event.Rule == "WEBSHELL_DROP" && event.Severity == model.P1 {
+			// Legacy v0.1/v0.2 agents report ordinary non-dangerous script edits as P1;
+			// normalize them to P2 so routine code deployments do not spam P0/P1 alerts.
+			event.Severity = model.P2
+		}
 	}
 	h.mu.Lock()
 	old := h.state.Events

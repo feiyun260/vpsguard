@@ -190,7 +190,7 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 					return errors.New("web file change state reached its limit")
 				}
 				previous[key] = mark
-				level, detail := model.P1, "Recently changed executable script"
+				level, detail := model.P2, "Recently changed executable script"
 				if suspicious.Match(body) {
 					level, detail = model.P0, "Recently changed executable script contains a dangerous function"
 				}

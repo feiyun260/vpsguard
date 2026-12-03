@@ -27,7 +27,7 @@ import (
 	"vpsguard/internal/store"
 )
 
-const version = "0.3.1"
+const version = "0.3.2"
 
 const usage = "usage: vpsguard <agent|hub|init|doctor|ban|unban|cleanup|status|test-notify|hash-password|version> [options]"
 

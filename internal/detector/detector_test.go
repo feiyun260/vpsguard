@@ -188,7 +188,7 @@ func TestKeyChangesAndWebFiles(t *testing.T) {
 		}
 		levels[e.Severity]++
 	}
-	if len(web) != 2 || levels[model.P0] != 1 || levels[model.P1] != 1 {
+	if len(web) != 2 || levels[model.P0] != 1 || levels[model.P2] != 1 {
 		t.Fatalf("incorrect file detection: %+v", web)
 	}
 	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, func(e model.Event) { t.Errorf("repeated finding: %v", e) }); err != nil {
