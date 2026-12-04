@@ -22,7 +22,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 - `hash-password [--stdin]` 从标准输入读取密码，以 PBKDF2-SHA256 生成哈希；明文不得作为参数传递。Hub 用户配置位于 `hub.ui_users`，哈希验证、会话时长 `hub.session_ttl` 与可信代理选项 `hub.trust_proxy` 均在本机配置中管理。代理地址仅在可信代理边界明确时读取。
 - `GET /api/v1/session` 返回 `authenticated`、`username`、`auth_method`、`password_login_enabled` 与 `version`；`POST /api/v1/login` 接收 `{username,password,remember}` 或 `{token,remember}` 并签发 `vpsguard_session` HttpOnly、SameSite=Strict Cookie；`POST /api/v1/logout` 需 `X-VPSGuard-Action: 1` 并返回 204。读接口允许 Cookie 会话或单一读令牌 Bearer。UI 仅将 `vpsguard_theme` 和 `vpsguard_lang` 保存在 `localStorage`，不存密码、令牌或会话 ID。
-- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页和分页签看台，静态资源内嵌且无 CDN。
+- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页、全宽响应式自适应看台（宽屏总览左右分栏、移动端单栏且热区 ≥44px）与节点分组筛选管理，静态资源内嵌且无 CDN。
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
@@ -52,12 +52,17 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 | 方法与路径 | 访问 | 内容 |
 | --- | --- | --- |
-| POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, bans}`，bans 是该节点的最新实封快照，成功返回 204 |
+| POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, group?, bans}`，`group` 为可选探针默认分组（1–64 字节无控制字符），`bans` 是该节点的最新实封快照，成功返回 204 |
 | POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条，成功返回 204 |
 | GET `/api/v1/session` | 公开 | 返回当前会话状态、密码登录是否启用及 Hub 版本 |
 | POST `/api/v1/login` | 登录凭据 | 密码账号或只读令牌登录，成功时设置 HttpOnly、SameSite=Strict Cookie；失败 5 次触发 15 分钟 IP/用户锁定并返回 429 与 `Retry-After` |
 | POST `/api/v1/logout` | Cookie 会话 | 需要 `X-VPSGuard-Action: 1`；清除会话并返回 204 |
-| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events}`，节点含 `online`、`last_seen` 和最近一次上报的 `bans` |
+| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events, groups}`，节点按 `node_id` 自然排序，含 `online`、`last_seen`、生效分组（`group`/`group_id`/`group_source`）和最近一次上报的 `bans` |
+| GET `/api/v1/settings/groups` | Cookie 会话或读令牌 Bearer | 返回托管节点分组列表与节点指派表 `{groups, assignments}`（持久化于 `StateDir/groups.json`，0600 原子写） |
+| POST `/api/v1/settings/groups` | 管理员会话 + `X-VPSGuard-Action: 1` | 新建节点分组（上限 32 个，大小写不敏感去重），记入 `GROUP_CREATED` 审计 |
+| PUT `/api/v1/settings/groups/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 重命名节点分组，记入 `GROUP_UPDATED` 审计 |
+| DELETE `/api/v1/settings/groups/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 删除节点分组并解除该组节点指派，记入 `GROUP_DELETED` 审计 |
+| PUT `/api/v1/settings/groups/assign` | 管理员会话 + `X-VPSGuard-Action: 1` | 单台或批量分配节点分组（`{group_id, node_ids, reset?}`，`group_id=""` 显式设为未分组并覆盖探针默认，`reset:true` 恢复探针默认），记入 `NODE_GROUP_ASSIGNED` 审计 |
 | GET `/api/v1/audit?level=all\|normal\|security&limit=200` | Cookie 会话或读令牌 Bearer | 活动审计条目 `{entries,stats}`；最多 1000 条。统计含活动安全/普通日志、gzip 归档及安全事件文件 |
 | GET `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer | 返回 `{policy,stats,last_cleanup_at,last_cleanup_removed,last_cleanup_freed_bytes}` |
 | PUT `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |

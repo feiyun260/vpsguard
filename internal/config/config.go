@@ -21,6 +21,7 @@ const BaotaConfig = "/www/server/panel/config/config.json"
 type Config struct {
 	NodeID             string    `json:"node_id"`
 	Alias              string    `json:"alias,omitempty"`
+	Group              string    `json:"group,omitempty"`
 	BaotaAlias         bool      `json:"baota_alias,omitempty"`
 	StateDir           string    `json:"state_dir"`
 	PollInterval       string    `json:"poll_interval"`
@@ -154,6 +155,19 @@ func ValidNode(node string) bool {
 	return true
 }
 
+func ValidGroupName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if len(trimmed) == 0 || len(trimmed) > 64 {
+		return false
+	}
+	for _, r := range trimmed {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	return true
+}
+
 func Duration(value string) time.Duration {
 	duration, _ := time.ParseDuration(value)
 	return duration
@@ -197,8 +211,8 @@ func HTTPURL(value string) bool {
 }
 
 func (c Config) Validate() error {
-	if !ValidNode(c.NodeID) || len(c.Alias) > 256 || strings.TrimSpace(c.StateDir) == "" {
-		return errors.New("invalid node_id, alias or state_dir")
+	if !ValidNode(c.NodeID) || len(c.Alias) > 256 || (c.Group != "" && !ValidGroupName(c.Group)) || strings.TrimSpace(c.StateDir) == "" {
+		return errors.New("invalid node_id, alias, group or state_dir")
 	}
 	for key, value := range map[string]string{
 		"poll_interval": c.PollInterval, "window": c.Window, "web_window": c.WebWindow,

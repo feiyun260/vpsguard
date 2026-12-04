@@ -35,8 +35,10 @@ const (
 
 type Node struct {
 	model.Heartbeat
-	LastSeen time.Time `json:"last_seen"`
-	Online   bool      `json:"online"`
+	LastSeen    time.Time `json:"last_seen"`
+	Online      bool      `json:"online"`
+	GroupID     string    `json:"group_id,omitempty"`
+	GroupSource string    `json:"group_source,omitempty"`
 }
 
 type data struct {
@@ -48,6 +50,7 @@ type data struct {
 type Overview struct {
 	Nodes  []Node        `json:"nodes"`
 	Events []model.Event `json:"events"`
+	Groups []NodeGroup   `json:"groups"`
 }
 
 type Hub struct {
@@ -74,6 +77,9 @@ type Hub struct {
 	channelState   map[string]*channelRuntime
 	notifyCooldown map[string]time.Time
 	notifyCh       chan []model.Event
+	groupsMu       sync.Mutex
+	groups         []NodeGroup
+	nodeGroups     map[string]string
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -111,6 +117,9 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := h.loadNotifications(); err != nil {
 		return nil, err
 	}
+	if err := h.loadGroups(); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -138,6 +147,11 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings/notifications/{id}", h.adminWrite(h.updateNotification))
 	mux.HandleFunc("DELETE /api/v1/settings/notifications/{id}", h.adminWrite(h.deleteNotification))
 	mux.HandleFunc("POST /api/v1/settings/notifications/{id}/test", h.adminWrite(h.testNotification))
+	mux.HandleFunc("GET /api/v1/settings/groups", h.protected(h.getGroups))
+	mux.HandleFunc("POST /api/v1/settings/groups", h.adminWrite(h.createGroup))
+	mux.HandleFunc("PUT /api/v1/settings/groups/assign", h.adminWrite(h.assignNodesGroup))
+	mux.HandleFunc("PUT /api/v1/settings/groups/{id}", h.adminWrite(h.updateGroup))
+	mux.HandleFunc("DELETE /api/v1/settings/groups/{id}", h.adminWrite(h.deleteGroup))
 	mux.HandleFunc("POST /api/v1/login", h.login)
 	mux.HandleFunc("POST /api/v1/logout", h.logout)
 	mux.HandleFunc("GET /api/v1/overview", h.overviewAuth)
@@ -246,10 +260,11 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 		http.Error(w, "token is not valid for this node", http.StatusForbidden)
 		return
 	}
-	if !config.ValidNode(hb.NodeID) || len(hb.Alias) > 256 || len(hb.Bans) > 512 {
+	if !config.ValidNode(hb.NodeID) || len(hb.Alias) > 256 || (hb.Group != "" && !config.ValidGroupName(hb.Group)) || len(hb.Bans) > 512 {
 		http.Error(w, "invalid heartbeat", http.StatusBadRequest)
 		return
 	}
+	hb.Group = strings.TrimSpace(hb.Group)
 	for _, ban := range hb.Bans {
 		if !validBan(ban) || ban.DryRun {
 			http.Error(w, "invalid active ban", http.StatusBadRequest)
@@ -330,15 +345,30 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 
 func (h *Hub) snapshot(now time.Time) Overview {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := Overview{Nodes: make([]Node, 0, len(h.state.Nodes)), Events: append([]model.Event{}, h.state.Events...)}
+	nodes := make([]Node, 0, len(h.state.Nodes))
 	for _, node := range h.state.Nodes {
 		node.Online = h.online(now, node)
-		out.Nodes = append(out.Nodes, node)
+		nodes = append(nodes, node)
 	}
-	slices.SortFunc(out.Nodes, func(a, b Node) int { return strings.Compare(a.NodeID, b.NodeID) })
-	slices.Reverse(out.Events)
-	return out
+	events := append([]model.Event{}, h.state.Events...)
+	h.mu.Unlock()
+
+	h.groupsMu.Lock()
+	groups := slices.Clone(h.groups)
+	if groups == nil {
+		groups = []NodeGroup{}
+	}
+	for i := range nodes {
+		name, id, source := h.resolveNodeGroupLocked(nodes[i].NodeID, nodes[i].Group)
+		nodes[i].Group = name
+		nodes[i].GroupID = id
+		nodes[i].GroupSource = source
+	}
+	h.groupsMu.Unlock()
+
+	slices.SortFunc(nodes, func(a, b Node) int { return compareNodeID(a.NodeID, b.NodeID) })
+	slices.Reverse(events)
+	return Overview{Nodes: nodes, Events: events, Groups: groups}
 }
 
 func (h *Hub) readTokenDigest() [sha256.Size]byte {

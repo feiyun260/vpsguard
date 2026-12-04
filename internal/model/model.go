@@ -40,6 +40,7 @@ type Ban struct {
 type Heartbeat struct {
 	NodeID string `json:"node_id"`
 	Alias  string `json:"alias"`
+	Group  string `json:"group,omitempty"`
 	Bans   []Ban  `json:"bans"`
 }
 

@@ -25,7 +25,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 	if cfg.Hub.URL != "" {
 		client := notify.Client()
 		hubErr = post(ctx, client, cfg.Hub, "/api/v1/heartbeat", model.Heartbeat{
-			NodeID: cfg.NodeID, Alias: cfg.NodeAlias(), Bans: report.Bans,
+			NodeID: cfg.NodeID, Alias: cfg.NodeAlias(), Group: strings.TrimSpace(cfg.Group), Bans: report.Bans,
 		})
 		if len(report.Events) != 0 {
 			hubErr = errors.Join(hubErr, post(ctx, client, cfg.Hub, "/api/v1/events", model.EventBatch{

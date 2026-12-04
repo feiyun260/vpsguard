@@ -58,6 +58,34 @@
         </div>
       </div>
       <p id="dashboard-message" class="notice" role="status" hidden></p>
+      <section class="group-bar" aria-label="节点分组" data-label="nodeGroups">
+        <div class="group-bar-head">
+          <span class="group-bar-label">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4.6a2 2 0 0 1 1.4.6l1.4 1.4a2 2 0 0 0 1.4.6H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span data-t="groupFilter">节点分组</span>
+          </span>
+          <button id="toggle-group-mgr" type="button" class="group-mgr-btn" aria-expanded="false" aria-controls="group-manager" hidden>
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            <span data-t="manageGroups">管理分组</span>
+          </button>
+        </div>
+        <div id="group-pills" class="group-pills" role="group" data-label="nodeGroups" aria-label="节点分组"></div>
+      </section>
+      <section id="group-manager" class="panel group-manager" hidden>
+        <div class="panel-heading">
+          <div>
+            <h2 data-t="manageGroups">管理分组</h2>
+            <p class="footnote" data-t="groupManagerHint">创建分组后，可在下方节点列表中单台修改或勾选批量归组；切换顶部分组会联动 KPI、告警与封禁视图。</p>
+          </div>
+          <button id="close-group-mgr" type="button" data-t="close">收起</button>
+        </div>
+        <p id="group-message" class="notice" role="status" hidden></p>
+        <form id="group-create-form" class="group-create-form" method="post" action="/api/v1/settings/groups">
+          <label class="field group-create-field"><span class="sr" data-t="newGroupName">新分组名称</span><input id="group-new-name" maxlength="64" autocomplete="off" data-placeholder="groupNamePh" required></label>
+          <button type="submit" id="group-create-submit" class="primary" data-t="createGroup">新建分组</button>
+        </form>
+        <div id="group-list" class="group-list"></div>
+      </section>
       <div class="kpis">
         <div class="kpi online"><span data-t="onlineNodes">在线节点</span><strong id="online-count">—</strong><small data-t="reporting">心跳正常</small></div>
         <div class="kpi offline"><span data-t="offlineNodes">离线节点</span><strong id="offline-count">—</strong><small data-t="missing">心跳超时</small></div>
@@ -73,11 +101,39 @@
         <button type="button" role="tab" id="tab-retention" aria-controls="panel-retention" aria-selected="false" tabindex="-1" data-t="retention">日志清理策略</button>
       </nav>
       <section id="panel-nodes" role="tabpanel" aria-labelledby="tab-nodes">
-        <div class="panel"><h2 data-t="nodeList">节点列表</h2><div id="nodes-table"></div></div>
-        <div class="panel"><div class="panel-heading"><h2 data-t="latest">最新 5 条告警</h2><a id="all-alerts" href="#panel-alerts" data-t="allAlerts">查看全部告警</a></div><div id="preview-table"></div></div>
+        <div class="overview-grid">
+          <div class="panel">
+            <div class="panel-heading">
+              <div class="heading-meta">
+                <h2 data-t="nodeList">节点列表</h2>
+                <span id="nodes-scope-badge" class="pill neutral mono" hidden></span>
+              </div>
+              <div id="batch-group-bar" class="batch-bar" hidden>
+                <span id="batch-count" class="batch-count"></span>
+                <label class="sr" for="batch-group-select" data-t="moveToGroup">归入分组</label>
+                <select id="batch-group-select"></select>
+                <button type="button" id="batch-group-apply" class="primary" data-t="applyGroup">应用归组</button>
+                <button type="button" id="batch-group-clear" data-t="cancelSelect">取消选择</button>
+              </div>
+            </div>
+            <div id="nodes-table"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-heading">
+              <h2 data-t="latest">最新 5 条告警</h2>
+              <a id="all-alerts" href="#panel-alerts" data-t="allAlerts">查看全部告警</a>
+            </div>
+            <div id="preview-feed"></div>
+          </div>
+        </div>
       </section>
       <section id="panel-alerts" class="panel" role="tabpanel" aria-labelledby="tab-alerts" hidden>
-        <h2 data-t="alerts">告警记录</h2>
+        <div class="panel-heading">
+          <div class="heading-meta">
+            <h2 data-t="alerts">告警记录</h2>
+            <span id="alerts-scope-badge" class="pill neutral" hidden></span>
+          </div>
+        </div>
         <div class="filters">
           <label class="field"><span data-t="severity">级别</span><select id="severity"><option value="" data-t="all">全部</option><option>P0</option><option>P1</option><option>P2</option></select></label>
           <label class="field"><span data-t="node">节点</span><select id="node"></select></label>
@@ -85,7 +141,15 @@
         </div>
         <div id="alerts-table"></div>
       </section>
-      <section id="panel-bans" class="panel" role="tabpanel" aria-labelledby="tab-bans" hidden><h2 data-t="activeBans">活跃封禁</h2><div id="bans-table"></div></section>
+      <section id="panel-bans" class="panel" role="tabpanel" aria-labelledby="tab-bans" hidden>
+        <div class="panel-heading">
+          <div class="heading-meta">
+            <h2 data-t="activeBans">活跃封禁</h2>
+            <span id="bans-scope-badge" class="pill neutral" hidden></span>
+          </div>
+        </div>
+        <div id="bans-table"></div>
+      </section>
       <section id="panel-audit" class="panel" role="tabpanel" aria-labelledby="tab-audit" hidden>
         <div class="panel-heading"><h2 data-t="audit">操作审计</h2><label class="field"><span data-t="auditLevel">审计级别</span><select id="audit-level"><option value="all" data-t="all">全部</option><option value="security" data-t="securityForever">安全高危（永久保留）</option><option value="normal" data-t="normalActions">普通操作</option></select></label></div>
         <div id="audit-stats" class="stats" hidden></div>
@@ -126,7 +190,7 @@
             <span class="field-label" data-t="recvSeverities">接收级别</span>
             <label class="check"><input type="checkbox" id="nf-sev-p0" value="P0" checked><span>P0</span></label>
             <label class="check"><input type="checkbox" id="nf-sev-p1" value="P1" checked><span>P1</span></label>
-            <label class="check"><input type="checkbox" id="nf-sev-p2" value="P2"><span>P2</span></label>
+            <label class="check"><input type="checkbox" id="nf-sev-p2" value="P2" checked><span>P2</span></label>
             <label class="check"><input type="checkbox" id="nf-enabled" checked><span data-t="channelEnabled">启用此渠道</span></label>
           </div>
           <div class="toolbar"><button type="submit" id="nf-submit" class="primary" data-t="saveChannel">保存渠道</button></div>
