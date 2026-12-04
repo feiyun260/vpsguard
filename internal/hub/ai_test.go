@@ -244,3 +244,144 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
+	mockA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "Bearer testkey01":
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o-mini"},{"id":"deepseek-chat"},{"id":"gpt-4o-mini"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("x-api-key") == "antkey01":
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-3-5-sonnet-latest"},{"id":"claude-3-5-haiku-latest"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1beta/models" && r.Header.Get("x-goog-api-key") == "gemkey01":
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}`))
+		default:
+			http.Error(w, "unauthorized or not found", http.StatusUnauthorized)
+		}
+	}))
+	defer mockA.Close()
+
+	var otherHostGotAuth string
+	mockB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHostGotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"other-model"}]}`))
+	}))
+	defer mockB.Close()
+
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.AllowLocalAIURLs = []string{mockA.URL, mockB.URL}
+
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("open hub: %v", err)
+	}
+	handler := h.Handler()
+	loginW := httptest.NewRecorder()
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	if loginW.Code != http.StatusOK || len(loginW.Result().Cookies()) == 0 {
+		t.Fatalf("login failed: %d", loginW.Code)
+	}
+	cookie := loginW.Result().Cookies()[0]
+
+	postModels := func(body string) *httptest.ResponseRecorder {
+		h.aiMu.Lock()
+		h.aiLastModels = time.Time{}
+		h.aiMu.Unlock()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/models", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-VPSGuard-Action", "1")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Read-only bearer token must be rejected.
+	roReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/models", strings.NewReader(`{"protocol":"openai","base_url":"`+mockA.URL+`","api_key":"testkey01"}`))
+	roReq.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+	roReq.Header.Set("X-VPSGuard-Action", "1")
+	roRec := httptest.NewRecorder()
+	handler.ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("read token expected 403, got %d", roRec.Code)
+	}
+
+	// 2. SSRF private/loopback URL outside allow_local_ai_urls must be rejected.
+	ssrfRec := postModels(`{"protocol":"openai","base_url":"http://169.254.169.254/latest","api_key":"testkey01"}`)
+	if ssrfRec.Code != http.StatusBadRequest {
+		t.Fatalf("ssrf expected 400, got %d: %s", ssrfRec.Code, ssrfRec.Body.String())
+	}
+
+	// 3. Bare OpenAI host auto-discovers /v1/models and returns suggested_base_url + deduped sorted models.
+	rec := postModels(`{"protocol":"openai","base_url":"` + mockA.URL + `","api_key":"testkey01"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("openai models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK               bool     `json:"ok"`
+		Models           []string `json:"models"`
+		SuggestedBaseURL string   `json:"suggested_base_url"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || !out.OK {
+		t.Fatalf("unexpected response: %s", rec.Body.String())
+	}
+	if out.SuggestedBaseURL != mockA.URL+"/v1" {
+		t.Fatalf("expected suggested_base_url=%s/v1, got %q", mockA.URL, out.SuggestedBaseURL)
+	}
+	if len(out.Models) != 2 || out.Models[0] != "deepseek-chat" || out.Models[1] != "gpt-4o-mini" {
+		t.Fatalf("unexpected openai models: %#v", out.Models)
+	}
+
+	// 4. Anthropic /v1/models works.
+	antRec := postModels(`{"protocol":"anthropic","base_url":"` + mockA.URL + `","api_key":"antkey01"}`)
+	if antRec.Code != http.StatusOK || !strings.Contains(antRec.Body.String(), "claude-3-5-sonnet-latest") {
+		t.Fatalf("anthropic models failed: %d %s", antRec.Code, antRec.Body.String())
+	}
+
+	// 5. Gemini filters generateContent models and strips models/ prefix.
+	gemRec := postModels(`{"protocol":"gemini","base_url":"` + mockA.URL + `","api_key":"gemkey01"}`)
+	if gemRec.Code != http.StatusOK {
+		t.Fatalf("gemini models status=%d body=%s", gemRec.Code, gemRec.Body.String())
+	}
+	var gemOut struct {
+		OK               bool     `json:"ok"`
+		Models           []string `json:"models"`
+		SuggestedBaseURL string   `json:"suggested_base_url"`
+	}
+	_ = json.Unmarshal(gemRec.Body.Bytes(), &gemOut)
+	if !gemOut.OK || len(gemOut.Models) != 1 || gemOut.Models[0] != "gemini-2.5-flash" || gemOut.SuggestedBaseURL != mockA.URL+"/v1beta" {
+		t.Fatalf("unexpected gemini models: %#v", gemOut)
+	}
+
+	// 6. Create provider on mockA; verify same-origin key reuse works, while cross-origin to mockB NEVER leaks stored key.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"MockA","preset":"custom","protocol":"openai","base_url":"`+mockA.URL+`/v1","api_key":"testkey01","model":"gpt-4o-mini","enabled":true}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("X-VPSGuard-Action", "1")
+	createReq.AddCookie(cookie)
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create provider failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		Providers []aiProviderView `json:"providers"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
+	pid := created.Providers[0].ID
+
+	sameRec := postModels(`{"provider_id":"` + pid + `","protocol":"openai","base_url":"` + mockA.URL + `/v1"}`)
+	if sameRec.Code != http.StatusOK || !strings.Contains(sameRec.Body.String(), "gpt-4o-mini") {
+		t.Fatalf("same-origin stored key reuse failed: %d %s", sameRec.Code, sameRec.Body.String())
+	}
+
+	otherHostGotAuth = ""
+	_ = postModels(`{"provider_id":"` + pid + `","protocol":"openai","base_url":"` + mockB.URL + `"}`)
+	if otherHostGotAuth != "" {
+		t.Fatalf("cross-origin request leaked stored Authorization header: %q", otherHostGotAuth)
+	}
+}

@@ -110,8 +110,21 @@ const copy = {
   aiGuideKeyTitle: ["密钥脱敏与预算熔断", "Masked keys & hourly budget fuse"],
   aiGuideKeyDesc: ["API 密钥仅以 0600 权限保存在本机状态目录，前端永不回显明文；内置公网 HTTPS 防 SSRF 校验与每小时调用上限。", "Keys are saved 0600 locally and masked in the UI, guarded by public-HTTPS SSRF checks and an hourly call cap."],
   addAiProvider: ["新增 AI 渠道", "Add AI provider"], editAiProvider: ["编辑渠道：{0}", "Edit provider: {0}"],
-  aiProtocol: ["接口协议", "Protocol"], aiProviderName: ["渠道显示名称", "Display name"],
-  aiProviderNamePh: ["例如：DeepSeek 主力 / OpenAI 备用", "e.g. DeepSeek Primary"],
+  aiProtocol: ["接口协议", "Protocol"], aiProviderName: ["渠道显示名称（可选，留空自动命名）", "Display name (optional)"],
+  aiProviderNamePh: ["例如：DeepSeek 主力 / 自建中转", "e.g. DeepSeek Primary"],
+  aiMoreSummary: ["更多选项（自定义显示名称与启停）", "More options (display name & enable toggle)"],
+  editEndpoint: ["修改地址", "Edit URL"], hideEndpoint: ["收起地址", "Hide URL"],
+  aiBaseUrlPh: ["https://api.example.com/v1", "https://api.example.com/v1"],
+  aiModelCustomPh: ["输入模型名，或点右侧「获取模型」", "Enter model ID or click Fetch"],
+  fetchModels: ["获取模型", "Fetch"], fetchingModels: ["获取中…", "Fetching…"],
+  filterModelsPh: ["输入关键词筛选模型（共 {0} 个）…", "Filter {0} models…"],
+  aiModelsNeedUrl: ["请先填写 API Base URL，再点击「获取模型」。", "Enter the API Base URL first."],
+  aiModelsOk: ["已获取 {0} 个可用模型，点击下方即可填入。", "Loaded {0} available models. Pick one below."],
+  aiModelsOkNorm: ["已自动补全接口路径并获取 {0} 个可用模型。", "Auto-completed Base URL and loaded {0} models."],
+  aiModelsEmpty: ["接口未返回可用模型列表，请手动输入模型名。", "Endpoint returned no models; enter a model ID manually."],
+  aiModelsErr: ["获取模型失败：{0}", "Could not fetch models: {0}"],
+  aiModelsNoMatch: ["没有匹配的模型名。", "No matching models."],
+  aiEndpointPreview: ["接口地址：{0} · {1}", "Endpoint: {0} · {1}"],
   protoOpenAI: ["OpenAI 兼容 (/chat/completions)", "OpenAI-compatible (/chat/completions)"],
   protoAnthropic: ["Anthropic Messages (/messages)", "Anthropic Messages (/messages)"],
   protoGemini: ["Google Gemini (Header Auth)", "Google Gemini (Header Auth)"],
@@ -215,7 +228,7 @@ const api = {
   notifications:"/api/v1/settings/notifications",
   groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign",
   alertStatus:"/api/v1/alerts/status",
-  aiSettings:"/api/v1/settings/ai", aiProviders:"/api/v1/settings/ai/providers"
+  aiSettings:"/api/v1/settings/ai", aiProviders:"/api/v1/settings/ai/providers", aiModels:"/api/v1/settings/ai/models"
 };
 const aiPresetList = [
   { key:"deepseek",   label:["DeepSeek","DeepSeek"],         desc:["性价比高 · 中文强","Fast & cost-effective"], tag:"OpenAI",    protocol:"openai",    url:"https://api.deepseek.com/v1",                       models:["deepseek-chat","deepseek-reasoner"] },
@@ -245,7 +258,7 @@ async function request(path,{method="GET",body,signal}={}) {
 
 let session, overview, audit, retention, notificationsData, aiData, updated, refreshRequest, panelRequest;
 let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
-let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN";
+let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEndpointExpanded=false, aiFetchedModels=[], aiModelsStatus=null;
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
 let resolveModalState=null; // { eventIds, hasP0, targetStatus, resolution, events }
@@ -1229,11 +1242,39 @@ function renderAIPresetGrid(){
   }));
 }
 function renderAIModelChips(){
-  const wrap=$("ap-model-chips");
+  const wrap=$("ap-model-chips"), picker=$("ap-model-picker"), listEl=$("ap-model-list"), filterEl=$("ap-model-filter"), statusEl=$("ap-models-status");
   if(!wrap)return;
+  if(statusEl){
+    statusEl.hidden=!aiModelsStatus;
+    if(aiModelsStatus){
+      statusEl.textContent=aiModelsStatus.text;
+      statusEl.className=`footnote ai-models-status ${aiModelsStatus.tone}`;
+    }
+  }
   const preset=aiPresets[aiSelectedPreset];
-  const models=preset?.models??[];
+  const models=aiFetchedModels.length?aiFetchedModels:(preset?.models??[]);
   const cur=$("ap-model").value.trim();
+  const usePicker=aiFetchedModels.length>12;
+  if(picker)picker.hidden=!usePicker;
+  if(usePicker&&listEl&&filterEl){
+    wrap.hidden=true;
+    filterEl.placeholder=t("filterModelsPh",number(models.length));
+    const q=filterEl.value.trim().toLowerCase();
+    const matched=q?models.filter(m=>m.toLowerCase().includes(q)):models;
+    if(!matched.length){
+      listEl.replaceChildren(element("span",t("aiModelsNoMatch"),"footnote"));
+    }else{
+      listEl.replaceChildren(...matched.slice(0,120).map(m=>{
+        const chip=element("button",m,"model-chip");
+        chip.type="button";
+        chip.setAttribute("role","option");
+        chip.setAttribute("aria-pressed",String(cur===m));
+        chip.addEventListener("click",()=>{$("ap-model").value=m;renderAIModelChips();});
+        return chip;
+      }));
+    }
+    return;
+  }
   wrap.hidden=models.length===0;
   wrap.replaceChildren(...models.map(m=>{
     const chip=element("button",m,"model-chip");
@@ -1242,6 +1283,69 @@ function renderAIModelChips(){
     chip.addEventListener("click",()=>{$("ap-model").value=m;renderAIModelChips();});
     return chip;
   }));
+}
+function syncAIEndpointUI(){
+  const row=$("ap-endpoint-row"), sum=$("ap-endpoint-summary"), sumText=$("ap-endpoint-summary-text"), toggle=$("ap-endpoint-toggle");
+  if(!row||!sum)return;
+  const mustShow=aiSelectedPreset==="custom"||aiSelectedPreset==="ollama"||Boolean(editingAIProviderId)||aiEndpointExpanded;
+  row.hidden=!mustShow;
+  sum.hidden=mustShow;
+  if(!mustShow&&sumText){
+    const proto=$("ap-protocol").value;
+    const protoLabel=proto==="anthropic"?"Anthropic":proto==="gemini"?"Gemini":"OpenAI";
+    sumText.textContent=t("aiEndpointPreview",$("ap-url").value.trim()||"—",protoLabel);
+    if(toggle)toggle.textContent=t("editEndpoint");
+  }
+  const preset=aiPresets[aiSelectedPreset];
+  const modelInput=$("ap-model");
+  if(modelInput)modelInput.placeholder=preset?.models?.[0]||t("aiModelCustomPh");
+}
+async function fetchAIModels(){
+  const btn=$("ap-fetch-models");
+  const baseUrl=$("ap-url").value.trim();
+  if(!baseUrl){
+    aiEndpointExpanded=true;
+    syncAIEndpointUI();
+    aiModelsStatus={tone:"danger",text:t("aiModelsNeedUrl")};
+    renderAIModelChips();
+    $("ap-url").focus();
+    return;
+  }
+  btn.disabled=true;
+  btn.textContent=t("fetchingModels");
+  aiModelsStatus=null;
+  renderAIModelChips();
+  try{
+    const res=await request(api.aiModels,{method:"POST",body:{
+      provider_id:editingAIProviderId||"",
+      protocol:$("ap-protocol").value,
+      base_url:baseUrl,
+      api_key:$("ap-key").value.trim(),
+    }});
+    if(res?.ok&&Array.isArray(res.models)&&res.models.length){
+      aiFetchedModels=res.models;
+      if($("ap-model-filter"))$("ap-model-filter").value="";
+      if(res.suggested_base_url){
+        $("ap-url").value=res.suggested_base_url;
+        aiModelsStatus={tone:"ok",text:t("aiModelsOkNorm",number(res.models.length))};
+      }else{
+        aiModelsStatus={tone:"ok",text:t("aiModelsOk",number(res.models.length))};
+      }
+      if(!$("ap-model").value.trim())$("ap-model").value=res.models[0];
+    }else if(res?.ok){
+      aiFetchedModels=[];
+      aiModelsStatus={tone:"danger",text:t("aiModelsEmpty")};
+    }else{
+      aiModelsStatus={tone:"danger",text:t("aiModelsErr",res?.error||"error")};
+    }
+  }catch(e){
+    aiModelsStatus={tone:"danger",text:t("aiModelsErr",e.detail||e.message)};
+  }finally{
+    btn.disabled=false;
+    btn.textContent=t("fetchModels");
+    syncAIEndpointUI();
+    renderAIModelChips();
+  }
 }
 function syncAIKeyPlaceholder(){
   const input=$("ap-key");
@@ -1253,22 +1357,32 @@ function syncAIKeyPlaceholder(){
 function applyAIPresetDefaults(presetKey, userPicked=false){
   const p=aiPresets[presetKey];
   if(!p)return;
+  if(userPicked){
+    aiFetchedModels=[];
+    aiModelsStatus=null;
+    if($("ap-model-filter"))$("ap-model-filter").value="";
+  }
   if(!editingAIProviderId){
     $("ap-protocol").value=p.protocol;
     $("ap-url").value=p.url;
     $("ap-model").value=p.models[0]||"";
     $("ap-name").value=p.key==="custom"?"":p.label[localeIndex()];
-    if(userPicked||presetKey==="ollama"||presetKey==="custom"){
-      $("ap-advanced").open=(presetKey==="ollama"||presetKey==="custom");
-    }
+    aiEndpointExpanded=(presetKey==="ollama"||presetKey==="custom");
+    $("ap-advanced").open=false;
   }
   syncAIKeyPlaceholder();
+  syncAIEndpointUI();
   renderAIModelChips();
+  if(userPicked&&(presetKey==="custom"||presetKey==="ollama"))$("ap-url").focus();
 }
 function resetAIProviderForm(keepOpen=false){
   editingAIProviderId=null;
   aiFormOpen=keepOpen;
   aiSelectedPreset="deepseek";
+  aiEndpointExpanded=false;
+  aiFetchedModels=[];
+  aiModelsStatus=null;
+  if($("ap-model-filter"))$("ap-model-filter").value="";
   const hasExisting=(aiData?.providers?.length??0)>0;
   $("ap-heading").textContent=hasExisting?t("aiAddTitle"):t("aiStep1Title");
   $("ap-sub").textContent=hasExisting?t("aiAddSub"):t("aiStep1Sub");
@@ -1287,6 +1401,10 @@ function resetAIProviderForm(keepOpen=false){
 function editAIProvider(p){
   editingAIProviderId=p.id;
   aiFormOpen=true;
+  aiEndpointExpanded=true;
+  aiFetchedModels=[];
+  aiModelsStatus=null;
+  if($("ap-model-filter"))$("ap-model-filter").value="";
   aiSelectedPreset=aiPresets[p.preset]?p.preset:"custom";
   $("ap-heading").textContent=t("editAiProvider",p.name||p.id);
   $("ap-sub").textContent=t("aiAddSub");
@@ -1303,8 +1421,9 @@ function editAIProvider(p){
   if(p.api_key_set){$("ap-key-hint").textContent=t("keepSavedKey",p.api_key_masked||"****");$("ap-key-hint").hidden=false;}
   else $("ap-key-hint").hidden=true;
   $("ap-enabled").checked=p.enabled!==false;
-  $("ap-advanced").open=true;
+  $("ap-advanced").open=false;
   syncAIKeyPlaceholder();
+  syncAIEndpointUI();
   renderAIPresetGrid();
   renderAIModelChips();
   renderAI();
@@ -1410,6 +1529,7 @@ function renderAI(){
       $("ap-cancel").hidden=!hasAny;
     }
     syncAIKeyPlaceholder();
+    syncAIEndpointUI();
     renderAIPresetGrid();
     renderAIModelChips();
   }
@@ -1475,7 +1595,9 @@ async function saveAIProvider(andTest){
   if(!form.reportValidity()){$("ap-advanced").open=true;form.reportValidity();return;}
   notice("ai-message");
   const presetObj=aiPresets[aiSelectedPreset];
-  const fallbackName=presetObj&&presetObj.key!=="custom"?presetObj.label[localeIndex()]:$("ap-model").value.trim();
+  let hostFallback="";
+  try{hostFallback=new URL($("ap-url").value.trim()).hostname;}catch{}
+  const fallbackName=presetObj&&presetObj.key!=="custom"?presetObj.label[localeIndex()]:(hostFallback||$("ap-model").value.trim()||"Custom AI");
   const payload={
     name:$("ap-name").value.trim()||fallbackName,
     preset:aiSelectedPreset,
@@ -1626,7 +1748,10 @@ $("resolve-form").addEventListener("submit",async ev=>{
 $("ai-add-toggle").addEventListener("click",()=>{resetAIProviderForm(true);renderAI();$("ai-provider-form").scrollIntoView({behavior:"smooth",block:"nearest"});});
 $("ap-cancel").addEventListener("click",()=>{resetAIProviderForm(false);renderAI();});
 $("ap-key-toggle").addEventListener("click",()=>{$("ap-key").type=$("ap-key").type==="password"?"text":"password";$("ap-key-toggle").textContent=$("ap-key").type==="password"?t("show"):t("hide");});
+$("ap-endpoint-toggle").addEventListener("click",()=>{aiEndpointExpanded=true;syncAIEndpointUI();$("ap-url").focus();});
+$("ap-fetch-models").addEventListener("click",fetchAIModels);
 $("ap-model").addEventListener("input",renderAIModelChips);
+$("ap-model-filter").addEventListener("input",renderAIModelChips);
 $("ai-mode-manual").addEventListener("change",syncAITriggerUI);
 $("ai-mode-auto").addEventListener("change",syncAITriggerUI);
 for(const btn of document.querySelectorAll("#ai-lang-group .choice-pill")){

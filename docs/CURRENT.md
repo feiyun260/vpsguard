@@ -62,6 +62,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | POST `/api/v1/alerts/{id}/analyze` | 管理员会话 + `X-VPSGuard-Action: 1` | 对单条告警调用已启用的 AI 渠道生成只读结构化研判建议（持久化于 `StateDir/ai_triage.json`），受单条在途去重与每小时调用上限熔断保护，绝不自动修改告警状态或防火墙，记入 `ALERT_AI_ANALYZED` 审计 |
 | GET `/api/v1/settings/ai` | Cookie 会话或读令牌 Bearer | 返回脱敏后的多渠道 AI 研判配置（绝不回显 API Key 明文）、本小时用量与本机放行白名单前缀 |
 | PUT `/api/v1/settings/ai` | 管理员会话 + `X-VPSGuard-Action: 1` | 更新默认渠道、可选自动研判开关/级别、每小时上限（1–500）与输出语言，持久化于 `StateDir/ai_config.json`（0600），记入永久 `security` 审计 `AI_SETTINGS_UPDATED` |
+| POST `/api/v1/settings/ai/models` | 管理员会话 + `X-VPSGuard-Action: 1` | 按选定协议与接口地址拉取当前渠道可用模型列表（OpenAI 兼容自动探测 `/v1/models` 并返回 `suggested_base_url`，支持 Anthropic `/v1/models`、Gemini `/v1beta/models` 及 Ollama `/api/tags`）；复用公网 HTTPS 拨号级 SSRF 防线、2s 限频、2 MiB 响应上限与同源已存密钥保护（跨源绝不复用密钥） |
 | POST `/api/v1/settings/ai/providers` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增 AI 渠道（OpenAI 兼容 / Anthropic Messages / Google Gemini Header Auth；覆盖 OpenAI / DeepSeek / 通义千问 / 智谱 / OpenRouter / 本地 Ollama 等），复用公网 HTTPS 拨号级 SSRF 防线（本地地址仅当只读配置 `hub.allow_local_ai_urls` 显式放行），记入永久 `security` 审计 |
 | PUT `/api/v1/settings/ai/providers/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 更新 AI 渠道（留空 API Key 自动沿用原值），记入永久 `security` 审计 |
 | DELETE `/api/v1/settings/ai/providers/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 删除 AI 渠道，记入永久 `security` 审计 |

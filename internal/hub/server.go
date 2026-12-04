@@ -89,6 +89,7 @@ type Hub struct {
 	aiCallTimes    []time.Time
 	aiInFlight     map[string]bool
 	aiLastTest     map[string]time.Time
+	aiLastModels   time.Time
 	aiCh           chan []model.Event
 }
 
@@ -174,6 +175,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/alerts/{id}/analyze", h.adminWrite(h.analyzeAlert))
 	mux.HandleFunc("GET /api/v1/settings/ai", h.protected(h.getAISettings))
 	mux.HandleFunc("PUT /api/v1/settings/ai", h.adminWrite(h.updateAISettings))
+	mux.HandleFunc("POST /api/v1/settings/ai/models", h.adminWrite(h.listAIModels))
 	mux.HandleFunc("POST /api/v1/settings/ai/providers", h.adminWrite(h.createAIProvider))
 	mux.HandleFunc("PUT /api/v1/settings/ai/providers/{id}", h.adminWrite(h.updateAIProvider))
 	mux.HandleFunc("DELETE /api/v1/settings/ai/providers/{id}", h.adminWrite(h.deleteAIProvider))

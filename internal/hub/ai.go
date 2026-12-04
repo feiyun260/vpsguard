@@ -27,11 +27,15 @@ import (
 )
 
 const (
-	maxAIProviders   = 16
-	maxAITriageItems = 1024
-	aiRequestTimeout = 30 * time.Second
-	aiTestGap        = 10 * time.Second
-	aiMaxRespBytes   = 256 << 10
+	maxAIProviders    = 16
+	maxAITriageItems  = 1024
+	aiRequestTimeout  = 30 * time.Second
+	aiModelsTimeout   = 15 * time.Second
+	aiTestGap         = 10 * time.Second
+	aiModelsGap       = 2 * time.Second
+	aiMaxRespBytes    = 256 << 10
+	aiModelsMaxBytes  = 2 << 20
+	aiMaxListedModels = 500
 )
 
 type AIProvider struct {
@@ -622,6 +626,278 @@ func (h *Hub) consumeAIBudgetLocked(now time.Time) bool {
 	}
 	h.aiCallTimes = append(h.aiCallTimes, now)
 	return true
+}
+
+func sameOriginURL(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
+
+func (h *Hub) listAIModels(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProviderID string `json:"provider_id"`
+		Protocol   string `json:"protocol"`
+		BaseURL    string `json:"base_url"`
+		APIKey     string `json:"api_key"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	protocol := strings.TrimSpace(req.Protocol)
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	apiKey := strings.TrimSpace(req.APIKey)
+	providerID := strings.TrimSpace(req.ProviderID)
+
+	h.aiMu.Lock()
+	now := time.Now()
+	if !h.aiLastModels.IsZero() && now.Sub(h.aiLastModels) < aiModelsGap {
+		h.aiMu.Unlock()
+		http.Error(w, "model list rate limited; wait 2s", http.StatusTooManyRequests)
+		return
+	}
+	if providerID != "" {
+		for _, p := range h.aiCfg.Providers {
+			if p.ID == providerID {
+				if protocol == "" {
+					protocol = p.Protocol
+				}
+				if baseURL == "" {
+					baseURL = p.BaseURL
+				}
+				// Only reuse stored API key when targeting the same origin to prevent cross-origin key leakage.
+				if apiKey == "" && sameOriginURL(baseURL, p.BaseURL) {
+					apiKey = p.APIKey
+				}
+				break
+			}
+		}
+	}
+	h.aiLastModels = now
+	h.aiMu.Unlock()
+
+	if !validAIProtocol(protocol) {
+		http.Error(w, "unsupported AI protocol", http.StatusBadRequest)
+		return
+	}
+	if len(baseURL) == 0 || len(baseURL) > 512 || strings.ContainsAny(baseURL, "?# \t\r\n") {
+		http.Error(w, "invalid base_url", http.StatusBadRequest)
+		return
+	}
+	if err := notify.ValidateTargetURL(baseURL, h.cfg.Hub.AllowLocalAIURLs); err != nil {
+		http.Error(w, fmt.Sprintf("base_url rejected: %v", err), http.StatusBadRequest)
+		return
+	}
+	if len(apiKey) > 512 || strings.ContainsAny(apiKey, "\r\n") {
+		http.Error(w, "invalid api_key", http.StatusBadRequest)
+		return
+	}
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(aiModelsTimeout + 10*time.Second))
+	ctx, cancel := context.WithTimeout(r.Context(), aiModelsTimeout)
+	defer cancel()
+
+	models, suggestedBase, err := h.fetchAIModels(ctx, protocol, baseURL, apiKey)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		safeErr := sanitizeAudit(redactSecret(err.Error(), apiKey), 220)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "models": []string{}, "error": safeErr})
+		return
+	}
+	resp := map[string]any{"ok": true, "models": models}
+	if suggestedBase != "" && suggestedBase != baseURL {
+		resp["suggested_base_url"] = suggestedBase
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (h *Hub) fetchAIModels(ctx context.Context, protocol, baseURL, apiKey string) ([]string, string, error) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, "", errors.New("invalid base_url")
+	}
+	emptyPath := parsed.Path == "" || parsed.Path == "/"
+
+	type candidate struct {
+		endpoint      string
+		suggestedBase string
+		kind          string // "openai" | "anthropic" | "gemini" | "ollama_tags"
+	}
+	var candidates []candidate
+	switch protocol {
+	case "openai":
+		if emptyPath {
+			candidates = append(candidates,
+				candidate{endpoint: baseURL + "/v1/models", suggestedBase: baseURL + "/v1", kind: "openai"},
+				candidate{endpoint: baseURL + "/models", kind: "openai"},
+				candidate{endpoint: baseURL + "/api/tags", suggestedBase: baseURL + "/v1", kind: "ollama_tags"},
+			)
+		} else {
+			candidates = append(candidates, candidate{endpoint: baseURL + "/models", kind: "openai"})
+		}
+	case "anthropic":
+		if apiKey == "" {
+			return nil, "", errors.New("anthropic provider requires api_key")
+		}
+		if strings.HasSuffix(baseURL, "/v1") {
+			candidates = append(candidates, candidate{endpoint: baseURL + "/models", kind: "anthropic"})
+		} else {
+			candidates = append(candidates,
+				candidate{endpoint: baseURL + "/v1/models", kind: "anthropic"},
+				candidate{endpoint: baseURL + "/models", kind: "anthropic"},
+			)
+		}
+	case "gemini":
+		if apiKey == "" {
+			return nil, "", errors.New("gemini provider requires api_key")
+		}
+		if emptyPath {
+			candidates = append(candidates,
+				candidate{endpoint: baseURL + "/v1beta/models", suggestedBase: baseURL + "/v1beta", kind: "gemini"},
+				candidate{endpoint: baseURL + "/models", kind: "gemini"},
+			)
+		} else {
+			candidates = append(candidates, candidate{endpoint: baseURL + "/models", kind: "gemini"})
+		}
+	default:
+		return nil, "", errors.New("unsupported AI protocol")
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		models, err := h.queryModelListEndpoint(ctx, cand.endpoint, cand.kind, apiKey)
+		if err == nil && len(models) > 0 {
+			return models, cand.suggestedBase, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = errors.New("endpoint returned 0 usable models")
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no models returned by endpoint")
+	}
+	return nil, "", lastErr
+}
+
+func (h *Hub) queryModelListEndpoint(ctx context.Context, endpoint, kind, apiKey string) ([]string, error) {
+	client, err := notify.SafeHTTPClient(endpoint, h.cfg.Hub.AllowLocalAIURLs, aiModelsTimeout)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, errors.New("cannot build models request")
+	}
+	req.Header.Set("Accept", "application/json")
+	switch kind {
+	case "openai":
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	case "anthropic":
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	case "gemini":
+		req.Header.Set("x-goog-api-key", apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, aiModelsMaxBytes))
+	if err != nil {
+		return nil, errors.New("failed reading models response")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, sanitizeAudit(redactSecret(string(body), apiKey), 140))
+	}
+	return parseModelListResponse(body, kind)
+}
+
+func parseModelListResponse(body []byte, kind string) ([]string, error) {
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		m := strings.TrimSpace(raw)
+		m = strings.TrimPrefix(m, "models/")
+		if m != "" && validAIModel(m) && !seen[m] {
+			seen[m] = true
+		}
+	}
+
+	switch kind {
+	case "gemini":
+		var out struct {
+			Models []struct {
+				Name                       string   `json:"name"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, errors.New("invalid Gemini models response")
+		}
+		for _, item := range out.Models {
+			if len(item.SupportedGenerationMethods) > 0 && !slices.Contains(item.SupportedGenerationMethods, "generateContent") {
+				continue
+			}
+			add(item.Name)
+		}
+	case "ollama_tags":
+		var out struct {
+			Models []struct {
+				Name  string `json:"name"`
+				Model string `json:"model"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, errors.New("invalid Ollama tags response")
+		}
+		for _, item := range out.Models {
+			if item.Name != "" {
+				add(item.Name)
+			} else {
+				add(item.Model)
+			}
+		}
+	default:
+		var out struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			Models []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, errors.New("invalid models response payload")
+		}
+		for _, item := range out.Data {
+			add(item.ID)
+		}
+		for _, item := range out.Models {
+			if item.ID != "" {
+				add(item.ID)
+			} else {
+				add(item.Name)
+			}
+		}
+	}
+
+	result := make([]string, 0, len(seen))
+	for m := range seen {
+		result = append(result, m)
+	}
+	sort.Strings(result)
+	if len(result) > aiMaxListedModels {
+		result = result[:aiMaxListedModels]
+	}
+	return result, nil
 }
 
 func (h *Hub) testAIProvider(w http.ResponseWriter, r *http.Request) {
