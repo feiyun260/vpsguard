@@ -48,9 +48,9 @@ type data struct {
 }
 
 type Overview struct {
-	Nodes  []Node        `json:"nodes"`
-	Events []model.Event `json:"events"`
-	Groups []NodeGroup   `json:"groups"`
+	Nodes  []Node          `json:"nodes"`
+	Events []OverviewEvent `json:"events"`
+	Groups []NodeGroup     `json:"groups"`
 }
 
 type Hub struct {
@@ -80,6 +80,8 @@ type Hub struct {
 	groupsMu       sync.Mutex
 	groups         []NodeGroup
 	nodeGroups     map[string]string
+	alertMu        sync.Mutex
+	alertStates    map[string]AlertResolution
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -100,6 +102,7 @@ func Open(cfg config.Config) (*Hub, error) {
 	if h.state.OfflineSent == nil {
 		h.state.OfflineSent = make(map[string]bool)
 	}
+	ensureEventIDs(h.state.Events)
 	h.ipRate = make(map[string]*rateEntry)
 	h.userRate = make(map[string]*rateEntry)
 	h.overviewDedup = make(map[string]time.Time)
@@ -118,6 +121,9 @@ func Open(cfg config.Config) (*Hub, error) {
 		return nil, err
 	}
 	if err := h.loadGroups(); err != nil {
+		return nil, err
+	}
+	if err := h.loadAlertStates(); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -152,6 +158,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings/groups/assign", h.adminWrite(h.assignNodesGroup))
 	mux.HandleFunc("PUT /api/v1/settings/groups/{id}", h.adminWrite(h.updateGroup))
 	mux.HandleFunc("DELETE /api/v1/settings/groups/{id}", h.adminWrite(h.deleteGroup))
+	mux.HandleFunc("PUT /api/v1/alerts/status", h.adminWrite(h.updateAlertsStatus))
 	mux.HandleFunc("POST /api/v1/login", h.login)
 	mux.HandleFunc("POST /api/v1/logout", h.logout)
 	mux.HandleFunc("GET /api/v1/overview", h.overviewAuth)
@@ -311,6 +318,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	for i := range batch.Events {
 		event := &batch.Events[i]
+		event.ID = ""
 		if !config.ValidNode(event.Rule) || len(event.Message) > 2048 || event.At.IsZero() ||
 			(event.TargetIP != "" && !validIP(event.TargetIP)) || (event.Ban != nil && !validBan(*event.Ban)) ||
 			!slices.Contains([]model.Severity{model.P0, model.P1, model.P2}, event.Severity) {
@@ -366,9 +374,27 @@ func (h *Hub) snapshot(now time.Time) Overview {
 	}
 	h.groupsMu.Unlock()
 
+	h.alertMu.Lock()
+	ovEvents := make([]OverviewEvent, len(events))
+	for i, ev := range events {
+		oe := OverviewEvent{Event: ev, Status: AlertOpen}
+		if st, ok := h.alertStates[ev.ID]; ok {
+			oe.Status = st.Status
+			oe.Resolution = st.Resolution
+			oe.Note = st.Note
+			oe.UpdatedBy = st.UpdatedBy
+			if !st.UpdatedAt.IsZero() {
+				ts := st.UpdatedAt
+				oe.UpdatedAt = &ts
+			}
+		}
+		ovEvents[i] = oe
+	}
+	h.alertMu.Unlock()
+
 	slices.SortFunc(nodes, func(a, b Node) int { return compareNodeID(a.NodeID, b.NodeID) })
-	slices.Reverse(events)
-	return Overview{Nodes: nodes, Events: events, Groups: groups}
+	slices.Reverse(ovEvents)
+	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups}
 }
 
 func (h *Hub) readTokenDigest() [sha256.Size]byte {
@@ -430,6 +456,7 @@ func (h *Hub) online(now time.Time, node Node) bool {
 
 func (h *Hub) appendEvents(events []model.Event) {
 	h.state.Events = append(h.state.Events, events...)
+	ensureEventIDs(h.state.Events)
 	if len(h.state.Events) > maxHistory {
 		h.state.Events = slices.Clone(h.state.Events[len(h.state.Events)-maxHistory:])
 	}

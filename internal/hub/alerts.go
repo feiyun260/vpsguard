@@ -1,0 +1,477 @@
+package hub
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"vpsguard/internal/config"
+	"vpsguard/internal/model"
+	"vpsguard/internal/store"
+)
+
+const (
+	maxAlertStates = 1024
+	maxAlertNote   = 256
+)
+
+type AlertStatus string
+
+const (
+	AlertOpen          AlertStatus = "open"
+	AlertInvestigating AlertStatus = "investigating"
+	AlertResolved      AlertStatus = "resolved"
+	AlertIgnored       AlertStatus = "ignored"
+)
+
+type AlertResolution struct {
+	Status     AlertStatus `json:"status"`
+	Resolution string      `json:"resolution,omitempty"`
+	Note       string      `json:"note,omitempty"`
+	UpdatedBy  string      `json:"updated_by,omitempty"`
+	UpdatedAt  time.Time   `json:"updated_at"`
+}
+
+type OverviewEvent struct {
+	model.Event
+	Status     AlertStatus `json:"status"`
+	Resolution string      `json:"resolution,omitempty"`
+	Note       string      `json:"note,omitempty"`
+	UpdatedBy  string      `json:"updated_by,omitempty"`
+	UpdatedAt  *time.Time  `json:"updated_at,omitempty"`
+}
+
+var allowedAlertResolutions = []string{
+	"",
+	"blocked_ip",
+	"verified_safe",
+	"normal_deploy",
+	"false_positive",
+	"other",
+}
+
+func validAlertStatus(s AlertStatus) bool {
+	return s == AlertOpen || s == AlertInvestigating || s == AlertResolved || s == AlertIgnored
+}
+
+func validAlertResolution(code string) bool {
+	return slices.Contains(allowedAlertResolutions, code)
+}
+
+func validAlertNote(note string) bool {
+	if len(note) > maxAlertNote || !utf8.ValidString(note) {
+		return false
+	}
+	for _, r := range note {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	return true
+}
+
+func validEventID(id string) bool {
+	return len(id) >= 4 && len(id) <= 64 && config.ValidNode(id)
+}
+
+func eventSignature(e model.Event) string {
+	return strings.Join([]string{
+		e.At.UTC().Format(time.RFC3339Nano),
+		e.NodeID,
+		e.Rule,
+		string(e.Severity),
+		e.TargetIP,
+		e.Message,
+	}, "\x00")
+}
+
+// ensureEventIDs assigns deterministic, collision-free IDs to any event missing one
+// or carrying a duplicate ID, preserving unique existing IDs across restarts.
+func ensureEventIDs(events []model.Event) {
+	used := make(map[string]bool, len(events))
+	sigSeq := make(map[string]int, len(events))
+	for i := range events {
+		if validEventID(events[i].ID) && !used[events[i].ID] {
+			used[events[i].ID] = true
+			continue
+		}
+		sig := eventSignature(events[i])
+		for {
+			seq := sigSeq[sig]
+			sigSeq[sig] = seq + 1
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", sig, seq)))
+			id := "ev-" + hex.EncodeToString(sum[:8])
+			if !used[id] {
+				events[i].ID = id
+				used[id] = true
+				break
+			}
+		}
+	}
+}
+
+func (h *Hub) loadAlertStates() error {
+	h.alertStates = make(map[string]AlertResolution)
+	p := filepath.Join(h.cfg.StateDir, "alert_states.json")
+	b, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var loaded map[string]AlertResolution
+	if err := json.Unmarshal(b, &loaded); err != nil {
+		return errors.New("invalid stored alert states")
+	}
+	if len(loaded) > maxAlertStates {
+		return errors.New("stored alert states exceed limit")
+	}
+	clean := make(map[string]AlertResolution, len(loaded))
+	for id, st := range loaded {
+		if !validEventID(id) || !validAlertStatus(st.Status) || !validAlertResolution(st.Resolution) || !validAlertNote(st.Note) {
+			return errors.New("invalid stored alert state entry")
+		}
+		clean[id] = st
+	}
+	h.alertStates = clean
+	return nil
+}
+
+func (h *Hub) saveAlertStatesLocked(states map[string]AlertResolution) error {
+	if states == nil {
+		states = map[string]AlertResolution{}
+	}
+	b, err := json.MarshalIndent(states, "", "  ")
+	if err != nil {
+		return err
+	}
+	lock, err := store.Lock(h.cfg.StateDir, "alert_states")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	f, err := os.CreateTemp(h.cfg.StateDir, "alert_states-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	defer os.Remove(tmpPath)
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(b)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if ce := f.Close(); err == nil {
+		err = ce
+	}
+	if err == nil {
+		err = os.Rename(tmpPath, filepath.Join(h.cfg.StateDir, "alert_states.json"))
+	}
+	if err != nil {
+		return err
+	}
+	// Best-effort directory sync after atomic rename; disk file is already committed.
+	if d, derr := os.Open(h.cfg.StateDir); derr == nil {
+		if serr := d.Sync(); serr != nil {
+			logError(fmt.Errorf("sync alert states dir: %w", serr))
+		}
+		_ = d.Close()
+	}
+	return nil
+}
+
+func pruneAlertStates(states map[string]AlertResolution, activeIDs map[string]bool) {
+	if len(states) <= maxAlertStates {
+		return
+	}
+	type pair struct {
+		id string
+		at time.Time
+	}
+	stale := make([]pair, 0)
+	for id, st := range states {
+		if !activeIDs[id] {
+			stale = append(stale, pair{id: id, at: st.UpdatedAt})
+		}
+	}
+	sort.Slice(stale, func(i, j int) bool { return stale[i].at.Before(stale[j].at) })
+	for _, p := range stale {
+		if len(states) <= maxAlertStates {
+			break
+		}
+		delete(states, p.id)
+	}
+	if len(states) > maxAlertStates {
+		all := make([]pair, 0, len(states))
+		for id, st := range states {
+			all = append(all, pair{id: id, at: st.UpdatedAt})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+		for _, p := range all {
+			if len(states) <= maxAlertStates {
+				break
+			}
+			delete(states, p.id)
+		}
+	}
+}
+
+type alertFilterSpec struct {
+	Severities      []model.Severity `json:"severities,omitempty"`
+	CurrentStatuses []AlertStatus    `json:"current_statuses,omitempty"`
+	NodeIDs         []string         `json:"node_ids,omitempty"`
+	Rule            string           `json:"rule,omitempty"`
+	TargetIP        string           `json:"target_ip,omitempty"`
+	Keyword         string           `json:"keyword,omitempty"`
+}
+
+type alertStatusRequest struct {
+	EventIDs   []string         `json:"event_ids,omitempty"`
+	Filter     *alertFilterSpec `json:"filter,omitempty"`
+	Status     AlertStatus      `json:"status"`
+	Resolution string           `json:"resolution,omitempty"`
+	Note       string           `json:"note,omitempty"`
+}
+
+func (h *Hub) updateAlertsStatus(w http.ResponseWriter, r *http.Request) {
+	var req alertStatusRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if !validAlertStatus(req.Status) {
+		http.Error(w, "invalid alert status", http.StatusBadRequest)
+		return
+	}
+	resCode := strings.TrimSpace(req.Resolution)
+	if !validAlertResolution(resCode) {
+		http.Error(w, "invalid alert resolution", http.StatusBadRequest)
+		return
+	}
+	note := strings.TrimSpace(req.Note)
+	if !validAlertNote(note) {
+		http.Error(w, "invalid alert note", http.StatusBadRequest)
+		return
+	}
+	if len(req.EventIDs) == 0 && req.Filter == nil {
+		http.Error(w, "event_ids or filter required", http.StatusBadRequest)
+		return
+	}
+	if len(req.EventIDs) > maxHistory {
+		http.Error(w, "too many event_ids", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.EventIDs) == 0 {
+		f := req.Filter
+		for _, sev := range f.Severities {
+			if sev != model.P0 && sev != model.P1 && sev != model.P2 {
+				http.Error(w, "invalid filter severity", http.StatusBadRequest)
+				return
+			}
+			if sev == model.P0 && (req.Status == AlertResolved || req.Status == AlertIgnored) {
+				http.Error(w, "P0 alerts require explicit selection and resolution", http.StatusBadRequest)
+				return
+			}
+		}
+		for _, st := range f.CurrentStatuses {
+			if !validAlertStatus(st) {
+				http.Error(w, "invalid filter status", http.StatusBadRequest)
+				return
+			}
+		}
+		for _, nid := range f.NodeIDs {
+			if !config.ValidNode(nid) {
+				http.Error(w, "invalid filter node_id", http.StatusBadRequest)
+				return
+			}
+		}
+		if f.Rule != "" && !config.ValidNode(f.Rule) {
+			http.Error(w, "invalid filter rule", http.StatusBadRequest)
+			return
+		}
+		if f.TargetIP != "" && !validIP(f.TargetIP) {
+			http.Error(w, "invalid filter target_ip", http.StatusBadRequest)
+			return
+		}
+	}
+
+	// Snapshot current events and node aliases without holding nested locks.
+	h.mu.Lock()
+	events := append([]model.Event{}, h.state.Events...)
+	aliases := make(map[string]string, len(h.state.Nodes))
+	for id, node := range h.state.Nodes {
+		aliases[id] = node.Alias
+	}
+	h.mu.Unlock()
+
+	eventByID := make(map[string]model.Event, len(events))
+	activeIDs := make(map[string]bool, len(events))
+	for _, ev := range events {
+		eventByID[ev.ID] = ev
+		activeIDs[ev.ID] = true
+	}
+
+	actor := retentionActor(h, r)
+	now := time.Now().UTC()
+
+	// Perform target selection, P0 guard validation, persistence, and memory update under one alertMu lock
+	// so concurrent filter mutations cannot overwrite intermediate status transitions.
+	h.alertMu.Lock()
+	targets := make([]model.Event, 0)
+	skippedP0 := 0
+
+	if len(req.EventIDs) > 0 {
+		seen := make(map[string]bool, len(req.EventIDs))
+		for _, id := range req.EventIDs {
+			if !validEventID(id) {
+				h.alertMu.Unlock()
+				http.Error(w, "invalid event_id", http.StatusBadRequest)
+				return
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if ev, ok := eventByID[id]; ok {
+				targets = append(targets, ev)
+			}
+		}
+		if len(targets) == 0 {
+			h.alertMu.Unlock()
+			http.Error(w, "no matching alerts found", http.StatusNotFound)
+			return
+		}
+	} else {
+		f := req.Filter
+		curStatuses := f.CurrentStatuses
+		if len(curStatuses) == 0 {
+			curStatuses = []AlertStatus{AlertOpen, AlertInvestigating}
+		}
+		kw := strings.ToLower(strings.TrimSpace(f.Keyword))
+
+		for _, ev := range events {
+			if len(f.Severities) > 0 && !slices.Contains(f.Severities, ev.Severity) {
+				continue
+			}
+			curStatus := AlertOpen
+			curNote := ""
+			if st, ok := h.alertStates[ev.ID]; ok {
+				curStatus = st.Status
+				curNote = st.Note
+			}
+			if !slices.Contains(curStatuses, curStatus) {
+				continue
+			}
+			if len(f.NodeIDs) > 0 && !slices.Contains(f.NodeIDs, ev.NodeID) {
+				continue
+			}
+			if f.Rule != "" && ev.Rule != f.Rule {
+				continue
+			}
+			if f.TargetIP != "" && ev.TargetIP != f.TargetIP {
+				continue
+			}
+			if kw != "" {
+				hay := strings.ToLower(strings.Join([]string{ev.Rule, ev.NodeID, aliases[ev.NodeID], ev.TargetIP, ev.Message, curNote}, " "))
+				if !strings.Contains(hay, kw) {
+					continue
+				}
+			}
+			if ev.Severity == model.P0 && (req.Status == AlertResolved || req.Status == AlertIgnored) {
+				skippedP0++
+				continue
+			}
+			targets = append(targets, ev)
+		}
+	}
+
+	hasP0 := false
+	for _, ev := range targets {
+		if ev.Severity == model.P0 {
+			hasP0 = true
+			break
+		}
+	}
+	if hasP0 && (req.Status == AlertResolved || req.Status == AlertIgnored) && resCode == "" && note == "" {
+		h.alertMu.Unlock()
+		http.Error(w, "P0 alerts require a resolution or note", http.StatusBadRequest)
+		return
+	}
+
+	next := maps.Clone(h.alertStates)
+	if next == nil {
+		next = make(map[string]AlertResolution)
+	}
+	for _, ev := range targets {
+		if req.Status == AlertOpen {
+			delete(next, ev.ID)
+		} else {
+			next[ev.ID] = AlertResolution{
+				Status:     req.Status,
+				Resolution: resCode,
+				Note:       note,
+				UpdatedBy:  actor,
+				UpdatedAt:  now,
+			}
+		}
+	}
+	pruneAlertStates(next, activeIDs)
+	if len(targets) > 0 {
+		if err := h.saveAlertStatesLocked(next); err != nil {
+			h.alertMu.Unlock()
+			http.Error(w, "cannot persist alert states", http.StatusInternalServerError)
+			return
+		}
+		h.alertStates = next
+	}
+	h.alertMu.Unlock()
+
+	if len(targets) > 0 {
+		level := "normal"
+		if hasP0 {
+			level = "security"
+		}
+		p0n, p1n, p2n := 0, 0, 0
+		sampleIDs := make([]string, 0, min(5, len(targets)))
+		for _, ev := range targets {
+			if len(sampleIDs) < 5 {
+				sampleIDs = append(sampleIDs, ev.ID)
+			}
+			switch ev.Severity {
+			case model.P0:
+				p0n++
+			case model.P1:
+				p1n++
+			case model.P2:
+				p2n++
+			}
+		}
+		detail := fmt.Sprintf("status=%s count=%d(P0:%d,P1:%d,P2:%d) ids=%s", req.Status, len(targets), p0n, p1n, p2n, strings.Join(sampleIDs, ","))
+		if resCode != "" {
+			detail += " resolution=" + resCode
+		}
+		if note != "" {
+			detail += " note=" + note
+		}
+		h.appendAudit(level, "ALERT_STATUS_UPDATED", actor, clientIP(r, h.cfg.Hub.TrustProxy), "success", detail)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"updated":    len(targets),
+		"skipped_p0": skippedP0,
+	})
+}

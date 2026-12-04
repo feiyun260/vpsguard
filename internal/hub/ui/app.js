@@ -17,15 +17,18 @@ const copy = {
   expired: ["会话已过期，请重新登录。", "Your session expired. Sign in again."], logout: ["退出登录", "Sign out"], logoutError: ["未能退出登录，请重试。", "Could not sign out. Try again."],
   auto: ["自动刷新 · 15 秒", "Auto-refresh · 15 s"], refresh: ["立即刷新", "Refresh now"],
   pending: ["等待首次刷新", "Waiting for first refresh"], updated: ["更新于 {0}", "Updated {0}"], loadError: ["未能获取最新数据，请刷新重试。", "Could not load the latest data. Refresh to try again."],
-  onlineNodes: ["在线节点", "Online nodes"], offlineNodes: ["离线节点", "Offline nodes"], recentAlerts: ["近期告警", "Recent alerts"], activeBans: ["活跃封禁", "Active bans"],
-  reporting: ["心跳正常", "Reporting on time"], missing: ["心跳超时", "Heartbeat overdue"], notExpired: ["已上报且未到期", "Reported and not expired"], p0: ["{0} 条 P0 告警", "P0 alerts: {0}"],
+  onlineNodes: ["在线节点", "Online nodes"], offlineNodes: ["离线节点", "Offline nodes"], pendingAlerts: ["待处理告警", "Pending alerts"], activeBans: ["活跃封禁", "Active bans"],
+  reporting: ["心跳正常", "Reporting on time"], missing: ["心跳超时", "Heartbeat overdue"], notExpired: ["已上报且未到期", "Reported and not expired"],
+  handledCount: ["已处置 {0}", "{0} handled"], allClear: ["全部已清零", "All clear"],
   sections: ["看板分区", "Dashboard sections"], nodes: ["总览与节点", "Overview & nodes"], nodeList: ["节点列表", "Node list"], alerts: ["告警记录", "Alert history"], audit: ["操作审计", "Audit log"], retention: ["日志清理策略", "Log retention"],
-  latest: ["最新 5 条告警", "Latest 5 alerts"], allAlerts: ["查看全部告警", "View all alerts"], all: ["全部", "All"], keyword: ["关键词", "Keyword"], search: ["规则、节点、IP 或详情", "Rule, node, IP, or details"],
+  latestPending: ["最新待处理告警", "Latest pending alerts"], allAlerts: ["查看全部告警", "View all alerts"], viewHandled: ["查看已处置记录", "View handled alerts"],
+  all: ["全部", "All"], keyword: ["关键词", "Keyword"], search: ["规则、节点、IP、详情或备注", "Rule, node, IP, details, or note"],
   time: ["时间", "Time"], severity: ["级别", "Severity"], rule: ["规则", "Rule"], node: ["节点", "Node"], group: ["分组", "Group"], source: ["来源 IP", "Source IP"], details: ["详情", "Details"],
   status: ["状态", "Status"], heartbeat: ["最近心跳", "Last heartbeat"], online: ["在线", "Online"], offline: ["离线", "Offline"],
   ip: ["IP 地址", "IP address"], reason: ["原因", "Reason"], backend: ["防火墙后端", "Firewall backend"], expires: ["到期时间", "Expires"],
   noNodes: ["还没有节点上报。", "No nodes have reported yet."], noNodesInGroup: ["当前分组下还没有节点。", "No nodes in this group yet."],
-  noAlerts: ["还没有告警记录。", "No alerts have been received."], noMatches: ["没有符合筛选条件的告警。", "No alerts match these filters."], noBans: ["当前没有未到期的封禁。", "There are no unexpired bans in the latest reports."],
+  noAlerts: ["还没有告警记录。", "No alerts have been received."], noPendingAlerts: ["当前没有待处理告警。", "No pending alerts right now."],
+  noMatches: ["没有符合筛选条件的告警。", "No alerts match these filters."], noBans: ["当前没有未到期的封禁。", "There are no unexpired bans in the latest reports."],
   nodeGroups: ["节点分组", "Node groups"], groupFilter: ["节点分组", "Groups"], manageGroups: ["管理分组", "Manage groups"], close: ["收起", "Close"],
   groupManagerHint: ["创建分组后，可在下方节点列表中单台修改或勾选批量归组；切换顶部分组会联动 KPI、告警与封禁视图。", "Create groups here, then assign nodes individually or in bulk below. Switching a group filters KPIs, alerts, and active bans together."],
   newGroupName: ["新分组名称", "New group name"], groupNamePh: ["例如：核心业务 / 生产集群 / 测试环境", "e.g. Core API / Production / Staging"], createGroup: ["新建分组", "Create group"],
@@ -41,6 +44,33 @@ const copy = {
   selectedNodes: ["已选 {0} 台", "{0} selected"], moveToGroup: ["归入分组", "Move to group"], applyGroup: ["应用归组", "Assign"], cancelSelect: ["取消选择", "Clear"],
   selectAllNodes: ["全选当前节点", "Select all visible nodes"], selectNode: ["选择节点 {0}", "Select node {0}"], assignNodeGroup: ["设置节点 {0} 的分组", "Set group for node {0}"],
   scopeLabel: ["分组：{0}", "Group: {0}"],
+  sevBreakdown: ["分级处置概览", "Severity breakdown"], alertStatusFilter: ["处置状态筛选", "Alert status filter"],
+  sevP0Title: ["高危入侵", "Critical intrusion"], sevP1Title: ["扫描爆破", "Scan & brute force"], sevP2Title: ["常规变更", "Routine change"],
+  pendingUnit: ["待处理", "pending"],
+  sevMetaStats: ["处理中 {0} · 已处理 {1} · 忽略 {2}", "{0} active · {1} resolved · {2} ignored"],
+  confirmAllP2Btn: ["一键确认全部 P2 ({0})", "Confirm all P2 ({0})"],
+  confirmAllP2Prompt: ["确定将当前视图下 {0} 条待处理 P2 告警全部标为「已处理（正常发版变更）」吗？", "Mark all {0} pending P2 alert(s) in this view as resolved (normal deployment)?"],
+  stPending: ["待处理", "Pending"], stOpen: ["未处理", "Open"], stInvestigating: ["处理中", "Investigating"], stResolved: ["已处理", "Resolved"], stIgnored: ["误报忽略", "Ignored"],
+  colDisposition: ["处置状态", "Disposition"],
+  btnHandle: ["处置", "Resolve"], markInvestigating: ["处理中", "Investigating"], markResolved: ["标已处理", "Resolve"], markIgnored: ["误报忽略", "Ignore"], reopenAlert: ["重新打开", "Reopen"], editNote: ["改备注", "Edit note"],
+  resolveFilteredBtn: ["将当前筛选的 {0} 条 P1/P2 标为已处理", "Resolve {0} filtered P1/P2 alert(s)"],
+  resolveFilteredConfirm: ["确定将当前筛选结果中的 {0} 条待处理 P1/P2 告警标为「已处理」吗？（P0 高危告警会自动跳过，需单独确认）", "Mark {0} filtered pending P1/P2 alert(s) as resolved? (P0 alerts are skipped and require explicit resolution.)"],
+  selectedAlerts: ["已选 {0} 条", "{0} selected"], selectedAlertsP0: ["已选 {0} 条（含 {1} 条 P0）", "{0} selected ({1} P0)"],
+  selectAllAlerts: ["全选当前告警", "Select all visible alerts"], selectAlert: ["选择告警 {0}", "Select alert {0}"],
+  resolveDialogTitle: ["处置告警", "Resolve alerts"],
+  resolveSingleSummary: ["{0} · {1} · 节点 {2}{3}", "{0} · {1} · Node {2}{3}"],
+  resolveBatchSummary: ["共 {0} 条告警（其中 P0 高危 {1} 条）", "{0} alert(s) selected ({1} critical P0)"],
+  p0ResolveHint: ["高危 P0 告警需选择一项处置结论或填写备注；处置记录将写入永久安全审计，底层取证日志不受影响。", "Critical P0 alerts require a resolution tag or note. This action is recorded in permanent security audit logs without altering forensic logs."],
+  targetStatus: ["处置状态", "Target status"], quickResolution: ["快捷结论", "Quick resolution"],
+  resBlockedIp: ["已封禁来源 IP", "Source IP blocked"], resVerifiedSafe: ["已核查无入侵", "Verified safe"],
+  resNormalDeploy: ["正常发版变更", "Normal deployment"], resFalsePositive: ["扫描噪点/误报", "Noise / false positive"], resOther: ["其他（见备注）", "Other (see note)"],
+  resolveNoteLabel: ["处置备注（可选，最多 256 字节）", "Resolution note (optional, max 256 bytes)"],
+  resolveNotePh: ["补充排查结论、处置单号或放行原因…", "Add investigation summary or context…"],
+  saveResolution: ["保存处置结果", "Save resolution"],
+  p0NeedReason: ["处置高危 P0 告警时，请至少选择一个快捷结论或填写备注。", "Select a quick resolution or enter a note for P0 alerts."],
+  alertUpdatedOk: ["已更新 {0} 条告警状态为「{1}」。", "Updated {0} alert(s) to \"{1}\"."],
+  alertUpdatedSkipP0: ["已处理 {0} 条 P1/P2 告警（自动跳过 {1} 条 P0 高危告警，请单独确认）。", "Updated {0} P1/P2 alert(s) (skipped {1} P0 alert(s) for explicit review)."],
+  alertUpdateErr: ["更新告警状态失败：{0}", "Could not update alert status: {0}"],
   auditLevel: ["审计级别", "Audit level"], securityForever: ["安全高危（永久保留）", "High-risk security (kept indefinitely)"], normalActions: ["普通操作", "Normal operations"], security: ["安全高危", "High risk"], normal: ["普通", "Normal"],
   action: ["操作", "Action"], actor: ["操作者", "Actor"], result: ["结果", "Result"], success: ["成功", "Success"], failure: ["失败", "Failed"], rateLimited: ["已锁定", "Locked"],
   noAudit: ["没有符合条件的审计记录。", "No audit entries for this level."], auditScope: ["最多显示 200 条未归档的审计记录。", "Shows up to 200 unarchived audit entries."],
@@ -96,7 +126,10 @@ const copy = {
   loading: ["正在加载…", "Loading…"], unavailable: ["数据暂不可用。", "Data unavailable."],
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
-const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
+const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
+const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
+const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
+const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
 
 function preference(key, allowed, fallback) {
   try { const value = localStorage.getItem(key); if (allowed.includes(value)) return value; } catch { /* storage disabled */ }
@@ -120,7 +153,8 @@ const api = {
   overview:"/api/v1/overview", audit:"/api/v1/audit",
   retention:"/api/v1/settings/retention", cleanup:"/api/v1/settings/retention/cleanup",
   notifications:"/api/v1/settings/notifications",
-  groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign"
+  groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign",
+  alertStatus:"/api/v1/alerts/status"
 };
 async function request(path,{method="GET",body,signal}={}) {
   const headers={}; if(method!=="GET")headers["X-VPSGuard-Action"]="1"; if(body!==undefined)headers["Content-Type"]="application/json";
@@ -132,7 +166,10 @@ async function request(path,{method="GET",body,signal}={}) {
 let session, overview, audit, retention, notificationsData, updated, refreshRequest, panelRequest;
 let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null;
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
+let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
+let resolveModalState=null; // { eventIds, hasP0, targetStatus, resolution, events }
 const selectedNodeIDs = new Set();
+const selectedAlertIDs = new Set();
 const notices = new Map();
 
 function renderNotice(id){const el=$(id),state=notices.get(id);if(!el)return;el.hidden=!state;el.textContent=state?t(state.key,...state.args.map(a=>typeof a==="function"?a():a)):"";if(state)el.className=`notice ${state.tone}`;}
@@ -145,6 +182,10 @@ function named(names,code){return names.has(code)?stacked(names.get(code)[locale
 function table(id,heading,columns,rows,empty){const root=$(id),scroll=element("div",undefined,"table-scroll");scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label",t(heading));const grid=element("table"),header=grid.createTHead().insertRow();for(const column of columns){const th=element("th",t(column));th.scope="col";header.append(th);}const body=grid.createTBody();if(!rows.length){const cell=body.insertRow().insertCell();cell.colSpan=columns.length;cell.className="empty";cell.textContent=t(empty);}for(const row of rows){const tr=body.insertRow();for(const item of row)tr.insertCell().append(item instanceof Node?item:item||"—");}scroll.append(grid);const old=root.firstElementChild,position=old?.scrollLeft??0,focused=document.activeElement===old;root.replaceChildren(scroll);scroll.scrollLeft=position;if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});}
 function nodeText(node){return node.alias||node.node_id;}
 function canWriteAdmin(){return !(session?.password_login_enabled&&session?.auth_method!=="password");}
+function alertStatusOf(ev){return ev.status||"open";}
+function isPendingAlert(ev){const st=alertStatusOf(ev);return st==="open"||st==="investigating";}
+function ruleLabel(code){return rules.has(code)?rules.get(code)[localeIndex()]:code;}
+function resolutionLabel(code){return code&&resolutionCopyKey[code]?t(resolutionCopyKey[code]):"";}
 
 /* Group helpers */
 function nodeGroupKey(node){
@@ -160,10 +201,8 @@ function collectGroupFilters(nodes, managedGroups){
     if(!n.online)offline.set(key,(offline.get(key)??0)+1);
   }
   const items=[{key:"__all__",label:t("all"),count:nodes.length,offline:nodes.filter(n=>!n.online).length}];
-  const seenManaged=new Set();
   for(const g of managedGroups){
     const key=`id:${g.id}`;
-    seenManaged.add(key);
     items.push({key,label:g.name,count:counts.get(key)??0,offline:offline.get(key)??0,managed:true,id:g.id});
   }
   const extraNames=Array.from(new Set(nodes.filter(n=>!n.group_id&&n.group).map(n=>n.group))).sort((a,b)=>a.localeCompare(b,lang));
@@ -208,6 +247,7 @@ function renderGroupBar(nodes, managedGroups){
       if(selectedGroup===item.key)return;
       selectedGroup=item.key;
       selectedNodeIDs.clear();
+      selectedAlertIDs.clear();
       renderOverview();
     });
     return btn;
@@ -266,8 +306,7 @@ function populateGroupSelect(select, managedGroups, currentNode){
   const opts=[new Option(t("ungrouped"),"")];
   for(const g of managedGroups)opts.push(new Option(g.name,g.id));
   if(currentNode&&!currentNode.group_id&&currentNode.group){
-    const o=new Option(t("agentReported",currentNode.group),`__agent__:${currentNode.group}`);
-    opts.push(o);
+    opts.push(new Option(t("agentReported",currentNode.group),`__agent__:${currentNode.group}`));
   }
   select.replaceChildren(...opts);
   if(currentNode){
@@ -291,7 +330,6 @@ function renderBatchBar(visibleNodes, managedGroups){
 
 function renderNodesTable(visibleNodes, managedGroups, bansByNode, emptyKey){
   const root=$("nodes-table");
-  // Avoid interrupting an open inline select dropdown during 15s auto-refresh.
   if(document.activeElement&&root.contains(document.activeElement)&&document.activeElement.tagName==="SELECT")return;
   const writable=canWriteAdmin();
   const scroll=element("div",undefined,"table-scroll");
@@ -370,21 +408,101 @@ function renderNodesTable(visibleNodes, managedGroups, bansByNode, emptyKey){
   if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});
 }
 
-function renderPreviewFeed(events, byID, emptyKey){
+/* Alert resolution helpers & modal */
+function openResolveDialog(targetEvents, defaultStatus="resolved"){
+  if(!targetEvents.length)return;
+  const hasP0=targetEvents.some(e=>e.severity==="P0");
+  const single=targetEvents.length===1?targetEvents[0]:null;
+  resolveModalState={
+    eventIds: targetEvents.map(e=>e.id),
+    hasP0,
+    targetStatus: defaultStatus,
+    resolution: single?.resolution||"",
+    events: targetEvents,
+  };
+  const byID=new Map((overview?.nodes??[]).map(n=>[n.node_id,n]));
+  if(single){
+    const n=byID.get(single.node_id);
+    $("rd-summary").textContent=t("resolveSingleSummary",single.severity,ruleLabel(single.rule),n?nodeText(n):single.node_id,single.target_ip?` · ${single.target_ip}`:"");
+  }else{
+    const p0n=targetEvents.filter(e=>e.severity==="P0").length;
+    $("rd-summary").textContent=t("resolveBatchSummary",number(targetEvents.length),number(p0n));
+  }
+  $("rd-p0-hint").hidden=!hasP0;
+  $("rd-error").hidden=true;
+  $("rd-note").value=single?.note||"";
+  syncResolveDialogPills();
+  const dlg=$("resolve-dialog");
+  if(!dlg.open)dlg.showModal();
+}
+
+function syncResolveDialogPills(){
+  if(!resolveModalState)return;
+  for(const btn of document.querySelectorAll("#rd-status-group .choice-pill")){
+    btn.setAttribute("aria-pressed",String(btn.dataset.status===resolveModalState.targetStatus));
+  }
+  for(const btn of document.querySelectorAll("#rd-res-group .choice-pill")){
+    btn.setAttribute("aria-pressed",String(btn.dataset.res===resolveModalState.resolution));
+  }
+}
+
+async function submitAlertStatus(payload, triggerBtn, feedbackNoticeId="alerts-message"){
+  if(writing)return false;
+  writing=true;
+  if(triggerBtn)triggerBtn.disabled=true;
+  notice(feedbackNoticeId);
+  try{
+    const res=await request(api.alertStatus,{method:"PUT",body:payload});
+    selectedAlertIDs.clear();
+    await refreshOverview();
+    const updatedN=res?.updated??0, skippedP0=res?.skipped_p0??0;
+    if(skippedP0>0){
+      notice(feedbackNoticeId,"alertUpdatedSkipP0","info",number(updatedN),number(skippedP0));
+    }else if(updatedN>0){
+      const label=t(statusCopyKey[payload.status]??"stResolved");
+      notice(feedbackNoticeId,"alertUpdatedOk","ok",number(updatedN),label);
+    }
+    return true;
+  }catch(e){
+    notice(feedbackNoticeId,"alertUpdateErr","danger",e.detail||e.message);
+    return false;
+  }finally{
+    writing=false;
+    if(triggerBtn)triggerBtn.disabled=false;
+  }
+}
+
+function renderPreviewFeed(pendingEvents, totalHandled, byID, emptyKey){
   const root=$("preview-feed");
-  if(!events.length){
-    root.replaceChildren(element("div",t(emptyKey),"empty"));
+  const badge=$("preview-pending-badge");
+  badge.hidden=!overview;
+  badge.textContent=number(pendingEvents.length);
+  const top5=pendingEvents.slice(0,5);
+  if(!top5.length){
+    if(overview&&totalHandled>0){
+      const wrap=element("div",undefined,"empty-action");
+      wrap.append(element("span",t("noPendingAlerts")));
+      const btn=element("button",t("viewHandled"));btn.type="button";
+      btn.addEventListener("click",()=>{alertStatusFilter="resolved";$("tab-alerts").click();});
+      wrap.append(btn);
+      root.replaceChildren(wrap);
+    }else{
+      root.replaceChildren(element("div",t(emptyKey),"empty"));
+    }
     return;
   }
+  const writable=canWriteAdmin();
   const list=element("div",undefined,"alert-feed");
-  for(const e of events){
+  for(const e of top5){
+    const st=alertStatusOf(e);
     const card=element("article",undefined,"alert-item");
     const head=element("div",undefined,"alert-item-head");
     const left=element("div",undefined,"alert-item-left");
     left.append(
       pill(e.severity,{P0:"danger",P1:"warn",P2:"info"}[e.severity]??"neutral"),
-      element("span",rules.has(e.rule)?rules.get(e.rule)[localeIndex()]:e.rule,"alert-item-rule")
+      element("span",ruleLabel(e.rule),"alert-item-rule")
     );
+    if(st==="investigating")left.append(pill(t("stInvestigating"),"info"));
     head.append(left,timestamp(e.at,true));
     const meta=element("div",undefined,"alert-item-meta");
     const n=byID.get(e.node_id);
@@ -393,9 +511,271 @@ function renderPreviewFeed(events, byID, emptyKey){
     if(e.target_ip)meta.append(mono(e.target_ip));
     card.append(head,meta);
     if(e.message)card.append(element("div",e.message,"alert-item-msg"));
+    if(writable&&e.id){
+      const ops=element("div",undefined,"alert-item-actions");
+      if(e.severity==="P0"){
+        const bRes=element("button",t("btnHandle"),"primary");bRes.type="button";
+        bRes.addEventListener("click",()=>openResolveDialog([e],"resolved"));
+        ops.append(bRes);
+        if(st!=="investigating"){
+          const bInv=element("button",t("markInvestigating"));bInv.type="button";
+          bInv.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"investigating"},bInv,"dashboard-message"));
+          ops.append(bInv);
+        }
+      }else{
+        const bDone=element("button",t("markResolved"));bDone.type="button";
+        bDone.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"resolved",resolution:e.severity==="P2"?"normal_deploy":""},bDone,"dashboard-message"));
+        const bIgn=element("button",t("markIgnored"));bIgn.type="button";
+        bIgn.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"ignored",resolution:"false_positive"},bIgn,"dashboard-message"));
+        ops.append(bDone,bIgn);
+        if(st!=="investigating"){
+          const bInv=element("button",t("markInvestigating"));bInv.type="button";
+          bInv.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"investigating"},bInv,"dashboard-message"));
+          ops.append(bInv);
+        }
+      }
+      card.append(ops);
+    }
     list.append(card);
   }
   root.replaceChildren(list);
+}
+
+function renderAlertsSeveritySummary(scopedEvents, scopedNodes){
+  const root=$("sev-summary");
+  const curSev=$("severity").value;
+  const writable=canWriteAdmin();
+  const defs=[
+    {sev:"P0",tone:"danger",titleKey:"sevP0Title"},
+    {sev:"P1",tone:"warn",titleKey:"sevP1Title"},
+    {sev:"P2",tone:"info",titleKey:"sevP2Title"},
+  ];
+  const cards=defs.map(({sev,tone,titleKey})=>{
+    const ofSev=scopedEvents.filter(e=>e.severity===sev);
+    const pendingN=ofSev.filter(isPendingAlert).length;
+    const invN=ofSev.filter(e=>alertStatusOf(e)==="investigating").length;
+    const resN=ofSev.filter(e=>alertStatusOf(e)==="resolved").length;
+    const ignN=ofSev.filter(e=>alertStatusOf(e)==="ignored").length;
+
+    const card=element("div",undefined,"sev-card");
+    card.dataset.active=String(curSev===sev);
+    card.tabIndex=0;card.setAttribute("role","button");
+    const toggleSev=()=>{
+      $("severity").value=curSev===sev?"":sev;
+      selectedAlertIDs.clear();
+      renderOverview();
+    };
+    card.addEventListener("click",toggleSev);
+    card.addEventListener("keydown",ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();toggleSev();}});
+
+    const head=element("div",undefined,"sev-card-head");
+    const title=element("div",undefined,"sev-card-title");
+    title.append(pill(sev,tone),element("span",t(titleKey)));
+    head.append(title);
+    if(sev==="P2"&&writable&&pendingN>0){
+      const btn=element("button",t("confirmAllP2Btn",number(pendingN)),"sev-quick-btn");
+      btn.type="button";
+      btn.addEventListener("click",ev=>{
+        ev.stopPropagation();
+        if(!window.confirm(t("confirmAllP2Prompt",number(pendingN))))return;
+        const filter={severities:["P2"],current_statuses:["open","investigating"]};
+        if(selectedGroup!=="__all__")filter.node_ids=scopedNodes.map(n=>n.node_id);
+        submitAlertStatus({filter,status:"resolved",resolution:"normal_deploy"},btn,"alerts-message");
+      });
+      head.append(btn);
+    }
+
+    const body=element("div",undefined,"sev-card-body");
+    const pendingWrap=element("span",undefined,"sev-card-pending");
+    pendingWrap.append(element("strong",number(pendingN)),element("span",t("pendingUnit"),"muted"));
+    const meta=element("span",t("sevMetaStats",number(invN),number(resN),number(ignN)),"sev-card-meta");
+    body.append(pendingWrap,meta);
+    card.append(head,body);
+    return card;
+  });
+  root.replaceChildren(...cards);
+}
+
+function renderAlertsStatusBar(scopedEvents, filteredEvents, scopedNodes){
+  const counts={
+    pending: scopedEvents.filter(isPendingAlert).length,
+    investigating: scopedEvents.filter(e=>alertStatusOf(e)==="investigating").length,
+    resolved: scopedEvents.filter(e=>alertStatusOf(e)==="resolved").length,
+    ignored: scopedEvents.filter(e=>alertStatusOf(e)==="ignored").length,
+    all: scopedEvents.length,
+  };
+  const defs=[
+    ["pending","stPending"],
+    ["investigating","stInvestigating"],
+    ["resolved","stResolved"],
+    ["ignored","stIgnored"],
+    ["all","all"],
+  ];
+  const pillsWrap=$("alert-status-pills");
+  pillsWrap.replaceChildren(...defs.map(([key,labelKey])=>{
+    const btn=element("button",undefined,"group-pill");
+    btn.type="button";
+    btn.setAttribute("aria-pressed",String(alertStatusFilter===key));
+    btn.append(element("span",t(labelKey)),element("span",number(counts[key]),"group-pill-count"));
+    btn.addEventListener("click",()=>{
+      if(alertStatusFilter===key)return;
+      alertStatusFilter=key;
+      selectedAlertIDs.clear();
+      renderOverview();
+    });
+    return btn;
+  }));
+
+  const resolveBtn=$("resolve-filtered-btn");
+  const writable=canWriteAdmin();
+  const resolvableP12=filteredEvents.filter(e=>isPendingAlert(e)&&e.severity!=="P0");
+  if(writable&&(alertStatusFilter==="pending"||alertStatusFilter==="investigating")&&resolvableP12.length>0){
+    resolveBtn.hidden=false;
+    resolveBtn.textContent=t("resolveFilteredBtn",number(resolvableP12.length));
+    resolveBtn.onclick=()=>{
+      if(!window.confirm(t("resolveFilteredConfirm",number(resolvableP12.length))))return;
+      submitAlertStatus({event_ids:resolvableP12.map(e=>e.id),status:"resolved"},resolveBtn,"alerts-message");
+    };
+  }else{
+    resolveBtn.hidden=true;
+    resolveBtn.onclick=null;
+  }
+}
+
+function renderAlertBatchBar(visibleEvents){
+  const bar=$("alert-batch-bar"), writable=canWriteAdmin();
+  const visibleMap=new Map(visibleEvents.filter(e=>e.id).map(e=>[e.id,e]));
+  for(const id of [...selectedAlertIDs]){if(!visibleMap.has(id))selectedAlertIDs.delete(id);}
+  if(!writable||selectedAlertIDs.size===0){bar.hidden=true;return;}
+  bar.hidden=false;
+  const chosen=[...selectedAlertIDs].map(id=>visibleMap.get(id)).filter(Boolean);
+  const p0n=chosen.filter(e=>e.severity==="P0").length;
+  const hasClosed=chosen.some(e=>!isPendingAlert(e));
+  $("alert-batch-count").textContent=p0n>0?t("selectedAlertsP0",number(chosen.length),number(p0n)):t("selectedAlerts",number(chosen.length));
+  $("ab-reopen").hidden=!hasClosed;
+}
+
+function renderAlertsTable(visibleEvents, byID, emptyKey){
+  const root=$("alerts-table");
+  const writable=canWriteAdmin();
+  const scroll=element("div",undefined,"table-scroll");
+  scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label",t("alerts"));
+  const grid=element("table");
+  const header=grid.createTHead().insertRow();
+  if(writable){
+    const thCheck=element("th",undefined,"col-check");thCheck.scope="col";
+    const allBox=element("input");allBox.type="checkbox";allBox.setAttribute("aria-label",t("selectAllAlerts"));
+    const selectable=visibleEvents.filter(e=>e.id);
+    const allSelected=selectable.length>0&&selectable.every(e=>selectedAlertIDs.has(e.id));
+    allBox.checked=allSelected;
+    allBox.indeterminate=!allSelected&&selectable.some(e=>selectedAlertIDs.has(e.id));
+    allBox.disabled=selectable.length===0;
+    allBox.addEventListener("change",()=>{
+      if(allBox.checked)selectable.forEach(e=>selectedAlertIDs.add(e.id));
+      else selectable.forEach(e=>selectedAlertIDs.delete(e.id));
+      renderOverview();
+    });
+    thCheck.append(allBox);
+    header.append(thCheck);
+  }
+  const cols=["time","severity","rule","node","source","details","colDisposition"];
+  if(writable)cols.push("colOps");
+  for(const col of cols){
+    const th=element("th",t(col));th.scope="col";header.append(th);
+  }
+  const body=grid.createTBody();
+  if(!visibleEvents.length){
+    const cell=body.insertRow().insertCell();
+    cell.colSpan=cols.length+(writable?1:0);
+    cell.className="empty";
+    cell.textContent=t(emptyKey);
+  }
+  for(const e of visibleEvents){
+    const st=alertStatusOf(e);
+    const tr=body.insertRow();
+    if(writable){
+      const tdCheck=tr.insertCell();tdCheck.className="col-check";
+      const box=element("input");box.type="checkbox";box.disabled=!e.id;box.checked=Boolean(e.id&&selectedAlertIDs.has(e.id));
+      box.setAttribute("aria-label",t("selectAlert",ruleLabel(e.rule)));
+      box.addEventListener("change",()=>{
+        if(box.checked)selectedAlertIDs.add(e.id);
+        else selectedAlertIDs.delete(e.id);
+        renderAlertBatchBar(visibleEvents);
+        const hdrBox=grid.querySelector("thead input[type='checkbox']");
+        if(hdrBox){
+          const selectable=visibleEvents.filter(x=>x.id);
+          const allSel=selectable.length>0&&selectable.every(x=>selectedAlertIDs.has(x.id));
+          hdrBox.checked=allSel;
+          hdrBox.indeterminate=!allSel&&selectable.some(x=>selectedAlertIDs.has(x.id));
+        }
+      });
+      tdCheck.append(box);
+    }
+    tr.insertCell().append(timestamp(e.at));
+    tr.insertCell().append(pill(e.severity,{P0:"danger",P1:"warn",P2:"info"}[e.severity]??"neutral"));
+    tr.insertCell().append(named(rules,e.rule));
+    const n=byID.get(e.node_id);
+    const tdNode=tr.insertCell();tdNode.className="col-node";
+    tdNode.append(n?stacked(nodeText(n),n.group||""):mono(e.node_id));
+    tr.insertCell().append(mono(e.target_ip));
+    tr.insertCell().append(e.message||"—");
+
+    const disp=element("div",undefined,"status-cell");
+    const dispHead=element("div",undefined,"status-cell-head");
+    dispHead.append(pill(t(statusCopyKey[st]??"stOpen"),statusTone[st]??"neutral"));
+    const resText=resolutionLabel(e.resolution);
+    if(resText)dispHead.append(pill(resText,"neutral"));
+    disp.append(dispHead);
+    if(e.note)disp.append(element("span",e.note,"status-note"));
+    if(e.updated_by||e.updated_at){
+      const parts=[];
+      if(e.updated_by)parts.push(e.updated_by);
+      if(e.updated_at)parts.push(relative(e.updated_at));
+      disp.append(element("span",parts.join(" · "),"sub"));
+    }
+    tr.insertCell().append(disp);
+
+    if(writable){
+      const ops=element("div",undefined,"row-actions");
+      if(e.id){
+        if(isPendingAlert(e)){
+          if(e.severity==="P0"){
+            const bHandle=element("button",t("btnHandle"),"primary");bHandle.type="button";
+            bHandle.addEventListener("click",()=>openResolveDialog([e],"resolved"));
+            ops.append(bHandle);
+            if(st!=="investigating"){
+              const bInv=element("button",t("markInvestigating"));bInv.type="button";
+              bInv.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"investigating"},bInv));
+              ops.append(bInv);
+            }
+          }else{
+            const bRes=element("button",t("markResolved"));bRes.type="button";
+            bRes.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"resolved",resolution:e.severity==="P2"?"normal_deploy":""},bRes));
+            const bIgn=element("button",t("markIgnored"));bIgn.type="button";
+            bIgn.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"ignored",resolution:"false_positive"},bIgn));
+            const bNote=element("button",t("btnHandle"));bNote.type="button";
+            bNote.addEventListener("click",()=>openResolveDialog([e],"resolved"));
+            ops.append(bRes,bIgn,bNote);
+          }
+        }else{
+          const bReopen=element("button",t("reopenAlert"));bReopen.type="button";
+          bReopen.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"open"},bReopen));
+          const bEdit=element("button",t("editNote"));bEdit.type="button";
+          bEdit.addEventListener("click",()=>openResolveDialog([e],st));
+          ops.append(bReopen,bEdit);
+        }
+      }else{
+        ops.append(mono("—"));
+      }
+      const tdOps=tr.insertCell();tdOps.className="col-ops";
+      tdOps.append(ops);
+    }
+  }
+  scroll.append(grid);
+  const old=root.firstElementChild,position=old?.scrollLeft??0,focused=document.activeElement===old;
+  root.replaceChildren(scroll);
+  scroll.scrollLeft=position;
+  if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});
 }
 
 function renderOverview(){
@@ -410,9 +790,33 @@ function renderOverview(){
   const online=scoped.nodes.filter(n=>n.online).length;
   const bans=scoped.nodes.flatMap(n=>(bansByNode.get(n.node_id)??[]).map(ban=>({node:n,ban})));
 
-  for(const [id,count] of Object.entries({online,offline:scoped.nodes.length-online,alert:scoped.events.length,ban:bans.length}))
+  const pendingEvents=scoped.events.filter(isPendingAlert);
+  const handledCount=scoped.events.length-pendingEvents.length;
+  const p0Pending=pendingEvents.filter(e=>e.severity==="P0").length;
+  const p1Pending=pendingEvents.filter(e=>e.severity==="P1").length;
+  const p2Pending=pendingEvents.filter(e=>e.severity==="P2").length;
+
+  for(const [id,count] of Object.entries({online,offline:scoped.nodes.length-online,alert:pendingEvents.length,ban:bans.length}))
     $(`${id}-count`).textContent=overview?number(count):"—";
-  $("p0-count").textContent=overview?t("p0",number(scoped.events.filter(e=>e.severity==="P0").length)):"—";
+  $("kpi-alerts").classList.toggle("clear",Boolean(overview&&pendingEvents.length===0));
+
+  const bd=$("alert-breakdown");
+  if(!overview){
+    bd.textContent="—";
+  }else if(pendingEvents.length===0){
+    const wrap=element("span",undefined,"kpi-breakdown");
+    wrap.append(element("span",t("allClear"),"kpi-chip"),element("span",t("handledCount",number(handledCount)),"kpi-chip done"));
+    bd.replaceChildren(wrap);
+  }else{
+    const wrap=element("span",undefined,"kpi-breakdown");
+    wrap.append(
+      element("span",`P0 ${number(p0Pending)}`,p0Pending>0?"kpi-chip p0":"kpi-chip done"),
+      element("span",`P1 ${number(p1Pending)}`,p1Pending>0?"kpi-chip p1":"kpi-chip done"),
+      element("span",`P2 ${number(p2Pending)}`,p2Pending>0?"kpi-chip p2":"kpi-chip done"),
+      element("span",t("handledCount",number(handledCount)),"kpi-chip done")
+    );
+    bd.replaceChildren(wrap);
+  }
 
   const scopedActive=selectedGroup!=="__all__";
   const scopeText=t("scopeLabel",currentGroupLabel(filterItems));
@@ -425,21 +829,36 @@ function renderOverview(){
     el.textContent=scopeText;
   }
 
-  const alertRows=rows=>rows.map(e=>[timestamp(e.at),pill(e.severity,{P0:"danger",P1:"warn",P2:"info"}[e.severity]??"neutral"),named(rules,e.rule),byID.has(e.node_id)?nodeText(byID.get(e.node_id)):e.node_id,mono(e.target_ip),e.message]);
-  const columns=["time","severity","rule","node","source","details"],empty=key=>overview?key:refreshRequest?"loading":"unavailable";
+  const empty=key=>overview?key:refreshRequest?"loading":"unavailable";
 
   if(activeTab==="nodes"){
     renderBatchBar(scoped.nodes, managedGroups);
     renderNodesTable(scoped.nodes, managedGroups, bansByNode, empty(scopedActive?"noNodesInGroup":"noNodes"));
-    renderPreviewFeed(scoped.events.slice(0,5), byID, empty("noAlerts"));
+    renderPreviewFeed(pendingEvents, handledCount, byID, empty("noPendingAlerts"));
   }else if(activeTab==="alerts"){
+    renderAlertsSeveritySummary(scoped.events, scoped.nodes);
     const select=$("node"),selected=select.value;
     const scopedIDs=scopedActive?scoped.nodes.map(n=>n.node_id):[...byID.keys(),...scoped.events.map(e=>e.node_id).filter(Boolean)];
     const options=[new Option(t("all"),""),...Array.from(new Set(scopedIDs),id=>{const alias=byID.get(id)?.alias;return new Option(alias&&alias!==id?`${alias} · ${id}`:id,id);})];
     if(options.length!==select.options.length||options.some((o,i)=>o.value!==select.options[i].value||o.text!==select.options[i].text)){select.replaceChildren(...options);select.value=options.some(o=>o.value===selected)?selected:"";}
     const keyword=$("keyword").value.trim().toLocaleLowerCase(lang),severity=$("severity").value;
-    const filtered=scoped.events.filter(e=>(!severity||e.severity===severity)&&(!select.value||select.value===e.node_id)&&[e.rule,...(rules.get(e.rule)??[]),e.node_id,byID.get(e.node_id)?.alias,byID.get(e.node_id)?.group,e.target_ip,e.message].join(" ").toLocaleLowerCase(lang).includes(keyword));
-    table("alerts-table","alerts",columns,alertRows(filtered),empty(scoped.events.length?"noMatches":"noAlerts"));
+    const filtered=scoped.events.filter(e=>{
+      const st=alertStatusOf(e);
+      if(alertStatusFilter==="pending"&&!isPendingAlert(e))return false;
+      if(alertStatusFilter==="investigating"&&st!=="investigating")return false;
+      if(alertStatusFilter==="resolved"&&st!=="resolved")return false;
+      if(alertStatusFilter==="ignored"&&st!=="ignored")return false;
+      if(severity&&e.severity!==severity)return false;
+      if(select.value&&select.value!==e.node_id)return false;
+      if(keyword){
+        const hay=[e.rule,...(rules.get(e.rule)??[]),e.node_id,byID.get(e.node_id)?.alias,byID.get(e.node_id)?.group,e.target_ip,e.message,e.note,resolutionLabel(e.resolution)].join(" ").toLocaleLowerCase(lang);
+        if(!hay.includes(keyword))return false;
+      }
+      return true;
+    });
+    renderAlertsStatusBar(scoped.events, filtered, scoped.nodes);
+    renderAlertBatchBar(filtered);
+    renderAlertsTable(filtered, byID, empty(scoped.events.length?(alertStatusFilter==="pending"&&!severity&&!select.value&&!keyword?"noPendingAlerts":"noMatches"):"noAlerts"));
   }else if(activeTab==="bans"){
     table("bans-table","activeBans",["node","group","ip","reason","backend","expires"],bans.map(({node,ban})=>[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),mono(ban.ip),ban.reason,mono(ban.backend),timestamp(ban.expires_at)]),empty("noBans"));
   }
@@ -633,17 +1052,17 @@ async function deleteNotifyChannel(ch,btn){
   }catch(e){notice("notify-message","notifySaveErr","danger",e.detail||e.message);}
   finally{writing=false;btn.disabled=false;}
 }
-function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","notify-message","retention-message"])renderNotice(id);}
+function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","notify-message","retention-message"])renderNotice(id);}
 function setLoginDisabled(disabled){for(const btn of document.querySelectorAll('#password-form [type="submit"], #token-form [type="submit"]'))btn.disabled=disabled;}
 function lockout(seconds){lockUntil=Date.now()+seconds*1000;setLoginDisabled(true);const update=()=>{const remaining=Math.max(0,Math.ceil((lockUntil-Date.now())/1000));if(remaining){notice("login-message","locked","danger",()=>number(remaining));setTimeout(update,Math.min(1000,remaining*1000));}else{loginBusy=false;setLoginDisabled(false);notice("login-message","lockEnded","info");}};update();}
 function renderLogin(){const enabled=session?.password_login_enabled===true;$("password-form").hidden=!enabled;$("token-details").hidden=false;$("token-details").open=!enabled;$("token-form").hidden=false;$("login").hidden=false;$("startup").hidden=true;$("dashboard").hidden=true;}
-function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;notificationsData=null;updated=null;selectedNodeIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
+function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;notificationsData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
 async function checkSession(){try{session=await request(api.session);$("version").textContent=session.version?`v${session.version}`:"";$("retention-form").hidden=false;$("version").hidden=!session.version;if(session.authenticated){$("startup").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;$("account").hidden=false;$("username-badge").textContent=session.username||t("tokenUser");if(!overview)await refreshAll();else render();}else{$("account").hidden=true;renderLogin();}}catch{session=null;$("startup-message").textContent=t("sessionError");$("retry").hidden=false;}}
 async function refreshOverview(){overview=await request(api.overview);updated=new Date().toISOString();render();}
 async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="retention")retention=await request(api.retention,{signal:panelRequest.signal});render();}
 async function refreshAll(){if(refreshRequest)return;refreshRequest=true;notice("dashboard-message");if(!overview)render();try{await refreshOverview();if(["audit","notifications","retention"].includes(activeTab))await refreshPanel();}catch(e){if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");}finally{refreshRequest=false;render();}}
-function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const activate=tab=>{activeTab=tab.id.slice(4);for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}render();if(["audit","notifications","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
-function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","notify-message","retention-message"])renderNotice(id);render();}
+function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}render();if(["audit","notifications","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
+function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","retention-message"])renderNotice(id);render();}
 
 document.documentElement.dataset.theme=preference("vpsguard_theme",["system","light","dark"],"system");$("theme").value=document.documentElement.dataset.theme;$("theme").addEventListener("change",()=>{document.documentElement.dataset.theme=$("theme").value;persist("vpsguard_theme",$("theme").value);});
 $("language").addEventListener("click",()=>{lang=lang==="zh-CN"?"en":"zh-CN";persist("vpsguard_lang",lang);paintLanguage();});
@@ -651,13 +1070,59 @@ $("retry").addEventListener("click",checkSession);
 $("password-toggle").addEventListener("click",()=>{$("password").type=$("password").type==="password"?"text":"password";$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");});
 function bindLogin(form,kind){form.addEventListener("submit",async event=>{event.preventDefault();if(loginBusy||Date.now()<lockUntil)return;loginBusy=true;const button=form.querySelector('[type="submit"]');button.disabled=true;notice("login-message");const body=kind==="password"?{username:$("login-user").value,password:$("password").value,remember:$("password-remember").checked}:{token:$("token").value,remember:$("token-remember").checked};try{await request(api.login,{method:"POST",body});$("password").value="";$("token").value="";loginBusy=false;await checkSession();}catch(e){loginBusy=false;if(e.status===429){lockout(e.seconds||900);}else notice("login-message",e.status===401?(kind==="password"?"badPassword":"badToken"):"loginError");}finally{button.disabled=Date.now()<lockUntil;}});}
 bindLogin($("password-form"),"password");bindLogin($("token-form"),"token");
-$("logout").addEventListener("click",async()=>{if(signingOut)return;signingOut=true;$("logout").disabled=true;try{await request(api.logout,{method:"POST",body:{}});session=null;overview=null;audit=null;retention=null;notificationsData=null;updated=null;selectedNodeIDs.clear();groupMgrOpen=false;renamingGroupId=null;await checkSession();}catch(e){if(e.status===401){expireSession();}else notice("dashboard-message","logoutError");}finally{signingOut=false;$("logout").disabled=false;}});
+$("logout").addEventListener("click",async()=>{if(signingOut)return;signingOut=true;$("logout").disabled=true;try{await request(api.logout,{method:"POST",body:{}});session=null;overview=null;audit=null;retention=null;notificationsData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;await checkSession();}catch(e){if(e.status===401){expireSession();}else notice("dashboard-message","logoutError");}finally{signingOut=false;$("logout").disabled=false;}});
 
 $("toggle-group-mgr").addEventListener("click",()=>{groupMgrOpen=!groupMgrOpen;if(!groupMgrOpen){renamingGroupId=null;notice("group-message");}renderOverview();});
 $("close-group-mgr").addEventListener("click",()=>{groupMgrOpen=false;renamingGroupId=null;notice("group-message");renderOverview();});
 $("group-create-form").addEventListener("submit",e=>{e.preventDefault();createGroup($("group-new-name").value);});
 $("batch-group-apply").addEventListener("click",()=>assignNodes([...selectedNodeIDs],$("batch-group-select").value,$("batch-group-apply")));
 $("batch-group-clear").addEventListener("click",()=>{selectedNodeIDs.clear();renderOverview();});
+
+const jumpToAlerts=()=>{alertStatusFilter="pending";$("tab-alerts").click();};
+$("kpi-alerts").addEventListener("click",jumpToAlerts);
+$("kpi-alerts").addEventListener("keydown",ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();jumpToAlerts();}});
+
+const selectedAlertsList=()=>{
+  const evMap=new Map((overview?.events??[]).filter(e=>e.id).map(e=>[e.id,e]));
+  return [...selectedAlertIDs].map(id=>evMap.get(id)).filter(Boolean);
+};
+$("ab-investigating").addEventListener("click",()=>{const list=selectedAlertsList();if(list.length)submitAlertStatus({event_ids:list.map(e=>e.id),status:"investigating"},$("ab-investigating"));});
+$("ab-resolved").addEventListener("click",()=>{
+  const list=selectedAlertsList();if(!list.length)return;
+  if(list.some(e=>e.severity==="P0"))openResolveDialog(list,"resolved");
+  else submitAlertStatus({event_ids:list.map(e=>e.id),status:"resolved"},$("ab-resolved"));
+});
+$("ab-ignored").addEventListener("click",()=>{
+  const list=selectedAlertsList();if(!list.length)return;
+  if(list.some(e=>e.severity==="P0"))openResolveDialog(list,"ignored");
+  else submitAlertStatus({event_ids:list.map(e=>e.id),status:"ignored",resolution:"false_positive"},$("ab-ignored"));
+});
+$("ab-reopen").addEventListener("click",()=>{const list=selectedAlertsList();if(list.length)submitAlertStatus({event_ids:list.map(e=>e.id),status:"open"},$("ab-reopen"));});
+$("ab-clear").addEventListener("click",()=>{selectedAlertIDs.clear();renderOverview();});
+
+for(const btn of document.querySelectorAll("#rd-status-group .choice-pill")){
+  btn.addEventListener("click",()=>{if(!resolveModalState)return;resolveModalState.targetStatus=btn.dataset.status;syncResolveDialogPills();});
+}
+for(const btn of document.querySelectorAll("#rd-res-group .choice-pill")){
+  btn.addEventListener("click",()=>{if(!resolveModalState)return;resolveModalState.resolution=resolveModalState.resolution===btn.dataset.res?"":btn.dataset.res;syncResolveDialogPills();});
+}
+const closeResolveDialog=()=>{const dlg=$("resolve-dialog");if(dlg.open)dlg.close();resolveModalState=null;};
+$("rd-close").addEventListener("click",closeResolveDialog);
+$("rd-cancel").addEventListener("click",closeResolveDialog);
+$("resolve-form").addEventListener("submit",async ev=>{
+  ev.preventDefault();
+  if(!resolveModalState||writing)return;
+  const note=$("rd-note").value.trim();
+  const {eventIds,hasP0,targetStatus,resolution}=resolveModalState;
+  if(hasP0&&(targetStatus==="resolved"||targetStatus==="ignored")&&!resolution&&!note){
+    $("rd-error").hidden=false;
+    $("rd-error").textContent=t("p0NeedReason");
+    return;
+  }
+  $("rd-error").hidden=true;
+  const ok=await submitAlertStatus({event_ids:eventIds,status:targetStatus,resolution,note},$("rd-submit"),activeTab==="alerts"?"alerts-message":"dashboard-message");
+  if(ok)closeResolveDialog();
+});
 
 $("nf-kind").addEventListener("change",()=>syncNotifyFormFields(true));
 $("nf-cancel").addEventListener("click",resetNotifyForm);
@@ -699,7 +1164,7 @@ $("notify-form").addEventListener("submit",async event=>{
 });
 resetNotifyForm();
 $("refresh").addEventListener("click",refreshAll);$("auto").addEventListener("change",()=>{if($("auto").checked)refreshAll();});
-for(const id of ["severity","node","keyword"])$(id).addEventListener(id==="keyword"?"input":"change",renderOverview);
+for(const id of ["severity","node","keyword"])$(id).addEventListener(id==="keyword"?"input":"change",()=>{selectedAlertIDs.clear();renderOverview();});
 $("audit-level").addEventListener("change",renderAudit);
 $("all-alerts").addEventListener("click",event=>{event.preventDefault();$("tab-alerts").click();});
 $("retention-form").addEventListener("input",()=>{retentionDirty=true;notice("retention-message");});

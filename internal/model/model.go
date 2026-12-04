@@ -18,6 +18,7 @@ const (
 )
 
 type Event struct {
+	ID       string    `json:"id,omitempty"`
 	At       time.Time `json:"at"`
 	Rule     string    `json:"rule"`
 	Severity Severity  `json:"severity"`
