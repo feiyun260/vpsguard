@@ -22,7 +22,8 @@ const copy = {
   handledCount: ["已处置 {0}", "{0} handled"], allClear: ["全部已清零", "All clear"],
   sections: ["看板分区", "Dashboard sections"], nodes: ["总览与节点", "Overview & nodes"], nodeList: ["节点列表", "Node list"], alerts: ["告警记录", "Alert history"], audit: ["操作审计", "Audit log"], retention: ["日志清理策略", "Log retention"],
   latestPending: ["最新待处理告警", "Latest pending alerts"], allAlerts: ["查看全部告警", "View all alerts"], viewHandled: ["查看已处置记录", "View handled alerts"],
-  all: ["全部", "All"], keyword: ["关键词", "Keyword"], search: ["规则、节点、IP、详情或备注", "Rule, node, IP, details, or note"],
+  all: ["全部", "All"], keyword: ["关键词", "Keyword"], search: ["规则、节点、IP、地域、服务商、详情或备注", "Rule, node, IP, region, ISP, details, or note"],
+  ipPrivate: ["内网 / 本机", "Private / Local"],
   time: ["时间", "Time"], severity: ["级别", "Severity"], rule: ["规则", "Rule"], node: ["节点", "Node"], group: ["分组", "Group"], source: ["来源 IP", "Source IP"], details: ["详情", "Details"],
   status: ["状态", "Status"], heartbeat: ["最近心跳", "Last heartbeat"], online: ["在线", "Online"], offline: ["离线", "Offline"],
   ip: ["IP 地址", "IP address"], reason: ["原因", "Reason"], backend: ["防火墙后端", "Firewall backend"], expires: ["到期时间", "Expires"],
@@ -315,6 +316,40 @@ function notice(id,key,tone="danger",...args){if(key)notices.set(id,{key,tone,ar
 function element(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
 function timestamp(value,isRelative=false){const el=element("time",isRelative?relative(value):date(value),"timestamp");el.dateTime=value;if(isRelative)el.title=date(value);return el;}
 const pill=(text,tone)=>element("span",text,`pill ${tone}`),mono=text=>element("span",text||"—","mono");
+function formatIPGeo(ip){
+  if(!ip)return null;
+  const g=overview?.ip_geo?.[ip];
+  if(!g)return null;
+  if(g.private)return {loc:t("ipPrivate"),isp:"",asn:"",country_code:"",summary:t("ipPrivate")};
+  const parts=[];
+  for(const raw of [g.country||g.country_code,g.region,g.city]){
+    const s=(raw||"").trim();
+    if(!s)continue;
+    if(parts.length&&parts[parts.length-1].toLowerCase()===s.toLowerCase())continue;
+    parts.push(s);
+  }
+  const loc=parts.join(" · ");
+  const isp=(g.isp||"").trim();
+  const asn=(g.asn||"").trim();
+  const summary=[loc,isp].filter(Boolean).join(" · ");
+  if(!summary)return null;
+  return {loc,isp,asn,country_code:g.country_code||"",summary};
+}
+function ipCell(ip){
+  if(!ip)return mono("—");
+  const wrap=element("div",undefined,"ip-cell");
+  wrap.append(element("span",ip,"mono ip-addr"));
+  const geo=formatIPGeo(ip);
+  if(geo){
+    if(geo.loc)wrap.append(element("span",geo.loc,"ip-geo-loc"));
+    if(geo.isp){
+      const tag=element("span",geo.isp,"ip-geo-isp");
+      tag.title=geo.asn?`${geo.isp} (${geo.asn})`:geo.isp;
+      wrap.append(tag);
+    }
+  }
+  return wrap;
+}
 function stacked(title,subtitle){const el=element("span");el.append(element("strong",title));if(subtitle)el.append(element("span",subtitle,"sub mono"));return el;}
 function named(names,code){return names.has(code)?stacked(names.get(code)[localeIndex()],code):mono(code);}
 function table(id,heading,columns,rows,empty){const root=$(id),scroll=element("div",undefined,"table-scroll");scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label",t(heading));const grid=element("table"),header=grid.createTHead().insertRow();for(const column of columns){const th=element("th",t(column));th.scope="col";header.append(th);}const body=grid.createTBody();if(!rows.length){const cell=body.insertRow().insertCell();cell.colSpan=columns.length;cell.className="empty";cell.textContent=t(empty);}for(const row of rows){const tr=body.insertRow();for(const item of row)tr.insertCell().append(item instanceof Node?item:item||"—");}scroll.append(grid);const old=root.firstElementChild,position=old?.scrollLeft??0,focused=document.activeElement===old;root.replaceChildren(scroll);scroll.scrollLeft=position;if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});}
@@ -567,7 +602,9 @@ function openResolveDialog(targetEvents, defaultStatus="resolved"){
   const byID=new Map((overview?.nodes??[]).map(n=>[n.node_id,n]));
   if(single){
     const n=byID.get(single.node_id);
-    $("rd-summary").textContent=t("resolveSingleSummary",single.severity,ruleLabel(single.rule),n?nodeText(n):single.node_id,single.target_ip?` · ${single.target_ip}`:"");
+    const geo=formatIPGeo(single.target_ip);
+    const ipPart=single.target_ip?` · ${single.target_ip}${geo?.summary?`（${geo.summary}）`:""}`:"";
+    $("rd-summary").textContent=t("resolveSingleSummary",single.severity,ruleLabel(single.rule),n?nodeText(n):single.node_id,ipPart);
   }else{
     const p0n=targetEvents.filter(e=>e.severity==="P0").length;
     $("rd-summary").textContent=t("resolveBatchSummary",number(targetEvents.length),number(p0n));
@@ -712,7 +749,11 @@ function renderPreviewFeed(pendingEvents, totalHandled, byID, emptyKey){
     const n=byID.get(e.node_id);
     meta.append(element("span",n?nodeText(n):e.node_id));
     if(selectedGroup==="__all__"&&n?.group)meta.append(pill(n.group,"neutral"));
-    if(e.target_ip)meta.append(mono(e.target_ip));
+    if(e.target_ip){
+      meta.append(mono(e.target_ip));
+      const geo=formatIPGeo(e.target_ip);
+      if(geo?.summary)meta.append(element("span",geo.summary,"ip-geo-inline"));
+    }
     card.append(head,meta);
     if(e.message)card.append(element("div",e.message,"alert-item-msg"));
     if(writable&&e.id){
@@ -934,7 +975,7 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
     const tdNode=tr.insertCell();tdNode.className="col-node";
     tdNode.append(n?stacked(nodeText(n),n.group||""):mono(e.node_id));
     const tdIP=tr.insertCell();tdIP.className="col-ip";
-    tdIP.append(mono(e.target_ip));
+    tdIP.append(ipCell(e.target_ip));
     const detailCell=element("div");
     detailCell.append(element("div",e.message||"—"));
     if(e.evidence&&(e.evidence.path||e.evidence.status||e.evidence.action)){
@@ -1182,7 +1223,8 @@ function renderOverview(){
       if(severity&&e.severity!==severity)return false;
       if(select.value&&select.value!==e.node_id)return false;
       if(keyword){
-        const hay=[e.rule,...(rules.get(e.rule)??[]),e.node_id,byID.get(e.node_id)?.alias,byID.get(e.node_id)?.group,e.target_ip,e.message,e.note,resolutionLabel(e.resolution)].join(" ").toLocaleLowerCase(lang);
+        const geo=formatIPGeo(e.target_ip);
+        const hay=[e.rule,...(rules.get(e.rule)??[]),e.node_id,byID.get(e.node_id)?.alias,byID.get(e.node_id)?.group,e.target_ip,geo?.loc,geo?.isp,geo?.asn,geo?.country_code,e.message,e.note,resolutionLabel(e.resolution)].join(" ").toLocaleLowerCase(lang);
         if(!hay.includes(keyword))return false;
       }
       return true;
@@ -1194,7 +1236,7 @@ function renderOverview(){
     const writable=canWriteAdmin();
     const banCols=writable?["node","group","ip","reason","backend","expires","colOps"]:["node","group","ip","reason","backend","expires"];
     const banRows=bans.map(({node,ban})=>{
-      const row=[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),mono(ban.ip),ban.reason,mono(ban.backend),timestamp(ban.expires_at)];
+      const row=[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),ipCell(ban.ip),ban.reason,mono(ban.backend),timestamp(ban.expires_at)];
       if(writable){
         const bUnban=element("button",t("unbanIpBtn"));bUnban.type="button";
         bUnban.addEventListener("click",()=>queueRemoteUnban(node,ban.ip,bUnban));
@@ -1216,7 +1258,7 @@ function renderOverview(){
           timestamp(c.created_at,true),
           nd?nodeText(nd):mono(c.node_id),
           pill(t(c.action==="unban"?"cmdActionUnban":"cmdActionBan"),c.action==="ban"?"danger":"info"),
-          mono(c.target_ip),
+          ipCell(c.target_ip),
           pill(t(key),tone),
           c.message||c.reason||"—"
         ];
@@ -1860,7 +1902,9 @@ function syncBanDialogPills(){
 }
 function openBanDialog(node, ip, reason=""){
   banModalState={nodeId:node.node_id,nodeLabel:nodeText(node),ip,ttl:"24h",reason};
-  $("bd-summary").textContent=t("remoteBanSummary",banModalState.nodeLabel,ip);
+  const geo=formatIPGeo(ip);
+  const ipDisplay=geo?.summary?`${ip}（${geo.summary}）`:ip;
+  $("bd-summary").textContent=t("remoteBanSummary",banModalState.nodeLabel,ipDisplay);
   $("bd-reason").value=reason;
   $("bd-error").hidden=true;
   const warn=$("bd-warn");

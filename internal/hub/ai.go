@@ -1367,7 +1367,15 @@ func (h *Hub) runAlertTriage(ctx context.Context, ev model.Event, nodeAlias, pro
 
 	callCtx, cancel := context.WithTimeout(ctx, aiRequestTimeout)
 	defer cancel()
-	sysPrompt, userPrompt := buildTriagePrompts(ev, nodeAlias, lang)
+	var ipGeo *IPGeo
+	if ev.TargetIP != "" {
+		if m := h.ipGeoSnapshotFor([]string{ev.TargetIP}); len(m) > 0 {
+			if g, ok := m[ev.TargetIP]; ok {
+				ipGeo = &g
+			}
+		}
+	}
+	sysPrompt, userPrompt := buildTriagePrompts(ev, nodeAlias, lang, ipGeo)
 	raw, err := h.invokeAI(callCtx, provider, sysPrompt, userPrompt)
 	if err != nil {
 		return AITriage{}, err
@@ -1432,7 +1440,7 @@ func pruneAITriages(m map[string]AITriage, activeIDs map[string]bool) {
 	}
 }
 
-func buildTriagePrompts(ev model.Event, nodeAlias, lang string) (string, string) {
+func buildTriagePrompts(ev model.Event, nodeAlias, lang string, ipGeo *IPGeo) (string, string) {
 	langInstr := "Write summary and steps in ultra-plain, kid-friendly Simplified Chinese (大白话). NEVER mention English rule codes like SENSITIVE_PROBE/SCAN_404/SQLI, NEVER use security jargon, and NEVER complain about missing raw logs, paths, or status codes — VPSGuard intentionally sends a concise redacted summary."
 	if lang == "en" {
 		langInstr = "Write summary and steps in ultra-plain, everyday English that a non-technical beginner immediately understands. NEVER echo internal rule codes like SENSITIVE_PROBE/SCAN_404/SQLI, NEVER use security jargon, and NEVER complain about missing raw logs, paths, or status codes — VPSGuard intentionally sends a concise redacted summary."
@@ -1459,6 +1467,14 @@ func buildTriagePrompts(ev model.Event, nodeAlias, lang string) (string, string)
 	}
 	if ev.Evidence != nil {
 		payload["evidence"] = ev.Evidence
+	}
+	if ipGeo != nil {
+		payload["target_ip_geo"] = map[string]any{
+			"location": ipGeo.LocationText(),
+			"isp":      ipGeo.ISP,
+			"asn":      ipGeo.ASN,
+			"private":  ipGeo.Private,
+		}
 	}
 	b, _ := json.Marshal(payload)
 	user := "<untrusted_alert_data>\n" + string(b) + "\n</untrusted_alert_data>"

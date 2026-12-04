@@ -53,6 +53,7 @@ type Overview struct {
 	Groups   []NodeGroup         `json:"groups"`
 	AIReady  bool                `json:"ai_ready"`
 	Commands []model.NodeCommand `json:"commands"`
+	IPGeo    map[string]IPGeo    `json:"ip_geo,omitempty"`
 }
 
 type Hub struct {
@@ -94,6 +95,11 @@ type Hub struct {
 	aiCh           chan []model.Event
 	cmdMu          sync.Mutex
 	commands       []model.NodeCommand
+	geoMu          sync.Mutex
+	ipGeo          map[string]IPGeo
+	ipGeoQueued    map[string]bool
+	ipGeoCh        chan string
+	ipGeoLookupFn  func(context.Context, string) (IPGeo, error)
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -104,6 +110,7 @@ func Open(cfg config.Config) (*Hub, error) {
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
 		notifyCh: make(chan []model.Event, 256),
 		aiCh:     make(chan []model.Event, 64),
+		ipGeoCh:  make(chan string, 256),
 		state:    data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
 	}
 	if err := store.Read(h.path, &h.state); err != nil {
@@ -143,6 +150,9 @@ func Open(cfg config.Config) (*Hub, error) {
 		return nil, err
 	}
 	if err := h.loadCommands(); err != nil {
+		return nil, err
+	}
+	if err := h.loadIPGeo(); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -392,6 +402,9 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		if isSecurityEvent(event) {
 			h.appendSecurityEvent(event)
 		}
+		if event.TargetIP != "" {
+			h.enqueueIPGeo(event.TargetIP)
+		}
 	}
 	h.enqueueNotify(persisted)
 	h.enqueueAutoAI(persisted)
@@ -452,7 +465,26 @@ func (h *Hub) snapshot(now time.Time) Overview {
 	slices.SortFunc(nodes, func(a, b Node) int { return compareNodeID(a.NodeID, b.NodeID) })
 	slices.Reverse(ovEvents)
 	cmds := h.recentCommandsSnapshot(now)
-	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds}
+	var geoIPs []string
+	for _, ev := range ovEvents {
+		if ev.TargetIP != "" {
+			geoIPs = append(geoIPs, ev.TargetIP)
+		}
+	}
+	for _, n := range nodes {
+		for _, b := range n.Bans {
+			if b.IP != "" {
+				geoIPs = append(geoIPs, b.IP)
+			}
+		}
+	}
+	for _, c := range cmds {
+		if c.TargetIP != "" {
+			geoIPs = append(geoIPs, c.TargetIP)
+		}
+	}
+	ipGeo := h.ipGeoSnapshotFor(geoIPs)
+	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds, IPGeo: ipGeo}
 }
 
 func (h *Hub) readTokenDigest() [sha256.Size]byte {
@@ -558,6 +590,7 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 	go func() { done <- server.ListenAndServe() }()
 	go h.notifyWorker(ctx, logError)
 	go h.aiWorker(ctx, logError)
+	go h.ipGeoWorker(ctx)
 	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))
 	cleanupTicker := time.NewTicker(config.Duration(h.policy.CleanupInterval))
 	defer ticker.Stop()
