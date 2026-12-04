@@ -101,7 +101,7 @@ func (h *Hub) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 			return method
 		}
 		return ""
-	}(), "password_login_enabled": len(h.cfg.Hub.UIUsers) > 0, "version": "0.3.2"})
+	}(), "password_login_enabled": len(h.cfg.Hub.UIUsers) > 0, "version": "0.3.3"})
 }
 
 type loginRequest struct {
