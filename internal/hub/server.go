@@ -48,9 +48,10 @@ type data struct {
 }
 
 type Overview struct {
-	Nodes  []Node          `json:"nodes"`
-	Events []OverviewEvent `json:"events"`
-	Groups []NodeGroup     `json:"groups"`
+	Nodes   []Node          `json:"nodes"`
+	Events  []OverviewEvent `json:"events"`
+	Groups  []NodeGroup     `json:"groups"`
+	AIReady bool            `json:"ai_ready"`
 }
 
 type Hub struct {
@@ -82,6 +83,13 @@ type Hub struct {
 	nodeGroups     map[string]string
 	alertMu        sync.Mutex
 	alertStates    map[string]AlertResolution
+	aiMu           sync.Mutex
+	aiCfg          AIConfig
+	aiTriages      map[string]AITriage
+	aiCallTimes    []time.Time
+	aiInFlight     map[string]bool
+	aiLastTest     map[string]time.Time
+	aiCh           chan []model.Event
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -91,6 +99,7 @@ func Open(cfg config.Config) (*Hub, error) {
 	h := &Hub{
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
 		notifyCh: make(chan []model.Event, 256),
+		aiCh:     make(chan []model.Event, 64),
 		state:    data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
 	}
 	if err := store.Read(h.path, &h.state); err != nil {
@@ -126,6 +135,9 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := h.loadAlertStates(); err != nil {
 		return nil, err
 	}
+	if err := h.loadAI(); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -159,6 +171,13 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings/groups/{id}", h.adminWrite(h.updateGroup))
 	mux.HandleFunc("DELETE /api/v1/settings/groups/{id}", h.adminWrite(h.deleteGroup))
 	mux.HandleFunc("PUT /api/v1/alerts/status", h.adminWrite(h.updateAlertsStatus))
+	mux.HandleFunc("POST /api/v1/alerts/{id}/analyze", h.adminWrite(h.analyzeAlert))
+	mux.HandleFunc("GET /api/v1/settings/ai", h.protected(h.getAISettings))
+	mux.HandleFunc("PUT /api/v1/settings/ai", h.adminWrite(h.updateAISettings))
+	mux.HandleFunc("POST /api/v1/settings/ai/providers", h.adminWrite(h.createAIProvider))
+	mux.HandleFunc("PUT /api/v1/settings/ai/providers/{id}", h.adminWrite(h.updateAIProvider))
+	mux.HandleFunc("DELETE /api/v1/settings/ai/providers/{id}", h.adminWrite(h.deleteAIProvider))
+	mux.HandleFunc("POST /api/v1/settings/ai/providers/{id}/test", h.adminWrite(h.testAIProvider))
 	mux.HandleFunc("POST /api/v1/login", h.login)
 	mux.HandleFunc("POST /api/v1/logout", h.logout)
 	mux.HandleFunc("GET /api/v1/overview", h.overviewAuth)
@@ -334,6 +353,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	h.mu.Lock()
 	old := h.state.Events
+	startIdx := len(h.state.Events)
 	h.appendEvents(batch.Events)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
@@ -341,13 +361,16 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
 	}
+	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(batch.Events)):]...)
+	_ = startIdx
 	h.mu.Unlock()
-	for _, event := range batch.Events {
+	for _, event := range persisted {
 		if isSecurityEvent(event) {
 			h.appendSecurityEvent(event)
 		}
 	}
-	h.enqueueNotify(batch.Events)
+	h.enqueueNotify(persisted)
+	h.enqueueAutoAI(persisted)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -392,9 +415,19 @@ func (h *Hub) snapshot(now time.Time) Overview {
 	}
 	h.alertMu.Unlock()
 
+	h.aiMu.Lock()
+	aiReady := h.aiReadyLocked()
+	for i := range ovEvents {
+		if tr, ok := h.aiTriages[ovEvents[i].ID]; ok {
+			copyTr := tr
+			ovEvents[i].AI = &copyTr
+		}
+	}
+	h.aiMu.Unlock()
+
 	slices.SortFunc(nodes, func(a, b Node) int { return compareNodeID(a.NodeID, b.NodeID) })
 	slices.Reverse(ovEvents)
-	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups}
+	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady}
 }
 
 func (h *Hub) readTokenDigest() [sha256.Size]byte {
@@ -499,6 +532,7 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
 	go h.notifyWorker(ctx, logError)
+	go h.aiWorker(ctx, logError)
 	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))
 	cleanupTicker := time.NewTicker(config.Duration(h.policy.CleanupInterval))
 	defer ticker.Stop()

@@ -112,6 +112,7 @@ type Hub struct {
 	TrustProxy           bool              `json:"trust_proxy,omitempty"`
 	Retention            *RetentionPolicy  `json:"retention,omitempty"`
 	AllowLocalNotifyURLs []string          `json:"allow_local_notify_urls,omitempty"`
+	AllowLocalAIURLs     []string          `json:"allow_local_ai_urls,omitempty"`
 }
 
 type UIUser struct {
@@ -379,20 +380,28 @@ func (h Hub) validateUI() error {
 			return errors.New("hub.session_ttl must be between 10m and 720h")
 		}
 	}
-	if len(h.AllowLocalNotifyURLs) > 16 {
-		return errors.New("hub.allow_local_notify_urls supports at most 16 entries")
-	}
-	for _, raw := range h.AllowLocalNotifyURLs {
-		if !HTTPURL(raw) {
-			return errors.New("invalid hub.allow_local_notify_urls entry")
+	for _, pair := range []struct {
+		field string
+		list  []string
+	}{
+		{"hub.allow_local_notify_urls", h.AllowLocalNotifyURLs},
+		{"hub.allow_local_ai_urls", h.AllowLocalAIURLs},
+	} {
+		if len(pair.list) > 16 {
+			return fmt.Errorf("%s supports at most 16 entries", pair.field)
 		}
-		u, err := url.Parse(raw)
-		if err != nil {
-			return errors.New("invalid hub.allow_local_notify_urls entry")
-		}
-		ip, err := netip.ParseAddr(u.Hostname())
-		if err != nil || ip.Zone() != "" || !(ip.Unmap().IsLoopback() || ip.Unmap().IsPrivate()) {
-			return errors.New("hub.allow_local_notify_urls must use a literal loopback or private IP host")
+		for _, raw := range pair.list {
+			if !HTTPURL(raw) {
+				return fmt.Errorf("invalid %s entry", pair.field)
+			}
+			u, err := url.Parse(raw)
+			if err != nil {
+				return fmt.Errorf("invalid %s entry", pair.field)
+			}
+			ip, err := netip.ParseAddr(u.Hostname())
+			if err != nil || ip.Zone() != "" || !(ip.Unmap().IsLoopback() || ip.Unmap().IsPrivate()) {
+				return fmt.Errorf("%s must use a literal loopback or private IP host", pair.field)
+			}
 		}
 	}
 	return validateRetention(h.Retention)

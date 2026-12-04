@@ -71,6 +71,43 @@ const copy = {
   alertUpdatedOk: ["已更新 {0} 条告警状态为「{1}」。", "Updated {0} alert(s) to \"{1}\"."],
   alertUpdatedSkipP0: ["已处理 {0} 条 P1/P2 告警（自动跳过 {1} 条 P0 高危告警，请单独确认）。", "Updated {0} P1/P2 alert(s) (skipped {1} P0 alert(s) for explicit review)."],
   alertUpdateErr: ["更新告警状态失败：{0}", "Could not update alert status: {0}"],
+  aiTriage: ["AI 研判", "AI triage"],
+  aiGuardTitle: ["可选自带 API 密钥（BYOK）做只读安全研判，默认完全关闭", "Optional Bring-Your-Own-Key (BYOK) read-only AI triage, off by default"],
+  aiGuardNote: ["未启用时零外联；AI 仅生成排查建议供人工采纳，绝不自动改防火墙或关闭 P0；密钥 0600 脱敏存储并内置 SSRF 与每小时限额保护。", "Zero outbound calls when off. AI generates read-only advice for human approval, never mutates firewall rules or closes P0, with 0600 masked keys, SSRF, and hourly cap guards."],
+  aiDefaultProvider: ["默认研判渠道", "Default provider"], aiNoDefault: ["自动选择首个启用渠道", "Auto-select first enabled"],
+  aiMaxPerHour: ["每小时调用上限（次）", "Max calls per hour"], aiOutputLang: ["研判输出语言", "Output language"],
+  langZh: ["简体中文", "Simplified Chinese"], langEn: ["English", "English"],
+  aiAutoAnalyze: ["收到新告警时自动生成研判建议（不改告警状态）", "Auto-analyze new alerts (read-only advice, never mutates status)"],
+  aiAutoSevs: ["自动研判级别", "Auto severities"], saveAiPolicy: ["保存研判策略", "Save AI policy"],
+  aiUsage: ["本小时已用 {0} / {1}", "Hourly usage {0} / {1}"],
+  addAiProvider: ["新增 AI 渠道", "Add AI provider"], editAiProvider: ["编辑 AI 渠道：{0}", "Edit AI provider: {0}"],
+  aiPreset: ["渠道预设", "Preset"], aiProtocol: ["接口协议", "Protocol"], aiProviderName: ["渠道名称", "Provider name"],
+  aiProviderNamePh: ["例如：DeepSeek 研判 / OpenAI 主力", "e.g. DeepSeek Triage / OpenAI Primary"],
+  presetQwen: ["通义千问 (DashScope)", "Qwen (DashScope)"], presetZhipu: ["智谱 GLM", "Zhipu GLM"],
+  presetOllama: ["本地 Ollama / 私有网关", "Local Ollama / Private"], presetCustom: ["自定义 OpenAI 兼容", "Custom OpenAI-compatible"],
+  protoOpenAI: ["OpenAI 兼容 (/chat/completions)", "OpenAI-compatible (/chat/completions)"],
+  protoAnthropic: ["Anthropic Messages (/messages)", "Anthropic Messages (/messages)"],
+  protoGemini: ["Google Gemini (Header Auth)", "Google Gemini (Header Auth)"],
+  aiBaseUrl: ["API Base URL", "API Base URL"], aiModel: ["模型名称", "Model"], aiApiKey: ["API 密钥", "API key"],
+  aiApiKeyPh: ["留空表示不修改已存密钥（本地 Ollama 可不填）", "Leave blank to keep saved key (optional for local Ollama)"],
+  keepSavedKey: ["已保存脱敏密钥：{0}（留空沿用原密钥）", "Saved key: {0} (leave blank to keep)"],
+  saveAiProvider: ["保存渠道", "Save provider"], updateAiProvider: ["更新渠道", "Update provider"],
+  colProtocol: ["协议", "Protocol"], colEndpoint: ["接口地址", "Endpoint"], colModel: ["模型", "Model"], colApiKey: ["密钥", "API key"],
+  noAiProviders: ["尚未配置 AI 渠道（当前为关闭状态，不产生任何外部请求）。如需使用，可在下方填入任意主流大模型 API 密钥。", "No AI providers configured (feature is off with zero outbound calls). Add a provider below to enable on-demand alert triage."],
+  aiDefaultBadge: ["默认", "Default"], btnSetDefault: ["设为默认", "Set default"], keyNotSet: ["未设置", "Not set"],
+  aiReadOnlyToken: ["当前为只读令牌会话，仅管理员密码登录可配置 AI 渠道与密钥。", "Read-token sessions can view masked AI config only; sign in with an admin password to edit."],
+  aiPolicySaved: ["AI 研判策略已保存。", "AI triage policy saved."], aiProviderSaved: ["AI 渠道已保存。", "AI provider saved."],
+  aiProviderDeleted: ["AI 渠道已删除。", "AI provider deleted."], aiSaveErr: ["保存 AI 配置失败：{0}", "Could not save AI config: {0}"],
+  aiTestOk: ["连通性测试成功（{0}，耗时 {1} ms）。", "Connection OK ({0}, {1} ms)."],
+  aiTestFail: ["连通性测试失败（{0}）：{1}", "Connection failed ({0}): {1}"],
+  confirmDeleteAi: ["确定要删除 AI 渠道「{0}」吗？", "Delete AI provider \"{0}\"?"],
+  aiAdviceTitle: ["AI 研判建议", "AI triage advice"], runAiTriage: ["AI 研判", "AI triage"], rerunAiTriage: ["重新研判", "Re-analyze"],
+  aiRunning: ["研判中…", "Analyzing…"], applyAiAdvice: ["采纳建议", "Apply advice"],
+  aiNotRunYet: ["点击「AI 研判」调用已配置的大模型生成风险分析与排查建议（只读分析，需人工确认后才会保存处置状态）。", "Click AI triage to analyze this alert with your configured model (read-only advice; nothing changes until you confirm)."],
+  aiAnalyzeErr: ["AI 研判失败：{0}", "AI analysis failed: {0}"], aiApplied: ["已将 AI 建议填入下方处置表单，请核对后点击「保存处置结果」。", "AI suggestion applied below; review and click Save resolution to confirm."],
+  verdictTrue: ["真实攻击", "True positive"], verdictFalse: ["疑似误报", "Likely false positive"],
+  verdictSuspicious: ["高度可疑", "Suspicious"], verdictReview: ["需人工复核", "Needs review"],
+  confHigh: ["高置信", "High"], confMed: ["中置信", "Medium"], confLow: ["低置信", "Low"],
   auditLevel: ["审计级别", "Audit level"], securityForever: ["安全高危（永久保留）", "High-risk security (kept indefinitely)"], normalActions: ["普通操作", "Normal operations"], security: ["安全高危", "High risk"], normal: ["普通", "Normal"],
   action: ["操作", "Action"], actor: ["操作者", "Actor"], result: ["结果", "Result"], success: ["成功", "Success"], failure: ["失败", "Failed"], rateLimited: ["已锁定", "Locked"],
   noAudit: ["没有符合条件的审计记录。", "No audit entries for this level."], auditScope: ["最多显示 200 条未归档的审计记录。", "Shows up to 200 unarchived audit entries."],
@@ -126,7 +163,7 @@ const copy = {
   loading: ["正在加载…", "Loading…"], unavailable: ["数据暂不可用。", "Data unavailable."],
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
-const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
+const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
 const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
 const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
@@ -154,8 +191,27 @@ const api = {
   retention:"/api/v1/settings/retention", cleanup:"/api/v1/settings/retention/cleanup",
   notifications:"/api/v1/settings/notifications",
   groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign",
-  alertStatus:"/api/v1/alerts/status"
+  alertStatus:"/api/v1/alerts/status",
+  aiSettings:"/api/v1/settings/ai", aiProviders:"/api/v1/settings/ai/providers"
 };
+const aiPresets = {
+  openai:     { protocol:"openai",    url:"https://api.openai.com/v1",                             model:"gpt-4o-mini",            name:"OpenAI" },
+  deepseek:   { protocol:"openai",    url:"https://api.deepseek.com/v1",                           model:"deepseek-chat",          name:"DeepSeek" },
+  qwen:       { protocol:"openai",    url:"https://dashscope.aliyuncs.com/compatible-mode/v1",     model:"qwen-plus",              name:"通义千问" },
+  zhipu:      { protocol:"openai",    url:"https://open.bigmodel.cn/api/paas/v4",                  model:"glm-4-flash",            name:"智谱 GLM" },
+  anthropic:  { protocol:"anthropic", url:"https://api.anthropic.com/v1",                          model:"claude-3-5-haiku-latest",name:"Anthropic Claude" },
+  gemini:     { protocol:"gemini",    url:"https://generativelanguage.googleapis.com/v1beta",      model:"gemini-2.0-flash",       name:"Google Gemini" },
+  openrouter: { protocol:"openai",    url:"https://openrouter.ai/api/v1",                          model:"openai/gpt-4o-mini",     name:"OpenRouter" },
+  ollama:     { protocol:"openai",    url:"http://127.0.0.1:11434/v1",                             model:"qwen2.5:7b",             name:"Local Ollama" },
+  custom:     { protocol:"openai",    url:"",                                                      model:"",                       name:"" },
+};
+const verdictMeta = {
+  true_positive:         ["verdictTrue",       "danger"],
+  likely_false_positive: ["verdictFalse",      "ok"],
+  suspicious:            ["verdictSuspicious", "warn"],
+  needs_review:          ["verdictReview",     "info"],
+};
+const confidenceKey = { high:"confHigh", medium:"confMed", low:"confLow" };
 async function request(path,{method="GET",body,signal}={}) {
   const headers={}; if(method!=="GET")headers["X-VPSGuard-Action"]="1"; if(body!==undefined)headers["Content-Type"]="application/json";
   const res=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:"same-origin",cache:"no-store",signal});
@@ -163,8 +219,8 @@ async function request(path,{method="GET",body,signal}={}) {
   return [api.login,api.logout].includes(path)?null:res.json();
 }
 
-let session, overview, audit, retention, notificationsData, updated, refreshRequest, panelRequest;
-let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null;
+let session, overview, audit, retention, notificationsData, aiData, updated, refreshRequest, panelRequest;
+let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
 let resolveModalState=null; // { eventIds, hasP0, targetStatus, resolution, events }
@@ -432,8 +488,68 @@ function openResolveDialog(targetEvents, defaultStatus="resolved"){
   $("rd-error").hidden=true;
   $("rd-note").value=single?.note||"";
   syncResolveDialogPills();
+  renderResolveDialogAI();
   const dlg=$("resolve-dialog");
   if(!dlg.open)dlg.showModal();
+}
+
+function renderResolveDialogAI(){
+  const box=$("rd-ai-box"), body=$("rd-ai-content"), runBtn=$("rd-ai-run"), applyBtn=$("rd-ai-apply");
+  const single=resolveModalState?.events?.length===1?resolveModalState.events[0]:null;
+  const aiAvailable=Boolean(overview?.ai_ready||single?.ai);
+  if(!single||!single.id||!aiAvailable){box.hidden=true;return;}
+  box.hidden=false;
+  const tr=single.ai;
+  runBtn.hidden=!overview?.ai_ready;
+  runBtn.textContent=tr?t("rerunAiTriage"):t("runAiTriage");
+  applyBtn.hidden=!tr;
+  if(!tr){
+    body.replaceChildren(element("span",t("aiNotRunYet"),"muted"));
+    return;
+  }
+  const [vKey,vTone]=verdictMeta[tr.verdict]??["verdictReview","info"];
+  const head=element("div",undefined,"ai-inline-head");
+  head.append(
+    pill(t(vKey),vTone),
+    pill(t(confidenceKey[tr.confidence]??"confMed"),"neutral"),
+    mono(`${tr.provider_name||""}${tr.model?` · ${tr.model}`:""}`)
+  );
+  const nodes=[head,element("div",tr.summary)];
+  if(tr.steps?.length){
+    const ul=element("ul",undefined,"ai-steps");
+    for(const st of tr.steps)ul.append(element("li",st));
+    nodes.push(ul);
+  }
+  body.replaceChildren(...nodes);
+}
+
+async function runSingleAlertAI(ev, btn, force=false, inDialog=false){
+  if(writing||!ev?.id)return;
+  writing=true;
+  const origText=btn?.textContent;
+  if(btn){btn.disabled=true;btn.textContent=t("aiRunning");}
+  if(inDialog){$("rd-error").hidden=true;}else notice("alerts-message");
+  try{
+    const res=await request(`/api/v1/alerts/${encodeURIComponent(ev.id)}/analyze`,{method:"POST",body:{force}});
+    await refreshOverview();
+    if(res?.triage){
+      ev.ai=res.triage;
+      if(resolveModalState?.events?.length===1&&resolveModalState.events[0].id===ev.id){
+        resolveModalState.events[0].ai=res.triage;
+        renderResolveDialogAI();
+      }
+    }
+  }catch(e){
+    if(inDialog){
+      $("rd-error").hidden=false;
+      $("rd-error").textContent=t("aiAnalyzeErr",e.detail||e.message);
+    }else{
+      notice("alerts-message","aiAnalyzeErr","danger",e.detail||e.message);
+    }
+  }finally{
+    writing=false;
+    if(btn){btn.disabled=false;btn.textContent=origText;}
+  }
 }
 
 function syncResolveDialogPills(){
@@ -717,8 +833,19 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
     const n=byID.get(e.node_id);
     const tdNode=tr.insertCell();tdNode.className="col-node";
     tdNode.append(n?stacked(nodeText(n),n.group||""):mono(e.node_id));
-    tr.insertCell().append(mono(e.target_ip));
-    tr.insertCell().append(e.message||"—");
+    const tdIP=tr.insertCell();tdIP.className="col-ip";
+    tdIP.append(mono(e.target_ip));
+    const detailCell=element("div");
+    detailCell.append(element("div",e.message||"—"));
+    if(e.ai){
+      const [vKey,vTone]=verdictMeta[e.ai.verdict]??["verdictReview","info"];
+      const aiCard=element("div",undefined,"ai-inline");
+      const aiHead=element("div",undefined,"ai-inline-head");
+      aiHead.append(pill(t(vKey),vTone),element("span",e.ai.model||e.ai.provider_name||"AI","muted mono"));
+      aiCard.append(aiHead,element("div",e.ai.summary));
+      detailCell.append(aiCard);
+    }
+    tr.insertCell().append(detailCell);
 
     const disp=element("div",undefined,"status-cell");
     const dispHead=element("div",undefined,"status-cell-head");
@@ -763,6 +890,11 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
           const bEdit=element("button",t("editNote"));bEdit.type="button";
           bEdit.addEventListener("click",()=>openResolveDialog([e],st));
           ops.append(bReopen,bEdit);
+        }
+        if(overview?.ai_ready&&!e.ai&&isPendingAlert(e)){
+          const bAI=element("button",t("runAiTriage"));bAI.type="button";
+          bAI.addEventListener("click",()=>runSingleAlertAI(e,bAI,false,false));
+          ops.append(bAI);
         }
       }else{
         ops.append(mono("—"));
@@ -1052,17 +1184,152 @@ async function deleteNotifyChannel(ch,btn){
   }catch(e){notice("notify-message","notifySaveErr","danger",e.detail||e.message);}
   finally{writing=false;btn.disabled=false;}
 }
-function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","notify-message","retention-message"])renderNotice(id);}
+function applyAIPresetDefaults(presetKey){
+  if(editingAIProviderId)return;
+  const p=aiPresets[presetKey];
+  if(!p)return;
+  $("ap-protocol").value=p.protocol;
+  $("ap-url").value=p.url;
+  $("ap-model").value=p.model;
+  if(!$("ap-name").value.trim()&&p.name)$("ap-name").value=p.name;
+}
+function resetAIProviderForm(){
+  editingAIProviderId=null;
+  $("ap-heading").textContent=t("addAiProvider");
+  $("ap-submit").textContent=t("saveAiProvider");
+  $("ap-cancel").hidden=true;
+  $("ap-preset").value="openai";
+  $("ap-name").value="";
+  $("ap-key").value="";
+  $("ap-clear-key").checked=false;
+  $("ap-clear-key-wrap").hidden=true;
+  $("ap-key-hint").hidden=true;
+  $("ap-enabled").checked=true;
+  applyAIPresetDefaults("openai");
+}
+function editAIProvider(p){
+  editingAIProviderId=p.id;
+  $("ap-heading").textContent=t("editAiProvider",p.name||p.id);
+  $("ap-submit").textContent=t("updateAiProvider");
+  $("ap-cancel").hidden=false;
+  $("ap-preset").value=p.preset||"custom";
+  $("ap-protocol").value=p.protocol||"openai";
+  $("ap-name").value=p.name||"";
+  $("ap-url").value=p.base_url||"";
+  $("ap-model").value=p.model||"";
+  $("ap-key").value="";
+  $("ap-clear-key").checked=false;
+  $("ap-clear-key-wrap").hidden=!p.api_key_set;
+  if(p.api_key_set){$("ap-key-hint").textContent=t("keepSavedKey",p.api_key_masked||"****");$("ap-key-hint").hidden=false;}
+  else $("ap-key-hint").hidden=true;
+  $("ap-enabled").checked=p.enabled!==false;
+  $("ai-provider-form").scrollIntoView({behavior:"smooth",block:"nearest"});
+}
+function renderAI(){
+  if(!aiData)return;
+  const writable=canWriteAdmin();
+  const badge=$("ai-usage-badge");
+  badge.hidden=false;
+  badge.textContent=t("aiUsage",number(aiData.used_this_hour??0),number(aiData.max_per_hour??30));
+  const allow=aiData.allow_local_prefixes??[];
+  $("ai-local-allow").hidden=!allow.length;
+  if(allow.length)$("ai-local-allow").textContent=t("localAllowHint",allow.join(" , "));
+  if(!writable&&!notices.has("ai-message"))notice("ai-message","aiReadOnlyToken","info");
+  $("ai-policy-form").hidden=!writable;
+  $("ai-provider-form").hidden=!writable;
+
+  const providers=aiData.providers??[];
+  const defSel=$("ai-default-provider");
+  const opts=[new Option(t("aiNoDefault"),""),...providers.map(p=>new Option(`${p.name} (${p.model})`,p.id))];
+  defSel.replaceChildren(...opts);
+  defSel.value=aiData.default_provider_id||"";
+  $("ai-max-hour").value=aiData.max_per_hour??30;
+  $("ai-lang").value=aiData.language||"zh-CN";
+  $("ai-auto").checked=Boolean(aiData.auto_analyze);
+  const autoSevs=new Set(aiData.auto_severities??["P0"]);
+  $("ai-auto-p0").checked=autoSevs.has("P0");
+  $("ai-auto-p1").checked=autoSevs.has("P1");
+  $("ai-auto-p2").checked=autoSevs.has("P2");
+
+  const rows=providers.map(p=>{
+    const isDef=aiData.default_provider_id===p.id;
+    const nameCell=element("div",undefined,"status-cell");
+    const nameHead=element("div",undefined,"status-cell-head");
+    nameHead.append(element("strong",p.name||p.id));
+    if(isDef)nameHead.append(pill(t("aiDefaultBadge"),"info"));
+    nameCell.append(nameHead,element("span",p.enabled?t("chEnabled"):t("chDisabled"),"sub"));
+    const ops=element("div",undefined,"row-actions");
+    if(writable){
+      const bTest=element("button",t("btnTest"));bTest.type="button";bTest.addEventListener("click",()=>runAITest(p,bTest));
+      const bEdit=element("button",t("btnEdit"));bEdit.type="button";bEdit.addEventListener("click",()=>editAIProvider(p));
+      const bTog=element("button",t(p.enabled?"btnDisable":"btnEnable"));bTog.type="button";bTog.addEventListener("click",()=>toggleAIProvider(p,bTog));
+      const bDel=element("button",t("btnDelete"),"danger-btn");bDel.type="button";bDel.addEventListener("click",()=>deleteAIProvider(p,bDel));
+      ops.append(bTest);
+      if(!isDef&&p.enabled){
+        const bDef=element("button",t("btnSetDefault"));bDef.type="button";bDef.addEventListener("click",()=>setDefaultAIProvider(p,bDef));
+        ops.append(bDef);
+      }
+      ops.append(bEdit,bTog,bDel);
+    }else ops.append(mono("—"));
+    return [
+      nameCell,
+      mono(p.protocol),
+      mono(p.base_url),
+      mono(p.model),
+      p.api_key_set?mono(p.api_key_masked||"****"):element("span",t("keyNotSet"),"muted"),
+      ops,
+    ];
+  });
+  table("ai-table","aiTriage",["aiProviderName","colProtocol","colEndpoint","colModel","colApiKey","colOps"],rows,"noAiProviders");
+  if(!editingAIProviderId){$("ap-heading").textContent=t("addAiProvider");$("ap-submit").textContent=t("saveAiProvider");}
+}
+async function runAITest(p,btn){
+  if(writing)return;writing=true;btn.disabled=true;notice("ai-message");
+  try{
+    const res=await request(`${api.aiProviders}/${encodeURIComponent(p.id)}/test`,{method:"POST",body:{}});
+    if(res?.ok)notice("ai-message","aiTestOk","ok",p.name||p.id,number(res.latency_ms??0));
+    else notice("ai-message","aiTestFail","danger",p.name||p.id,res?.error||"error");
+  }catch(e){notice("ai-message","aiTestFail","danger",p.name||p.id,e.detail||e.message);}
+  finally{writing=false;btn.disabled=false;}
+}
+async function setDefaultAIProvider(p,btn){
+  if(writing)return;writing=true;btn.disabled=true;notice("ai-message");
+  try{
+    aiData=await request(api.aiSettings,{method:"PUT",body:{default_provider_id:p.id}});
+    notice("ai-message","aiPolicySaved","ok");await refreshOverview();
+  }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
+  finally{writing=false;btn.disabled=false;}
+}
+async function toggleAIProvider(p,btn){
+  if(writing)return;writing=true;btn.disabled=true;notice("ai-message");
+  try{
+    aiData=await request(`${api.aiProviders}/${encodeURIComponent(p.id)}`,{method:"PUT",body:{name:p.name,preset:p.preset,protocol:p.protocol,base_url:p.base_url,model:p.model,enabled:!p.enabled}});
+    notice("ai-message","aiProviderSaved","ok");await refreshOverview();
+  }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
+  finally{writing=false;btn.disabled=false;}
+}
+async function deleteAIProvider(p,btn){
+  if(writing||!window.confirm(t("confirmDeleteAi",p.name||p.id)))return;
+  writing=true;btn.disabled=true;notice("ai-message");
+  try{
+    aiData=await request(`${api.aiProviders}/${encodeURIComponent(p.id)}`,{method:"DELETE"});
+    if(editingAIProviderId===p.id)resetAIProviderForm();
+    notice("ai-message","aiProviderDeleted","ok");await refreshOverview();
+  }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
+  finally{writing=false;btn.disabled=false;}
+}
+
+function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message"])renderNotice(id);}
 function setLoginDisabled(disabled){for(const btn of document.querySelectorAll('#password-form [type="submit"], #token-form [type="submit"]'))btn.disabled=disabled;}
 function lockout(seconds){lockUntil=Date.now()+seconds*1000;setLoginDisabled(true);const update=()=>{const remaining=Math.max(0,Math.ceil((lockUntil-Date.now())/1000));if(remaining){notice("login-message","locked","danger",()=>number(remaining));setTimeout(update,Math.min(1000,remaining*1000));}else{loginBusy=false;setLoginDisabled(false);notice("login-message","lockEnded","info");}};update();}
 function renderLogin(){const enabled=session?.password_login_enabled===true;$("password-form").hidden=!enabled;$("token-details").hidden=false;$("token-details").open=!enabled;$("token-form").hidden=false;$("login").hidden=false;$("startup").hidden=true;$("dashboard").hidden=true;}
-function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;notificationsData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
+function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;notificationsData=null;aiData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
 async function checkSession(){try{session=await request(api.session);$("version").textContent=session.version?`v${session.version}`:"";$("retention-form").hidden=false;$("version").hidden=!session.version;if(session.authenticated){$("startup").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;$("account").hidden=false;$("username-badge").textContent=session.username||t("tokenUser");if(!overview)await refreshAll();else render();}else{$("account").hidden=true;renderLogin();}}catch{session=null;$("startup-message").textContent=t("sessionError");$("retry").hidden=false;}}
 async function refreshOverview(){overview=await request(api.overview);updated=new Date().toISOString();render();}
-async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="retention")retention=await request(api.retention,{signal:panelRequest.signal});render();}
-async function refreshAll(){if(refreshRequest)return;refreshRequest=true;notice("dashboard-message");if(!overview)render();try{await refreshOverview();if(["audit","notifications","retention"].includes(activeTab))await refreshPanel();}catch(e){if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");}finally{refreshRequest=false;render();}}
-function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}render();if(["audit","notifications","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
-function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","retention-message"])renderNotice(id);render();}
+async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="ai")aiData=await request(api.aiSettings,{signal:panelRequest.signal});else if(activeTab==="retention")retention=await request(api.retention,{signal:panelRequest.signal});render();}
+async function refreshAll(){if(refreshRequest)return;refreshRequest=true;notice("dashboard-message");if(!overview)render();try{await refreshOverview();if(["audit","notifications","ai","retention"].includes(activeTab))await refreshPanel();}catch(e){if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");}finally{refreshRequest=false;render();}}
+function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}render();if(["audit","notifications","ai","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
+function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message"])renderNotice(id);render();}
 
 document.documentElement.dataset.theme=preference("vpsguard_theme",["system","light","dark"],"system");$("theme").value=document.documentElement.dataset.theme;$("theme").addEventListener("change",()=>{document.documentElement.dataset.theme=$("theme").value;persist("vpsguard_theme",$("theme").value);});
 $("language").addEventListener("click",()=>{lang=lang==="zh-CN"?"en":"zh-CN";persist("vpsguard_lang",lang);paintLanguage();});
@@ -1109,6 +1376,22 @@ for(const btn of document.querySelectorAll("#rd-res-group .choice-pill")){
 const closeResolveDialog=()=>{const dlg=$("resolve-dialog");if(dlg.open)dlg.close();resolveModalState=null;};
 $("rd-close").addEventListener("click",closeResolveDialog);
 $("rd-cancel").addEventListener("click",closeResolveDialog);
+$("rd-ai-run").addEventListener("click",()=>{
+  const single=resolveModalState?.events?.length===1?resolveModalState.events[0]:null;
+  if(single)runSingleAlertAI(single,$("rd-ai-run"),Boolean(single.ai),true);
+});
+$("rd-ai-apply").addEventListener("click",()=>{
+  const single=resolveModalState?.events?.length===1?resolveModalState.events[0]:null;
+  const tr=single?.ai;
+  if(!tr)return;
+  if(["resolved","ignored","investigating"].includes(tr.suggested_act))resolveModalState.targetStatus=tr.suggested_act;
+  if(tr.suggested_res)resolveModalState.resolution=tr.suggested_res;
+  $("rd-note").value=tr.summary.slice(0,250);
+  syncResolveDialogPills();
+  $("rd-error").hidden=false;
+  $("rd-error").className="notice info";
+  $("rd-error").textContent=t("aiApplied");
+});
 $("resolve-form").addEventListener("submit",async ev=>{
   ev.preventDefault();
   if(!resolveModalState||writing)return;
@@ -1116,6 +1399,7 @@ $("resolve-form").addEventListener("submit",async ev=>{
   const {eventIds,hasP0,targetStatus,resolution}=resolveModalState;
   if(hasP0&&(targetStatus==="resolved"||targetStatus==="ignored")&&!resolution&&!note){
     $("rd-error").hidden=false;
+    $("rd-error").className="notice danger";
     $("rd-error").textContent=t("p0NeedReason");
     return;
   }
@@ -1123,6 +1407,50 @@ $("resolve-form").addEventListener("submit",async ev=>{
   const ok=await submitAlertStatus({event_ids:eventIds,status:targetStatus,resolution,note},$("rd-submit"),activeTab==="alerts"?"alerts-message":"dashboard-message");
   if(ok)closeResolveDialog();
 });
+
+$("ap-preset").addEventListener("change",()=>applyAIPresetDefaults($("ap-preset").value));
+$("ap-cancel").addEventListener("click",resetAIProviderForm);
+$("ai-policy-form").addEventListener("submit",async ev=>{
+  ev.preventDefault();if(writing)return;notice("ai-message");
+  const sevs=["P0","P1","P2"].filter(s=>$(`ai-auto-${s.toLowerCase()}`).checked);
+  if(!sevs.length){notice("ai-message","notifyNeedSev");return;}
+  writing=true;$("ai-policy-submit").disabled=true;
+  try{
+    aiData=await request(api.aiSettings,{method:"PUT",body:{
+      default_provider_id:$("ai-default-provider").value,
+      auto_analyze:$("ai-auto").checked,
+      auto_severities:sevs,
+      max_per_hour:Number($("ai-max-hour").value),
+      language:$("ai-lang").value,
+    }});
+    notice("ai-message","aiPolicySaved","ok");render();
+  }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
+  finally{writing=false;$("ai-policy-submit").disabled=false;}
+});
+$("ai-provider-form").addEventListener("submit",async ev=>{
+  ev.preventDefault();if(writing)return;notice("ai-message");
+  const payload={
+    name:$("ap-name").value.trim(),
+    preset:$("ap-preset").value,
+    protocol:$("ap-protocol").value,
+    base_url:$("ap-url").value.trim(),
+    model:$("ap-model").value.trim(),
+    enabled:$("ap-enabled").checked,
+  };
+  const keyVal=$("ap-key").value.trim();
+  if(keyVal)payload.api_key=keyVal;
+  if($("ap-clear-key").checked)payload.clear_api_key=true;
+  writing=true;$("ap-submit").disabled=true;
+  try{
+    const target=editingAIProviderId?`${api.aiProviders}/${encodeURIComponent(editingAIProviderId)}`:api.aiProviders;
+    aiData=await request(target,{method:editingAIProviderId?"PUT":"POST",body:payload});
+    resetAIProviderForm();
+    notice("ai-message","aiProviderSaved","ok");
+    await refreshOverview();
+  }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
+  finally{writing=false;$("ap-submit").disabled=false;}
+});
+resetAIProviderForm();
 
 $("nf-kind").addEventListener("change",()=>syncNotifyFormFields(true));
 $("nf-cancel").addEventListener("click",resetNotifyForm);

@@ -50,6 +50,7 @@ type OverviewEvent struct {
 	Note       string      `json:"note,omitempty"`
 	UpdatedBy  string      `json:"updated_by,omitempty"`
 	UpdatedAt  *time.Time  `json:"updated_at,omitempty"`
+	AI         *AITriage   `json:"ai,omitempty"`
 }
 
 var allowedAlertResolutions = []string{

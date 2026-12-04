@@ -180,6 +180,15 @@ func ValidateTargetURL(rawURL string, allowLocalPrefixes []string) error {
 }
 
 func safeClient(rawURL string, allowLocalPrefixes []string) (*http.Client, error) {
+	return SafeHTTPClient(rawURL, allowLocalPrefixes, 5*time.Second)
+}
+
+// SafeHTTPClient builds an HTTP client enforcing the public-HTTPS / explicit-local-allowlist
+// dial guard with a caller-specified timeout (default 5s).
+func SafeHTTPClient(rawURL string, allowLocalPrefixes []string, timeout time.Duration) (*http.Client, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	sample := strings.NewReplacer("{{message}}", "example", "{{node}}", "node1", "{{severity}}", "P0", "{{rule}}", "TEST").Replace(rawURL)
 	u, err := url.Parse(sample)
 	if err != nil {
@@ -195,7 +204,7 @@ func safeClient(rawURL string, allowLocalPrefixes []string) (*http.Client, error
 	if !allowLocal && u.Scheme != "https" {
 		return nil, errors.New("notification URL must use https unless explicitly allowlisted")
 	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: min(timeout, 10*time.Second)}
 	transport := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -236,7 +245,7 @@ func safeClient(rawURL string, allowLocalPrefixes []string) (*http.Client, error
 		},
 	}
 	return &http.Client{
-		Timeout:   5 * time.Second,
+		Timeout:   timeout,
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
