@@ -72,31 +72,54 @@ const copy = {
   alertUpdatedSkipP0: ["已处理 {0} 条 P1/P2 告警（自动跳过 {1} 条 P0 高危告警，请单独确认）。", "Updated {0} P1/P2 alert(s) (skipped {1} P0 alert(s) for explicit review)."],
   alertUpdateErr: ["更新告警状态失败：{0}", "Could not update alert status: {0}"],
   aiTriage: ["AI 研判", "AI triage"],
-  aiGuardTitle: ["可选自带 API 密钥（BYOK）做只读安全研判，默认完全关闭", "Optional Bring-Your-Own-Key (BYOK) read-only AI triage, off by default"],
-  aiGuardNote: ["未启用时零外联；AI 仅生成排查建议供人工采纳，绝不自动改防火墙或关闭 P0；密钥 0600 脱敏存储并内置 SSRF 与每小时限额保护。", "Zero outbound calls when off. AI generates read-only advice for human approval, never mutates firewall rules or closes P0, with 0600 masked keys, SSRF, and hourly cap guards."],
-  aiDefaultProvider: ["默认研判渠道", "Default provider"], aiNoDefault: ["自动选择首个启用渠道", "Auto-select first enabled"],
-  aiMaxPerHour: ["每小时调用上限（次）", "Max calls per hour"], aiOutputLang: ["研判输出语言", "Output language"],
-  langZh: ["简体中文", "Simplified Chinese"], langEn: ["English", "English"],
-  aiAutoAnalyze: ["收到新告警时自动生成研判建议（不改告警状态）", "Auto-analyze new alerts (read-only advice, never mutates status)"],
-  aiAutoSevs: ["自动研判级别", "Auto severities"], saveAiPolicy: ["保存研判策略", "Save AI policy"],
-  aiUsage: ["本小时已用 {0} / {1}", "Hourly usage {0} / {1}"],
-  addAiProvider: ["新增 AI 渠道", "Add AI provider"], editAiProvider: ["编辑 AI 渠道：{0}", "Edit AI provider: {0}"],
-  aiPreset: ["渠道预设", "Preset"], aiProtocol: ["接口协议", "Protocol"], aiProviderName: ["渠道名称", "Provider name"],
-  aiProviderNamePh: ["例如：DeepSeek 研判 / OpenAI 主力", "e.g. DeepSeek Triage / OpenAI Primary"],
-  presetQwen: ["通义千问 (DashScope)", "Qwen (DashScope)"], presetZhipu: ["智谱 GLM", "Zhipu GLM"],
-  presetOllama: ["本地 Ollama / 私有网关", "Local Ollama / Private"], presetCustom: ["自定义 OpenAI 兼容", "Custom OpenAI-compatible"],
+  aiStateOff: ["未启用", "Off"], aiStateReady: ["已就绪", "Ready"], aiStatePaused: ["已暂停", "Paused"],
+  aiHeroOffSub: ["接入任意主流大模型 API，一键研判告警真伪并生成排查步骤；默认关闭，不产生外部请求。", "Connect any LLM API to triage alerts and get step-by-step advice. Off by default with zero outbound calls."],
+  aiHeroReadySub: ["当前主力：{0}（{1}）· 已可在「告警记录」与处置弹窗中一键研判。", "Active provider: {0} ({1}) · Ready for one-click triage in Alert history and the resolve dialog."],
+  aiHeroPausedSub: ["已有渠道但当前均已停用；启用任意渠道即可恢复告警研判。", "Providers exist but all are disabled. Enable any provider to resume triage."],
+  addAiProviderBtn: ["+ 添加模型渠道", "+ Add provider"],
+  aiConfiguredTitle: ["已接入的模型渠道", "Connected providers"],
+  aiStep1Title: ["第 1 步：选择模型服务并填入 API 密钥", "Step 1: Choose a provider and paste your API key"],
+  aiStep1Sub: ["选好服务商会自动填好接口地址与推荐模型，只需粘贴密钥即可启用。", "Presets auto-fill endpoint and recommended models—just paste your key to get started."],
+  aiAddTitle: ["添加新的模型渠道", "Add another AI provider"],
+  aiAddSub: ["可接入多个模型随时切换主力，留空高级选项即可按预设自动填充。", "Add multiple providers and switch the default anytime."],
+  aiChoosePreset: ["选择服务商", "Choose provider"],
+  aiAdvancedSummary: ["高级设置（接口地址、协议与自定义名称）", "Advanced settings (Base URL, protocol, display name)"],
+  aiApiKeyNewPh: ["粘贴你的 API 密钥（如 sk-...）", "Paste your API key (e.g. sk-...)"],
+  aiApiKeyOllamaPh: ["本地模型通常无需填写密钥（可选）", "Optional for local Ollama endpoints"],
+  aiApiKeyEditPh: ["留空则沿用已保存密钥", "Leave blank to keep saved key"],
+  saveAndTestAi: ["保存并测试连接", "Save & test connection"], saveOnly: ["仅保存", "Save only"],
+  aiSavingTesting: ["正在保存并测试…", "Saving & testing…"],
+  aiSavedAndTestedOk: ["已保存并连通「{0}」（耗时 {1} ms），现在可前往「告警记录」一键研判。", "Saved & connected to \"{0}\" ({1} ms). Ready to use in Alert history."],
+  aiSavedTestFail: ["渠道已保存，但连通测试未通过（{0}）：{1}", "Saved, but connection test failed ({0}): {1}"],
+  aiPolicyTitle: ["研判规则与限额", "Triage rules & quota"],
+  aiTriggerMode: ["触发方式", "Trigger mode"],
+  aiModeManualTitle: ["仅手动点击（推荐）", "Manual only (Recommended)"],
+  aiModeManualDesc: ["只在你点「AI 研判」时调用模型，平时零开销。", "Calls the model only when you click AI triage. Zero idle cost."],
+  aiModeAutoTitle: ["新告警自动研判", "Auto-analyze new alerts"],
+  aiModeAutoDesc: ["收到选中级别的新告警时自动生成只读建议，不改状态。", "Automatically generates read-only advice for selected severities."],
+  aiDefaultProvider: ["默认主力渠道", "Default provider"], aiNoDefault: ["自动选择首个启用渠道", "Auto-select first enabled"],
+  aiMaxPerHour: ["每小时上限（次）", "Max calls / hour"], aiOutputLang: ["输出语言", "Output language"],
+  langZh: ["简体中文", "简体中文"], langEn: ["English", "English"],
+  aiAutoSevs: ["自动研判级别", "Auto severities"], saveAiPolicy: ["保存规则", "Save rules"],
+  aiUsage: ["本小时用量 {0} / {1}", "Hourly {0} / {1}"],
+  aiHowItWorksTitle: ["配置后如何使用与安全边界", "How it works & safety guardrails"],
+  aiGuideUseTitle: ["在告警记录里一键研判", "One-click triage on alerts"],
+  aiGuideUseDesc: ["启用后，告警行与处置弹窗会出现「AI 研判」按钮，生成真伪判断与排查步骤，点「采纳建议」即可回填处置表单。", "Once enabled, an AI triage button appears on alerts and in the resolve dialog to draft a verdict and checklist."],
+  aiGuideSafeTitle: ["只读建议，绝不越权执行", "Read-only advice, never auto-mutates"],
+  aiGuideSafeDesc: ["AI 不会自动修改防火墙、不会自动关闭 P0 告警；所有外部报文均隔离防提示词注入，最终处置权始终在你手中。", "AI never touches firewall rules or closes P0 alerts automatically; untrusted payloads are isolated against prompt injection."],
+  aiGuideKeyTitle: ["密钥脱敏与预算熔断", "Masked keys & hourly budget fuse"],
+  aiGuideKeyDesc: ["API 密钥仅以 0600 权限保存在本机状态目录，前端永不回显明文；内置公网 HTTPS 防 SSRF 校验与每小时调用上限。", "Keys are saved 0600 locally and masked in the UI, guarded by public-HTTPS SSRF checks and an hourly call cap."],
+  addAiProvider: ["新增 AI 渠道", "Add AI provider"], editAiProvider: ["编辑渠道：{0}", "Edit provider: {0}"],
+  aiProtocol: ["接口协议", "Protocol"], aiProviderName: ["渠道显示名称", "Display name"],
+  aiProviderNamePh: ["例如：DeepSeek 主力 / OpenAI 备用", "e.g. DeepSeek Primary"],
   protoOpenAI: ["OpenAI 兼容 (/chat/completions)", "OpenAI-compatible (/chat/completions)"],
   protoAnthropic: ["Anthropic Messages (/messages)", "Anthropic Messages (/messages)"],
   protoGemini: ["Google Gemini (Header Auth)", "Google Gemini (Header Auth)"],
-  aiBaseUrl: ["API Base URL", "API Base URL"], aiModel: ["模型名称", "Model"], aiApiKey: ["API 密钥", "API key"],
-  aiApiKeyPh: ["留空表示不修改已存密钥（本地 Ollama 可不填）", "Leave blank to keep saved key (optional for local Ollama)"],
+  aiBaseUrl: ["API Base URL", "API Base URL"], aiModel: ["使用模型", "Model"], aiApiKey: ["API 密钥", "API key"],
   keepSavedKey: ["已保存脱敏密钥：{0}（留空沿用原密钥）", "Saved key: {0} (leave blank to keep)"],
-  saveAiProvider: ["保存渠道", "Save provider"], updateAiProvider: ["更新渠道", "Update provider"],
-  colProtocol: ["协议", "Protocol"], colEndpoint: ["接口地址", "Endpoint"], colModel: ["模型", "Model"], colApiKey: ["密钥", "API key"],
-  noAiProviders: ["尚未配置 AI 渠道（当前为关闭状态，不产生任何外部请求）。如需使用，可在下方填入任意主流大模型 API 密钥。", "No AI providers configured (feature is off with zero outbound calls). Add a provider below to enable on-demand alert triage."],
-  aiDefaultBadge: ["默认", "Default"], btnSetDefault: ["设为默认", "Set default"], keyNotSet: ["未设置", "Not set"],
+  aiDefaultBadge: ["主力默认", "Default"], btnSetDefault: ["设为默认", "Set default"], keyNotSet: ["未设密钥", "No key"],
   aiReadOnlyToken: ["当前为只读令牌会话，仅管理员密码登录可配置 AI 渠道与密钥。", "Read-token sessions can view masked AI config only; sign in with an admin password to edit."],
-  aiPolicySaved: ["AI 研判策略已保存。", "AI triage policy saved."], aiProviderSaved: ["AI 渠道已保存。", "AI provider saved."],
+  aiPolicySaved: ["研判规则已保存。", "AI triage rules saved."], aiProviderSaved: ["AI 渠道已保存。", "AI provider saved."],
   aiProviderDeleted: ["AI 渠道已删除。", "AI provider deleted."], aiSaveErr: ["保存 AI 配置失败：{0}", "Could not save AI config: {0}"],
   aiTestOk: ["连通性测试成功（{0}，耗时 {1} ms）。", "Connection OK ({0}, {1} ms)."],
   aiTestFail: ["连通性测试失败（{0}）：{1}", "Connection failed ({0}): {1}"],
@@ -194,17 +217,18 @@ const api = {
   alertStatus:"/api/v1/alerts/status",
   aiSettings:"/api/v1/settings/ai", aiProviders:"/api/v1/settings/ai/providers"
 };
-const aiPresets = {
-  openai:     { protocol:"openai",    url:"https://api.openai.com/v1",                             model:"gpt-4o-mini",            name:"OpenAI" },
-  deepseek:   { protocol:"openai",    url:"https://api.deepseek.com/v1",                           model:"deepseek-chat",          name:"DeepSeek" },
-  qwen:       { protocol:"openai",    url:"https://dashscope.aliyuncs.com/compatible-mode/v1",     model:"qwen-plus",              name:"通义千问" },
-  zhipu:      { protocol:"openai",    url:"https://open.bigmodel.cn/api/paas/v4",                  model:"glm-4-flash",            name:"智谱 GLM" },
-  anthropic:  { protocol:"anthropic", url:"https://api.anthropic.com/v1",                          model:"claude-3-5-haiku-latest",name:"Anthropic Claude" },
-  gemini:     { protocol:"gemini",    url:"https://generativelanguage.googleapis.com/v1beta",      model:"gemini-2.0-flash",       name:"Google Gemini" },
-  openrouter: { protocol:"openai",    url:"https://openrouter.ai/api/v1",                          model:"openai/gpt-4o-mini",     name:"OpenRouter" },
-  ollama:     { protocol:"openai",    url:"http://127.0.0.1:11434/v1",                             model:"qwen2.5:7b",             name:"Local Ollama" },
-  custom:     { protocol:"openai",    url:"",                                                      model:"",                       name:"" },
-};
+const aiPresetList = [
+  { key:"deepseek",   label:["DeepSeek","DeepSeek"],         desc:["性价比高 · 中文强","Fast & cost-effective"], tag:"OpenAI",    protocol:"openai",    url:"https://api.deepseek.com/v1",                       models:["deepseek-chat","deepseek-reasoner"] },
+  { key:"openai",     label:["OpenAI","OpenAI"],             desc:["官方 GPT 系列","Official GPT models"],       tag:"OpenAI",    protocol:"openai",    url:"https://api.openai.com/v1",                         models:["gpt-4o-mini","gpt-4.1-mini","gpt-4.1"] },
+  { key:"qwen",       label:["通义千问","Qwen"],              desc:["阿里云百炼接口","Alibaba DashScope"],        tag:"OpenAI",    protocol:"openai",    url:"https://dashscope.aliyuncs.com/compatible-mode/v1", models:["qwen-plus","qwen-turbo","qwen-max"] },
+  { key:"zhipu",      label:["智谱 GLM","Zhipu GLM"],         desc:["免费/低价 Flash","Fast GLM series"],         tag:"OpenAI",    protocol:"openai",    url:"https://open.bigmodel.cn/api/paas/v4",              models:["glm-4-flash","glm-4-plus"] },
+  { key:"anthropic",  label:["Claude","Claude"],             desc:["Anthropic 官方","Anthropic native"],         tag:"Anthropic", protocol:"anthropic", url:"https://api.anthropic.com/v1",                      models:["claude-3-5-haiku-latest","claude-sonnet-4-20250514"] },
+  { key:"gemini",     label:["Gemini","Gemini"],             desc:["Google 官方接口","Google native"],           tag:"Gemini",    protocol:"gemini",    url:"https://generativelanguage.googleapis.com/v1beta",  models:["gemini-2.0-flash","gemini-2.5-flash"] },
+  { key:"openrouter", label:["OpenRouter","OpenRouter"],     desc:["一站式聚合网关","Multi-model router"],       tag:"OpenAI",    protocol:"openai",    url:"https://openrouter.ai/api/v1",                      models:["openai/gpt-4o-mini","deepseek/deepseek-chat"] },
+  { key:"ollama",     label:["本地 Ollama","Local Ollama"],   desc:["本机私有部署免 Key","Local / self-hosted"],   tag:"Local",     protocol:"openai",    url:"http://127.0.0.1:11434/v1",                         models:["qwen2.5:7b","llama3.1:8b"] },
+  { key:"custom",     label:["自定义接口","Custom"],          desc:["任意兼容网关/中转","Any compatible proxy"],  tag:"Custom",    protocol:"openai",    url:"",                                                  models:[] },
+];
+const aiPresets = Object.fromEntries(aiPresetList.map(p => [p.key, p]));
 const verdictMeta = {
   true_positive:         ["verdictTrue",       "danger"],
   likely_false_positive: ["verdictFalse",      "ok"],
@@ -221,6 +245,7 @@ async function request(path,{method="GET",body,signal}={}) {
 
 let session, overview, audit, retention, notificationsData, aiData, updated, refreshRequest, panelRequest;
 let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
+let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN";
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
 let resolveModalState=null; // { eventIds, hasP0, targetStatus, resolution, events }
@@ -1184,104 +1209,230 @@ async function deleteNotifyChannel(ch,btn){
   }catch(e){notice("notify-message","notifySaveErr","danger",e.detail||e.message);}
   finally{writing=false;btn.disabled=false;}
 }
-function applyAIPresetDefaults(presetKey){
-  if(editingAIProviderId)return;
+function renderAIPresetGrid(){
+  const grid=$("ap-preset-grid");
+  if(!grid)return;
+  grid.replaceChildren(...aiPresetList.map(p=>{
+    const btn=element("button",undefined,"preset-card");
+    btn.type="button";
+    btn.setAttribute("role","radio");
+    btn.setAttribute("aria-checked",String(aiSelectedPreset===p.key));
+    const top=element("div",undefined,"preset-card-top");
+    top.append(element("span",p.label[localeIndex()],"preset-card-name"),element("span",p.tag,"preset-card-tag"));
+    btn.append(top,element("span",p.desc[localeIndex()],"preset-card-desc"));
+    btn.addEventListener("click",()=>{
+      aiSelectedPreset=p.key;
+      applyAIPresetDefaults(p.key, true);
+      renderAIPresetGrid();
+    });
+    return btn;
+  }));
+}
+function renderAIModelChips(){
+  const wrap=$("ap-model-chips");
+  if(!wrap)return;
+  const preset=aiPresets[aiSelectedPreset];
+  const models=preset?.models??[];
+  const cur=$("ap-model").value.trim();
+  wrap.hidden=models.length===0;
+  wrap.replaceChildren(...models.map(m=>{
+    const chip=element("button",m,"model-chip");
+    chip.type="button";
+    chip.setAttribute("aria-pressed",String(cur===m));
+    chip.addEventListener("click",()=>{$("ap-model").value=m;renderAIModelChips();});
+    return chip;
+  }));
+}
+function syncAIKeyPlaceholder(){
+  const input=$("ap-key");
+  if(!input)return;
+  if(editingAIProviderId)input.placeholder=t("aiApiKeyEditPh");
+  else if(aiSelectedPreset==="ollama")input.placeholder=t("aiApiKeyOllamaPh");
+  else input.placeholder=t("aiApiKeyNewPh");
+}
+function applyAIPresetDefaults(presetKey, userPicked=false){
   const p=aiPresets[presetKey];
   if(!p)return;
-  $("ap-protocol").value=p.protocol;
-  $("ap-url").value=p.url;
-  $("ap-model").value=p.model;
-  if(!$("ap-name").value.trim()&&p.name)$("ap-name").value=p.name;
+  if(!editingAIProviderId){
+    $("ap-protocol").value=p.protocol;
+    $("ap-url").value=p.url;
+    $("ap-model").value=p.models[0]||"";
+    $("ap-name").value=p.key==="custom"?"":p.label[localeIndex()];
+    if(userPicked||presetKey==="ollama"||presetKey==="custom"){
+      $("ap-advanced").open=(presetKey==="ollama"||presetKey==="custom");
+    }
+  }
+  syncAIKeyPlaceholder();
+  renderAIModelChips();
 }
-function resetAIProviderForm(){
+function resetAIProviderForm(keepOpen=false){
   editingAIProviderId=null;
-  $("ap-heading").textContent=t("addAiProvider");
-  $("ap-submit").textContent=t("saveAiProvider");
-  $("ap-cancel").hidden=true;
-  $("ap-preset").value="openai";
-  $("ap-name").value="";
+  aiFormOpen=keepOpen;
+  aiSelectedPreset="deepseek";
+  const hasExisting=(aiData?.providers?.length??0)>0;
+  $("ap-heading").textContent=hasExisting?t("aiAddTitle"):t("aiStep1Title");
+  $("ap-sub").textContent=hasExisting?t("aiAddSub"):t("aiStep1Sub");
+  $("ap-cancel").hidden=!hasExisting;
   $("ap-key").value="";
+  $("ap-key").type="password";
+  $("ap-key-toggle").textContent=t("show");
   $("ap-clear-key").checked=false;
   $("ap-clear-key-wrap").hidden=true;
   $("ap-key-hint").hidden=true;
   $("ap-enabled").checked=true;
-  applyAIPresetDefaults("openai");
+  $("ap-advanced").open=false;
+  applyAIPresetDefaults("deepseek", false);
+  renderAIPresetGrid();
 }
 function editAIProvider(p){
   editingAIProviderId=p.id;
+  aiFormOpen=true;
+  aiSelectedPreset=aiPresets[p.preset]?p.preset:"custom";
   $("ap-heading").textContent=t("editAiProvider",p.name||p.id);
-  $("ap-submit").textContent=t("updateAiProvider");
+  $("ap-sub").textContent=t("aiAddSub");
   $("ap-cancel").hidden=false;
-  $("ap-preset").value=p.preset||"custom";
   $("ap-protocol").value=p.protocol||"openai";
   $("ap-name").value=p.name||"";
   $("ap-url").value=p.base_url||"";
   $("ap-model").value=p.model||"";
   $("ap-key").value="";
+  $("ap-key").type="password";
+  $("ap-key-toggle").textContent=t("show");
   $("ap-clear-key").checked=false;
   $("ap-clear-key-wrap").hidden=!p.api_key_set;
   if(p.api_key_set){$("ap-key-hint").textContent=t("keepSavedKey",p.api_key_masked||"****");$("ap-key-hint").hidden=false;}
   else $("ap-key-hint").hidden=true;
   $("ap-enabled").checked=p.enabled!==false;
+  $("ap-advanced").open=true;
+  syncAIKeyPlaceholder();
+  renderAIPresetGrid();
+  renderAIModelChips();
+  renderAI();
   $("ai-provider-form").scrollIntoView({behavior:"smooth",block:"nearest"});
+}
+function syncAITriggerUI(){
+  const isAuto=$("ai-mode-auto").checked;
+  $("ai-mode-manual-card").dataset.selected=String(!isAuto);
+  $("ai-mode-auto-card").dataset.selected=String(isAuto);
+  $("ai-auto-sevs-wrap").hidden=!isAuto;
+}
+function syncAILangPills(){
+  for(const btn of document.querySelectorAll("#ai-lang-group .choice-pill")){
+    btn.setAttribute("aria-pressed",String(btn.dataset.lang===aiSelectedLang));
+  }
 }
 function renderAI(){
   if(!aiData)return;
   const writable=canWriteAdmin();
-  const badge=$("ai-usage-badge");
-  badge.hidden=false;
-  badge.textContent=t("aiUsage",number(aiData.used_this_hour??0),number(aiData.max_per_hour??30));
+  const providers=aiData.providers??[];
+  const enabledList=providers.filter(p=>p.enabled);
+  const activeProvider=enabledList.find(p=>p.id===aiData.default_provider_id)||enabledList[0]||null;
+  const hasAny=providers.length>0;
+
+  // Hero status bar
+  const statePill=$("ai-state-pill"), heroSub=$("ai-hero-sub");
+  if(activeProvider){
+    statePill.textContent=t("aiStateReady");
+    statePill.className="pill ok";
+    heroSub.textContent=t("aiHeroReadySub",activeProvider.name,activeProvider.model);
+  }else if(hasAny){
+    statePill.textContent=t("aiStatePaused");
+    statePill.className="pill warn";
+    heroSub.textContent=t("aiHeroPausedSub");
+  }else{
+    statePill.textContent=t("aiStateOff");
+    statePill.className="pill neutral";
+    heroSub.textContent=t("aiHeroOffSub");
+  }
+
+  const used=aiData.used_this_hour??0, maxH=aiData.max_per_hour??30;
+  $("ai-usage-wrap").hidden=!hasAny;
+  if(hasAny){
+    $("ai-usage-badge").textContent=t("aiUsage",number(used),number(maxH));
+    const meter=$("ai-usage-meter");
+    meter.max=Math.max(1,maxH);
+    meter.value=Math.min(maxH,used);
+  }
+  $("ai-add-toggle").hidden=!writable||!hasAny||(aiFormOpen&&!editingAIProviderId);
+  $("ai-hero-right").hidden=$("ai-usage-wrap").hidden&&$("ai-add-toggle").hidden;
+
   const allow=aiData.allow_local_prefixes??[];
   $("ai-local-allow").hidden=!allow.length;
   if(allow.length)$("ai-local-allow").textContent=t("localAllowHint",allow.join(" , "));
   if(!writable&&!notices.has("ai-message"))notice("ai-message","aiReadOnlyToken","info");
-  $("ai-policy-form").hidden=!writable;
-  $("ai-provider-form").hidden=!writable;
 
-  const providers=aiData.providers??[];
-  const defSel=$("ai-default-provider");
-  const opts=[new Option(t("aiNoDefault"),""),...providers.map(p=>new Option(`${p.name} (${p.model})`,p.id))];
-  defSel.replaceChildren(...opts);
-  defSel.value=aiData.default_provider_id||"";
-  $("ai-max-hour").value=aiData.max_per_hour??30;
-  $("ai-lang").value=aiData.language||"zh-CN";
-  $("ai-auto").checked=Boolean(aiData.auto_analyze);
-  const autoSevs=new Set(aiData.auto_severities??["P0"]);
-  $("ai-auto-p0").checked=autoSevs.has("P0");
-  $("ai-auto-p1").checked=autoSevs.has("P1");
-  $("ai-auto-p2").checked=autoSevs.has("P2");
-
-  const rows=providers.map(p=>{
-    const isDef=aiData.default_provider_id===p.id;
-    const nameCell=element("div",undefined,"status-cell");
-    const nameHead=element("div",undefined,"status-cell-head");
-    nameHead.append(element("strong",p.name||p.id));
-    if(isDef)nameHead.append(pill(t("aiDefaultBadge"),"info"));
-    nameCell.append(nameHead,element("span",p.enabled?t("chEnabled"):t("chDisabled"),"sub"));
-    const ops=element("div",undefined,"row-actions");
+  // Providers card list
+  $("ai-providers-section").hidden=!hasAny;
+  $("ai-provider-count").textContent=number(providers.length);
+  const cardsWrap=$("ai-provider-cards");
+  cardsWrap.replaceChildren(...providers.map(p=>{
+    const isDef=activeProvider?.id===p.id;
+    const card=element("article",undefined,`ai-pcard${isDef?" is-default":""}${!p.enabled?" is-disabled":""}`);
+    const main=element("div",undefined,"ai-pcard-main");
+    const head=element("div",undefined,"ai-pcard-head");
+    head.append(element("strong",p.name||p.id));
+    if(isDef)head.append(pill(t("aiDefaultBadge"),"info"));
+    head.append(pill(p.enabled?t("chEnabled"):t("chDisabled"),p.enabled?"ok":"neutral"));
+    head.append(pill(p.model,"neutral mono"));
+    const meta=element("div",undefined,"ai-pcard-meta");
+    meta.append(
+      mono(p.protocol),
+      element("span",p.api_key_set?(p.api_key_masked||"****"):t("keyNotSet"),"mono"),
+      element("span",p.base_url,"mono ai-pcard-url")
+    );
+    main.append(head,meta);
+    card.append(main);
     if(writable){
+      const ops=element("div",undefined,"row-actions");
       const bTest=element("button",t("btnTest"));bTest.type="button";bTest.addEventListener("click",()=>runAITest(p,bTest));
-      const bEdit=element("button",t("btnEdit"));bEdit.type="button";bEdit.addEventListener("click",()=>editAIProvider(p));
-      const bTog=element("button",t(p.enabled?"btnDisable":"btnEnable"));bTog.type="button";bTog.addEventListener("click",()=>toggleAIProvider(p,bTog));
-      const bDel=element("button",t("btnDelete"),"danger-btn");bDel.type="button";bDel.addEventListener("click",()=>deleteAIProvider(p,bDel));
       ops.append(bTest);
       if(!isDef&&p.enabled){
         const bDef=element("button",t("btnSetDefault"));bDef.type="button";bDef.addEventListener("click",()=>setDefaultAIProvider(p,bDef));
         ops.append(bDef);
       }
+      const bEdit=element("button",t("btnEdit"));bEdit.type="button";bEdit.addEventListener("click",()=>editAIProvider(p));
+      const bTog=element("button",t(p.enabled?"btnDisable":"btnEnable"));bTog.type="button";bTog.addEventListener("click",()=>toggleAIProvider(p,bTog));
+      const bDel=element("button",t("btnDelete"),"danger-btn");bDel.type="button";bDel.addEventListener("click",()=>deleteAIProvider(p,bDel));
       ops.append(bEdit,bTog,bDel);
-    }else ops.append(mono("—"));
-    return [
-      nameCell,
-      mono(p.protocol),
-      mono(p.base_url),
-      mono(p.model),
-      p.api_key_set?mono(p.api_key_masked||"****"):element("span",t("keyNotSet"),"muted"),
-      ops,
-    ];
-  });
-  table("ai-table","aiTriage",["aiProviderName","colProtocol","colEndpoint","colModel","colApiKey","colOps"],rows,"noAiProviders");
-  if(!editingAIProviderId){$("ap-heading").textContent=t("addAiProvider");$("ap-submit").textContent=t("saveAiProvider");}
+      card.append(ops);
+    }
+    return card;
+  }));
+
+  // Show setup form automatically when empty (progressive onboarding), or when opened/editing
+  const showForm=writable&&(!hasAny||aiFormOpen||Boolean(editingAIProviderId));
+  const provForm=$("ai-provider-form");
+  provForm.hidden=!showForm;
+  if(showForm&&!provForm.contains(document.activeElement)){
+    if(!editingAIProviderId){
+      $("ap-heading").textContent=hasAny?t("aiAddTitle"):t("aiStep1Title");
+      $("ap-sub").textContent=hasAny?t("aiAddSub"):t("aiStep1Sub");
+      $("ap-cancel").hidden=!hasAny;
+    }
+    syncAIKeyPlaceholder();
+    renderAIPresetGrid();
+    renderAIModelChips();
+  }
+
+  // Only show policy/quota form once at least one provider exists (eliminates empty-state confusion)
+  const policyForm=$("ai-policy-form");
+  policyForm.hidden=!writable||!hasAny;
+  if(writable&&hasAny&&!policyForm.contains(document.activeElement)){
+    const defSel=$("ai-default-provider");
+    const opts=[new Option(t("aiNoDefault"),""),...providers.map(p=>new Option(`${p.name} (${p.model})`,p.id))];
+    defSel.replaceChildren(...opts);
+    defSel.value=aiData.default_provider_id||"";
+    $("ai-max-hour").value=maxH;
+    aiSelectedLang=aiData.language||"zh-CN";
+    syncAILangPills();
+    $("ai-mode-auto").checked=Boolean(aiData.auto_analyze);
+    $("ai-mode-manual").checked=!aiData.auto_analyze;
+    const autoSevs=new Set(aiData.auto_severities??["P0"]);
+    $("ai-auto-p0").checked=autoSevs.has("P0");
+    $("ai-auto-p1").checked=autoSevs.has("P1");
+    $("ai-auto-p2").checked=autoSevs.has("P2");
+    syncAITriggerUI();
+  }
 }
 async function runAITest(p,btn){
   if(writing)return;writing=true;btn.disabled=true;notice("ai-message");
@@ -1313,22 +1464,86 @@ async function deleteAIProvider(p,btn){
   writing=true;btn.disabled=true;notice("ai-message");
   try{
     aiData=await request(`${api.aiProviders}/${encodeURIComponent(p.id)}`,{method:"DELETE"});
-    if(editingAIProviderId===p.id)resetAIProviderForm();
+    if(editingAIProviderId===p.id)resetAIProviderForm(false);
     notice("ai-message","aiProviderDeleted","ok");await refreshOverview();
   }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
   finally{writing=false;btn.disabled=false;}
 }
+async function saveAIProvider(andTest){
+  if(writing)return;
+  const form=$("ai-provider-form");
+  if(!form.reportValidity()){$("ap-advanced").open=true;form.reportValidity();return;}
+  notice("ai-message");
+  const presetObj=aiPresets[aiSelectedPreset];
+  const fallbackName=presetObj&&presetObj.key!=="custom"?presetObj.label[localeIndex()]:$("ap-model").value.trim();
+  const payload={
+    name:$("ap-name").value.trim()||fallbackName,
+    preset:aiSelectedPreset,
+    protocol:$("ap-protocol").value,
+    base_url:$("ap-url").value.trim(),
+    model:$("ap-model").value.trim(),
+    enabled:$("ap-enabled").checked,
+  };
+  const keyVal=$("ap-key").value.trim();
+  if(keyVal)payload.api_key=keyVal;
+  if($("ap-clear-key").checked)payload.clear_api_key=true;
 
+  writing=true;
+  const btnTest=$("ap-submit-test"), btnOnly=$("ap-submit-only");
+  btnTest.disabled=true;btnOnly.disabled=true;
+  if(andTest)btnTest.textContent=t("aiSavingTesting");
+  try{
+    const prevIDs=new Set((aiData?.providers??[]).map(p=>p.id));
+    const wasEditing=editingAIProviderId;
+    const target=wasEditing?`${api.aiProviders}/${encodeURIComponent(wasEditing)}`:api.aiProviders;
+    aiData=await request(target,{method:wasEditing?"PUT":"POST",body:payload});
+    const savedProvider=wasEditing
+      ?(aiData.providers??[]).find(p=>p.id===wasEditing)
+      :(aiData.providers??[]).find(p=>!prevIDs.has(p.id))||(aiData.providers??[]).at(-1);
+
+    resetAIProviderForm(false);
+    if(andTest&&savedProvider){
+      try{
+        const res=await request(`${api.aiProviders}/${encodeURIComponent(savedProvider.id)}/test`,{method:"POST",body:{}});
+        if(res?.ok)notice("ai-message","aiSavedAndTestedOk","ok",savedProvider.name,number(res.latency_ms??0));
+        else notice("ai-message","aiSavedTestFail","warn",savedProvider.name,res?.error||"error");
+      }catch(te){
+        notice("ai-message","aiSavedTestFail","warn",savedProvider.name,te.detail||te.message);
+      }
+    }else{
+      notice("ai-message","aiProviderSaved","ok");
+    }
+    await refreshOverview();
+  }catch(e){
+    notice("ai-message","aiSaveErr","danger",e.detail||e.message);
+  }finally{
+    writing=false;btnTest.disabled=false;btnOnly.disabled=false;
+    btnTest.textContent=t("saveAndTestAi");
+  }
+}
+
+function syncTabsScroll(){
+  const wrap=$("tabs-wrap"), nav=$("tabs-nav");
+  if(!wrap||!nav)return;
+  const maxScroll=Math.max(0,nav.scrollWidth-nav.clientWidth);
+  wrap.dataset.moreLeft=String(maxScroll>4&&nav.scrollLeft>4);
+  wrap.dataset.moreRight=String(maxScroll>4&&nav.scrollLeft<maxScroll-4);
+}
+function scrollActiveTabIntoView(){
+  const active=document.querySelector('[role="tab"][aria-selected="true"]');
+  if(active)active.scrollIntoView({behavior:"instant",block:"nearest",inline:"center"});
+  syncTabsScroll();
+}
 function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message"])renderNotice(id);}
 function setLoginDisabled(disabled){for(const btn of document.querySelectorAll('#password-form [type="submit"], #token-form [type="submit"]'))btn.disabled=disabled;}
 function lockout(seconds){lockUntil=Date.now()+seconds*1000;setLoginDisabled(true);const update=()=>{const remaining=Math.max(0,Math.ceil((lockUntil-Date.now())/1000));if(remaining){notice("login-message","locked","danger",()=>number(remaining));setTimeout(update,Math.min(1000,remaining*1000));}else{loginBusy=false;setLoginDisabled(false);notice("login-message","lockEnded","info");}};update();}
 function renderLogin(){const enabled=session?.password_login_enabled===true;$("password-form").hidden=!enabled;$("token-details").hidden=false;$("token-details").open=!enabled;$("token-form").hidden=false;$("login").hidden=false;$("startup").hidden=true;$("dashboard").hidden=true;}
 function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;notificationsData=null;aiData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
-async function checkSession(){try{session=await request(api.session);$("version").textContent=session.version?`v${session.version}`:"";$("retention-form").hidden=false;$("version").hidden=!session.version;if(session.authenticated){$("startup").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;$("account").hidden=false;$("username-badge").textContent=session.username||t("tokenUser");if(!overview)await refreshAll();else render();}else{$("account").hidden=true;renderLogin();}}catch{session=null;$("startup-message").textContent=t("sessionError");$("retry").hidden=false;}}
+async function checkSession(){try{session=await request(api.session);$("version").textContent=session.version?`v${session.version}`:"";$("retention-form").hidden=false;$("version").hidden=!session.version;if(session.authenticated){$("startup").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;$("account").hidden=false;$("username-badge").textContent=session.username||t("tokenUser");requestAnimationFrame(scrollActiveTabIntoView);if(!overview)await refreshAll();else render();}else{$("account").hidden=true;renderLogin();}}catch{session=null;$("startup-message").textContent=t("sessionError");$("retry").hidden=false;}}
 async function refreshOverview(){overview=await request(api.overview);updated=new Date().toISOString();render();}
 async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="ai")aiData=await request(api.aiSettings,{signal:panelRequest.signal});else if(activeTab==="retention")retention=await request(api.retention,{signal:panelRequest.signal});render();}
 async function refreshAll(){if(refreshRequest)return;refreshRequest=true;notice("dashboard-message");if(!overview)render();try{await refreshOverview();if(["audit","notifications","ai","retention"].includes(activeTab))await refreshPanel();}catch(e){if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");}finally{refreshRequest=false;render();}}
-function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}render();if(["audit","notifications","ai","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
+function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const nav=$("tabs-nav");const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}tab.scrollIntoView({behavior:"instant",block:"nearest",inline:"center"});requestAnimationFrame(syncTabsScroll);render();if(["audit","notifications","ai","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;if(nav)nav.addEventListener("scroll",syncTabsScroll,{passive:true});window.addEventListener("resize",syncTabsScroll);for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
 function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message"])renderNotice(id);render();}
 
 document.documentElement.dataset.theme=preference("vpsguard_theme",["system","light","dark"],"system");$("theme").value=document.documentElement.dataset.theme;$("theme").addEventListener("change",()=>{document.documentElement.dataset.theme=$("theme").value;persist("vpsguard_theme",$("theme").value);});
@@ -1408,49 +1623,36 @@ $("resolve-form").addEventListener("submit",async ev=>{
   if(ok)closeResolveDialog();
 });
 
-$("ap-preset").addEventListener("change",()=>applyAIPresetDefaults($("ap-preset").value));
-$("ap-cancel").addEventListener("click",resetAIProviderForm);
+$("ai-add-toggle").addEventListener("click",()=>{resetAIProviderForm(true);renderAI();$("ai-provider-form").scrollIntoView({behavior:"smooth",block:"nearest"});});
+$("ap-cancel").addEventListener("click",()=>{resetAIProviderForm(false);renderAI();});
+$("ap-key-toggle").addEventListener("click",()=>{$("ap-key").type=$("ap-key").type==="password"?"text":"password";$("ap-key-toggle").textContent=$("ap-key").type==="password"?t("show"):t("hide");});
+$("ap-model").addEventListener("input",renderAIModelChips);
+$("ai-mode-manual").addEventListener("change",syncAITriggerUI);
+$("ai-mode-auto").addEventListener("change",syncAITriggerUI);
+for(const btn of document.querySelectorAll("#ai-lang-group .choice-pill")){
+  btn.addEventListener("click",()=>{aiSelectedLang=btn.dataset.lang;syncAILangPills();});
+}
 $("ai-policy-form").addEventListener("submit",async ev=>{
   ev.preventDefault();if(writing)return;notice("ai-message");
+  const isAuto=$("ai-mode-auto").checked;
   const sevs=["P0","P1","P2"].filter(s=>$(`ai-auto-${s.toLowerCase()}`).checked);
-  if(!sevs.length){notice("ai-message","notifyNeedSev");return;}
+  if(isAuto&&!sevs.length){notice("ai-message","notifyNeedSev");return;}
   writing=true;$("ai-policy-submit").disabled=true;
   try{
     aiData=await request(api.aiSettings,{method:"PUT",body:{
       default_provider_id:$("ai-default-provider").value,
-      auto_analyze:$("ai-auto").checked,
-      auto_severities:sevs,
+      auto_analyze:isAuto,
+      auto_severities:sevs.length?sevs:["P0"],
       max_per_hour:Number($("ai-max-hour").value),
-      language:$("ai-lang").value,
+      language:aiSelectedLang,
     }});
     notice("ai-message","aiPolicySaved","ok");render();
   }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
   finally{writing=false;$("ai-policy-submit").disabled=false;}
 });
-$("ai-provider-form").addEventListener("submit",async ev=>{
-  ev.preventDefault();if(writing)return;notice("ai-message");
-  const payload={
-    name:$("ap-name").value.trim(),
-    preset:$("ap-preset").value,
-    protocol:$("ap-protocol").value,
-    base_url:$("ap-url").value.trim(),
-    model:$("ap-model").value.trim(),
-    enabled:$("ap-enabled").checked,
-  };
-  const keyVal=$("ap-key").value.trim();
-  if(keyVal)payload.api_key=keyVal;
-  if($("ap-clear-key").checked)payload.clear_api_key=true;
-  writing=true;$("ap-submit").disabled=true;
-  try{
-    const target=editingAIProviderId?`${api.aiProviders}/${encodeURIComponent(editingAIProviderId)}`:api.aiProviders;
-    aiData=await request(target,{method:editingAIProviderId?"PUT":"POST",body:payload});
-    resetAIProviderForm();
-    notice("ai-message","aiProviderSaved","ok");
-    await refreshOverview();
-  }catch(e){notice("ai-message","aiSaveErr","danger",e.detail||e.message);}
-  finally{writing=false;$("ap-submit").disabled=false;}
-});
-resetAIProviderForm();
+$("ai-provider-form").addEventListener("submit",ev=>{ev.preventDefault();saveAIProvider(true);});
+$("ap-submit-only").addEventListener("click",()=>saveAIProvider(false));
+resetAIProviderForm(false);
 
 $("nf-kind").addEventListener("change",()=>syncNotifyFormFields(true));
 $("nf-cancel").addEventListener("click",resetNotifyForm);

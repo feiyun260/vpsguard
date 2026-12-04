@@ -92,15 +92,19 @@
         <div id="kpi-alerts" class="kpi alerts kpi-clickable" role="button" tabindex="0"><span data-t="pendingAlerts">待处理告警</span><strong id="alert-count">—</strong><small id="alert-breakdown">—</small></div>
         <div class="kpi bans"><span data-t="activeBans">活跃封禁</span><strong id="ban-count">—</strong><small data-t="notExpired">已上报且未到期</small></div>
       </div>
-      <nav class="tabs" role="tablist" data-label="sections" aria-label="看板分区">
-        <button type="button" role="tab" id="tab-nodes" aria-controls="panel-nodes" aria-selected="true" data-t="nodes">总览与节点</button>
-        <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" tabindex="-1" data-t="alerts">告警记录</button>
-        <button type="button" role="tab" id="tab-bans" aria-controls="panel-bans" aria-selected="false" tabindex="-1" data-t="activeBans">活跃封禁</button>
-        <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1" data-t="audit">操作审计</button>
-        <button type="button" role="tab" id="tab-notifications" aria-controls="panel-notifications" aria-selected="false" tabindex="-1" data-t="notifications">通知渠道</button>
-        <button type="button" role="tab" id="tab-ai" aria-controls="panel-ai" aria-selected="false" tabindex="-1" data-t="aiTriage">AI 研判</button>
-        <button type="button" role="tab" id="tab-retention" aria-controls="panel-retention" aria-selected="false" tabindex="-1" data-t="retention">日志清理策略</button>
-      </nav>
+      <div id="tabs-wrap" class="tabs-wrap">
+        <span class="tabs-cue tabs-cue-left" aria-hidden="true">‹</span>
+        <nav id="tabs-nav" class="tabs" role="tablist" data-label="sections" aria-label="看板分区">
+          <button type="button" role="tab" id="tab-nodes" aria-controls="panel-nodes" aria-selected="true" data-t="nodes">总览与节点</button>
+          <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" tabindex="-1" data-t="alerts">告警记录</button>
+          <button type="button" role="tab" id="tab-bans" aria-controls="panel-bans" aria-selected="false" tabindex="-1" data-t="activeBans">活跃封禁</button>
+          <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1" data-t="audit">操作审计</button>
+          <button type="button" role="tab" id="tab-notifications" aria-controls="panel-notifications" aria-selected="false" tabindex="-1" data-t="notifications">通知渠道</button>
+          <button type="button" role="tab" id="tab-ai" aria-controls="panel-ai" aria-selected="false" tabindex="-1" data-t="aiTriage">AI 研判</button>
+          <button type="button" role="tab" id="tab-retention" aria-controls="panel-retention" aria-selected="false" tabindex="-1" data-t="retention">日志清理策略</button>
+        </nav>
+        <span class="tabs-cue tabs-cue-right" aria-hidden="true">›</span>
+      </div>
       <section id="panel-nodes" role="tabpanel" aria-labelledby="tab-nodes">
         <div class="overview-grid">
           <div class="panel">
@@ -214,68 +218,155 @@
           <div class="toolbar"><button type="submit" id="nf-submit" class="primary" data-t="saveChannel">保存渠道</button></div>
         </form>
       </section>
-      <section id="panel-ai" class="panel" role="tabpanel" aria-labelledby="tab-ai" hidden>
-        <div class="panel-heading">
-          <div class="heading-meta">
-            <h2 data-t="aiTriage">AI 研判</h2>
-            <span id="ai-usage-badge" class="pill neutral mono" hidden></span>
+      <section id="panel-ai" class="panel ai-panel" role="tabpanel" aria-labelledby="tab-ai" hidden>
+        <div class="ai-hero-bar">
+          <div class="ai-hero-left">
+            <div class="heading-meta">
+              <h2 data-t="aiTriage">AI 研判</h2>
+              <span id="ai-state-pill" class="pill neutral" data-t="aiStateOff">未启用</span>
+            </div>
+            <p id="ai-hero-sub" class="footnote" data-t="aiHeroOffSub">接入任意主流大模型 API，一键研判告警真伪并生成排查步骤；默认关闭，不产生外部请求。</p>
           </div>
-        </div>
-        <div class="notice info protection">
-          <strong data-t="aiGuardTitle">可选自带 API 密钥（BYOK）做只读安全研判，默认完全关闭</strong>
-          <p data-t="aiGuardNote">未启用时零外联；AI 仅生成排查建议供人工采纳，绝不自动改防火墙或关闭 P0；密钥 0600 脱敏存储并内置 SSRF 与每小时限额保护。</p>
-          <p id="ai-local-allow" hidden></p>
+          <div id="ai-hero-right" class="ai-hero-right">
+            <div id="ai-usage-wrap" class="ai-usage-box" hidden>
+              <span id="ai-usage-badge" class="mono"></span>
+              <progress id="ai-usage-meter" class="ai-usage-meter" max="100" value="0"></progress>
+            </div>
+            <button type="button" id="ai-add-toggle" class="primary" hidden data-t="addAiProviderBtn">+ 添加模型渠道</button>
+          </div>
         </div>
         <p id="ai-message" class="notice" role="status" hidden></p>
-        <form id="ai-policy-form" class="ai-policy-box" method="post" action="/api/v1/settings/ai" hidden>
-          <div class="filters">
-            <label class="field"><span data-t="aiDefaultProvider">默认研判渠道</span><select id="ai-default-provider"></select></label>
-            <label class="field"><span data-t="aiMaxPerHour">每小时调用上限（次）</span><input id="ai-max-hour" type="number" min="1" max="500" step="1" value="30" required></label>
-            <label class="field"><span data-t="aiOutputLang">研判输出语言</span><select id="ai-lang"><option value="zh-CN" data-t="langZh">简体中文</option><option value="en" data-t="langEn">English</option></select></label>
+        <p id="ai-local-allow" class="notice info" hidden></p>
+
+        <div id="ai-workspace" class="ai-layout">
+          <div class="ai-main-col">
+            <div id="ai-providers-section" hidden>
+              <div class="ai-sec-head">
+                <h3 data-t="aiConfiguredTitle">已接入的模型渠道</h3>
+                <span id="ai-provider-count" class="pill neutral mono">0</span>
+              </div>
+              <div id="ai-provider-cards" class="ai-provider-cards"></div>
+            </div>
+
+            <form id="ai-provider-form" class="ai-setup-card" method="post" action="/api/v1/settings/ai/providers" hidden>
+              <div class="ai-sec-head">
+                <div>
+                  <h3 id="ap-heading" data-t="aiStep1Title">第 1 步：选择模型服务并填入 API 密钥</h3>
+                  <p id="ap-sub" class="footnote" data-t="aiStep1Sub">选好服务商会自动填好接口地址与推荐模型，只需粘贴密钥即可启用。</p>
+                </div>
+                <button type="button" id="ap-cancel" data-t="cancelEdit" hidden>取消</button>
+              </div>
+
+              <div class="ai-form-block">
+                <span class="field-label" data-t="aiChoosePreset">选择服务商</span>
+                <div id="ap-preset-grid" class="preset-grid" role="radiogroup" data-label="aiChoosePreset" aria-label="选择服务商"></div>
+              </div>
+
+              <div class="ai-core-fields">
+                <div class="field">
+                  <label for="ap-key" data-t="aiApiKey">API 密钥</label>
+                  <div class="input-row">
+                    <input id="ap-key" type="password" autocomplete="off" spellcheck="false" data-placeholder="aiApiKeyNewPh">
+                    <button type="button" id="ap-key-toggle" aria-controls="ap-key" data-t="show">显示</button>
+                  </div>
+                  <span id="ap-key-hint" class="footnote" hidden></span>
+                  <label id="ap-clear-key-wrap" class="check" hidden><input type="checkbox" id="ap-clear-key"><span data-t="clearSecret">清除已存密钥</span></label>
+                </div>
+                <div class="field">
+                  <label for="ap-model" data-t="aiModel">使用模型</label>
+                  <input id="ap-model" maxlength="128" autocomplete="off" spellcheck="false" placeholder="deepseek-chat" required>
+                  <div id="ap-model-chips" class="model-chips"></div>
+                </div>
+              </div>
+
+              <details id="ap-advanced" class="ai-advanced">
+                <summary data-t="aiAdvancedSummary">高级设置（接口地址、协议与自定义名称）</summary>
+                <div class="ai-adv-grid">
+                  <label class="field"><span data-t="aiProviderName">渠道显示名称</span><input id="ap-name" maxlength="64" data-placeholder="aiProviderNamePh" required></label>
+                  <label class="field"><span data-t="aiProtocol">接口协议</span><select id="ap-protocol">
+                    <option value="openai" data-t="protoOpenAI">OpenAI 兼容 (/chat/completions)</option>
+                    <option value="anthropic" data-t="protoAnthropic">Anthropic Messages (/messages)</option>
+                    <option value="gemini" data-t="protoGemini">Google Gemini (Header Auth)</option>
+                  </select></label>
+                  <label class="field ai-adv-url"><span data-t="aiBaseUrl">API Base URL</span><input id="ap-url" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com/v1" required></label>
+                </div>
+                <label class="check"><input type="checkbox" id="ap-enabled" checked><span data-t="channelEnabled">启用此渠道</span></label>
+              </details>
+
+              <div class="toolbar ai-form-actions">
+                <button type="submit" id="ap-submit-test" class="primary" data-t="saveAndTestAi">保存并测试连接</button>
+                <button type="button" id="ap-submit-only" data-t="saveOnly">仅保存</button>
+              </div>
+            </form>
           </div>
-          <div class="sev-row">
-            <label class="check"><input type="checkbox" id="ai-auto"><span data-t="aiAutoAnalyze">收到新告警时自动生成研判建议（不改告警状态）</span></label>
-            <span class="field-label" data-t="aiAutoSevs">自动研判级别</span>
-            <label class="check"><input type="checkbox" id="ai-auto-p0" value="P0" checked><span>P0</span></label>
-            <label class="check"><input type="checkbox" id="ai-auto-p1" value="P1"><span>P1</span></label>
-            <label class="check"><input type="checkbox" id="ai-auto-p2" value="P2"><span>P2</span></label>
-          </div>
-          <div class="toolbar"><button type="submit" id="ai-policy-submit" class="primary" data-t="saveAiPolicy">保存研判策略</button></div>
-        </form>
-        <div id="ai-table"></div>
-        <form id="ai-provider-form" class="sub-form" method="post" action="/api/v1/settings/ai/providers" hidden>
-          <div class="panel-heading"><h3 id="ap-heading" data-t="addAiProvider">新增 AI 渠道</h3><button type="button" id="ap-cancel" data-t="cancelEdit" hidden>取消编辑</button></div>
-          <div class="filters">
-            <label class="field"><span data-t="aiPreset">渠道预设</span><select id="ap-preset">
-              <option value="openai">OpenAI</option>
-              <option value="deepseek">DeepSeek</option>
-              <option value="qwen" data-t="presetQwen">通义千问 (DashScope)</option>
-              <option value="zhipu" data-t="presetZhipu">智谱 GLM</option>
-              <option value="anthropic">Anthropic Claude</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="openrouter">OpenRouter</option>
-              <option value="ollama" data-t="presetOllama">本地 Ollama / 私有网关</option>
-              <option value="custom" data-t="presetCustom">自定义 OpenAI 兼容</option>
-            </select></label>
-            <label class="field"><span data-t="aiProtocol">接口协议</span><select id="ap-protocol">
-              <option value="openai" data-t="protoOpenAI">OpenAI 兼容 (/chat/completions)</option>
-              <option value="anthropic" data-t="protoAnthropic">Anthropic Messages (/messages)</option>
-              <option value="gemini" data-t="protoGemini">Google Gemini (Header Auth)</option>
-            </select></label>
-            <label class="field"><span data-t="aiProviderName">渠道名称</span><input id="ap-name" maxlength="64" data-placeholder="aiProviderNamePh" required></label>
-          </div>
-          <div class="filters">
-            <label class="field"><span data-t="aiBaseUrl">API Base URL</span><input id="ap-url" autocomplete="off" spellcheck="false" placeholder="https://api.openai.com/v1" required></label>
-            <label class="field"><span data-t="aiModel">模型名称</span><input id="ap-model" maxlength="128" autocomplete="off" spellcheck="false" placeholder="gpt-4o-mini" required></label>
-            <label class="field"><span data-t="aiApiKey">API 密钥</span><input id="ap-key" type="password" autocomplete="off" data-placeholder="aiApiKeyPh"></label>
-          </div>
-          <div class="sev-row">
-            <label class="check"><input type="checkbox" id="ap-enabled" checked><span data-t="channelEnabled">启用此渠道</span></label>
-            <label id="ap-clear-key-wrap" class="check" hidden><input type="checkbox" id="ap-clear-key"><span data-t="clearSecret">清除已存密钥</span></label>
-            <span id="ap-key-hint" class="footnote" hidden></span>
-          </div>
-          <div class="toolbar"><button type="submit" id="ap-submit" class="primary" data-t="saveAiProvider">保存渠道</button></div>
-        </form>
+
+          <aside class="ai-side-col">
+            <form id="ai-policy-form" class="ai-side-card" method="post" action="/api/v1/settings/ai" hidden>
+              <div class="ai-sec-head">
+                <h3 data-t="aiPolicyTitle">研判规则与限额</h3>
+              </div>
+
+              <div class="ai-form-block">
+                <span class="field-label" data-t="aiTriggerMode">触发方式</span>
+                <div class="trigger-cards" role="radiogroup">
+                  <label class="trigger-card" id="ai-mode-manual-card">
+                    <input type="radio" name="ai-trigger-mode" id="ai-mode-manual" value="manual" checked>
+                    <span class="trigger-card-body">
+                      <strong data-t="aiModeManualTitle">仅手动点击（推荐）</strong>
+                      <small data-t="aiModeManualDesc">只在你点「AI 研判」时调用模型，平时零开销。</small>
+                    </span>
+                  </label>
+                  <label class="trigger-card" id="ai-mode-auto-card">
+                    <input type="radio" name="ai-trigger-mode" id="ai-mode-auto" value="auto">
+                    <span class="trigger-card-body">
+                      <strong data-t="aiModeAutoTitle">新告警自动研判</strong>
+                      <small data-t="aiModeAutoDesc">收到选中级别的新告警时自动生成只读建议，不改状态。</small>
+                    </span>
+                  </label>
+                </div>
+                <div id="ai-auto-sevs-wrap" class="sev-row ai-auto-sevs" hidden>
+                  <span class="field-label" data-t="aiAutoSevs">自动研判级别</span>
+                  <label class="check"><input type="checkbox" id="ai-auto-p0" value="P0" checked><span>P0</span></label>
+                  <label class="check"><input type="checkbox" id="ai-auto-p1" value="P1"><span>P1</span></label>
+                  <label class="check"><input type="checkbox" id="ai-auto-p2" value="P2"><span>P2</span></label>
+                </div>
+              </div>
+
+              <label class="field"><span data-t="aiDefaultProvider">默认主力渠道</span><select id="ai-default-provider"></select></label>
+
+              <div class="ai-policy-row">
+                <label class="field"><span data-t="aiMaxPerHour">每小时上限（次）</span><input id="ai-max-hour" type="number" min="1" max="500" step="1" value="30" required></label>
+                <div class="field">
+                  <span data-t="aiOutputLang">输出语言</span>
+                  <div class="choice-pills" id="ai-lang-group" role="group">
+                    <button type="button" class="choice-pill" data-lang="zh-CN" aria-pressed="true" data-t="langZh">简体中文</button>
+                    <button type="button" class="choice-pill" data-lang="en" aria-pressed="false" data-t="langEn">English</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="toolbar"><button type="submit" id="ai-policy-submit" data-t="saveAiPolicy">保存规则</button></div>
+            </form>
+
+            <div class="ai-side-card ai-guide-card">
+              <h3 data-t="aiHowItWorksTitle">配置后如何使用与安全边界</h3>
+              <ul class="ai-guide-list">
+                <li>
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9.5 12 1.8 1.8L15 10"/></svg>
+                  <div><strong data-t="aiGuideUseTitle">在告警记录里一键研判</strong><p class="footnote" data-t="aiGuideUseDesc">启用后，告警行与处置弹窗会出现「AI 研判」按钮，生成真伪判断与排查步骤，点「采纳建议」即可回填处置表单。</p></div>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 20 6v5.2c0 4.5-3.2 8-8 9.8-4.8-1.8-8-5.3-8-9.8V6z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+                  <div><strong data-t="aiGuideSafeTitle">只读建议，绝不越权执行</strong><p class="footnote" data-t="aiGuideSafeDesc">AI 不会自动修改防火墙、不会自动关闭 P0 告警；所有外部报文均隔离防提示词注入，最终处置权始终在你手中。</p></div>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+                  <div><strong data-t="aiGuideKeyTitle">密钥脱敏与预算熔断</strong><p class="footnote" data-t="aiGuideKeyDesc">API 密钥仅以 0600 权限保存在本机状态目录，前端永不回显明文；内置公网 HTTPS 防 SSRF 校验与每小时调用上限。</p></div>
+                </li>
+              </ul>
+            </div>
+          </aside>
+        </div>
       </section>
       <section id="panel-retention" class="panel" role="tabpanel" aria-labelledby="tab-retention" hidden>
         <h2 data-t="retention">日志清理策略</h2>

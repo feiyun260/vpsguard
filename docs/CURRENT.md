@@ -22,7 +22,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 - `hash-password [--stdin]` 从标准输入读取密码，以 PBKDF2-SHA256 生成哈希；明文不得作为参数传递。Hub 用户配置位于 `hub.ui_users`，哈希验证、会话时长 `hub.session_ttl` 与可信代理选项 `hub.trust_proxy` 均在本机配置中管理。代理地址仅在可信代理边界明确时读取。
 - `GET /api/v1/session` 返回 `authenticated`、`username`、`auth_method`、`password_login_enabled` 与 `version`；`POST /api/v1/login` 接收 `{username,password,remember}` 或 `{token,remember}` 并签发 `vpsguard_session` HttpOnly、SameSite=Strict Cookie；`POST /api/v1/logout` 需 `X-VPSGuard-Action: 1` 并返回 204。读接口允许 Cookie 会话或单一读令牌 Bearer。UI 仅将 `vpsguard_theme` 和 `vpsguard_lang` 保存在 `localStorage`，不存密码、令牌或会话 ID。
-- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页、全宽响应式自适应看台（宽屏总览左右分栏、移动端单栏且热区 ≥44px）、节点分组筛选管理、告警 4 态分级处置闭环与可选多渠道 AI 只读研判（BYOK，默认关闭），静态资源内嵌且无 CDN。
+- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页、全宽响应式自适应看台（宽屏总览左右分栏、移动端单栏自动居中横滑标签与热区 ≥44px）、节点分组筛选管理、告警 4 态分级处置闭环与渐进式引导的多渠道 AI 只读研判工作台（BYOK，默认关闭），静态资源内嵌且无 CDN。
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
