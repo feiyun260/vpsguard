@@ -154,7 +154,10 @@
         <div id="sev-summary" class="sev-summary" role="region" data-label="sevBreakdown" aria-label="分级处置概览"></div>
         <div class="alert-status-bar">
           <div id="alert-status-pills" class="group-pills" role="group" data-label="alertStatusFilter" aria-label="处置状态筛选"></div>
-          <button type="button" id="resolve-filtered-btn" class="filter-resolve-btn" hidden></button>
+          <div class="alert-bar-actions">
+            <button type="button" id="ai-batch-btn" class="primary ai-batch-btn" hidden></button>
+            <button type="button" id="resolve-filtered-btn" class="filter-resolve-btn" hidden></button>
+          </div>
         </div>
         <div class="filters">
           <label class="field"><span data-t="severity">级别</span><select id="severity"><option value="" data-t="all">全部</option><option>P0</option><option>P1</option><option>P2</option></select></label>
@@ -232,6 +235,7 @@
               <span id="ai-usage-badge" class="mono"></span>
               <progress id="ai-usage-meter" class="ai-usage-meter" max="100" value="0"></progress>
             </div>
+            <button type="button" id="ai-goto-alerts" hidden data-t="goToAlertsAi">前往告警记录使用</button>
             <button type="button" id="ai-add-toggle" class="primary" hidden data-t="addAiProviderBtn">+ 添加模型渠道</button>
           </div>
         </div>
@@ -346,6 +350,17 @@
                   <label class="check"><input type="checkbox" id="ai-auto-p1" value="P1"><span>P1</span></label>
                   <label class="check"><input type="checkbox" id="ai-auto-p2" value="P2"><span>P2</span></label>
                 </div>
+              </div>
+
+              <div class="ai-form-block">
+                <span class="field-label" data-t="aiAutoHandleLabel">自动处理权限</span>
+                <label class="trigger-card" id="ai-auto-resolve-card">
+                  <input type="checkbox" id="ai-auto-resolve">
+                  <span class="trigger-card-body">
+                    <strong data-t="aiAutoResolveTitle">低危（P1/P2）没问题自动消掉</strong>
+                    <small data-t="aiAutoResolveDesc">AI 判定为常规扫描或误报且把握高时，自动标为已处理并留痕；P0 高危与拿不准的永远留给你拍板。</small>
+                  </span>
+                </label>
               </div>
 
               <label class="field"><span data-t="aiDefaultProvider">默认主力渠道</span><select id="ai-default-provider"></select></label>

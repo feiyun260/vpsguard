@@ -172,6 +172,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings/groups/{id}", h.adminWrite(h.updateGroup))
 	mux.HandleFunc("DELETE /api/v1/settings/groups/{id}", h.adminWrite(h.deleteGroup))
 	mux.HandleFunc("PUT /api/v1/alerts/status", h.adminWrite(h.updateAlertsStatus))
+	mux.HandleFunc("POST /api/v1/alerts/analyze-batch", h.adminWrite(h.analyzeAlertsBatch))
 	mux.HandleFunc("POST /api/v1/alerts/{id}/analyze", h.adminWrite(h.analyzeAlert))
 	mux.HandleFunc("GET /api/v1/settings/ai", h.protected(h.getAISettings))
 	mux.HandleFunc("PUT /api/v1/settings/ai", h.adminWrite(h.updateAISettings))

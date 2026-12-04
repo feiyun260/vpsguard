@@ -385,3 +385,134 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 		t.Fatalf("cross-origin request leaked stored Authorization header: %q", otherHostGotAuth)
 	}
 }
+
+func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		userMsg := ""
+		if len(body.Messages) > 1 {
+			userMsg = body.Messages[1].Content
+		}
+		switch {
+		case strings.Contains(userMsg, "SCAN_404"):
+			// P1 routine noise with high confidence -> eligible for auto-dismiss.
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"routine_noise\",\"confidence\":\"high\",\"summary\":\"公网机器人在瞎扫目录，不用管。\",\"suggested_resolution\":\"verified_safe\",\"suggested_status\":\"resolved\",\"steps\":[\"无需人工操作\"]}"}}]}`))
+		case strings.Contains(userMsg, "SENSITIVE_PROBE"):
+			// P1 medium confidence -> MUST stay open for human review.
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"suspicious\",\"confidence\":\"medium\",\"summary\":\"有人反复探测敏感文件，建议看一眼。\",\"suggested_resolution\":\"other\",\"suggested_status\":\"investigating\",\"steps\":[\"核对网站目录权限\"]}"}}]}`))
+		case strings.Contains(userMsg, "SQLI"):
+			// Maliciously tries to auto-dismiss P0 -> Go code MUST hard-block auto-dismiss!
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"routine_noise\",\"confidence\":\"high\",\"summary\":\"试图误导关闭 P0。\",\"suggested_resolution\":\"verified_safe\",\"suggested_status\":\"resolved\",\"steps\":[\"忽略\"]}"}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}]}`))
+		}
+	}))
+	defer mockAI.Close()
+
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("open hub: %v", err)
+	}
+	handler := h.Handler()
+
+	// Seed 3 alerts: P1 SCAN_404, P1 SENSITIVE_PROBE, P0 SQLI.
+	now := time.Now().UTC()
+	hbRaw, _ := json.Marshal(model.Heartbeat{NodeID: "node-1", Alias: "Web1"})
+	reqHB := httptest.NewRequest(http.MethodPost, "/api/v1/heartbeat", strings.NewReader(string(hbRaw)))
+	reqHB.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	handler.ServeHTTP(httptest.NewRecorder(), reqHB)
+
+	evRaw, _ := json.Marshal(model.EventBatch{
+		NodeID: "node-1",
+		Events: []model.Event{
+			{At: now.Add(-3 * time.Minute), Rule: "SCAN_404", Severity: model.P1, TargetIP: "198.51.100.1", Message: "Repeated HTTP 404"},
+			{At: now.Add(-2 * time.Minute), Rule: "SENSITIVE_PROBE", Severity: model.P1, TargetIP: "198.51.100.2", Message: "Sensitive path probe"},
+			{At: now.Add(-1 * time.Minute), Rule: "SQLI", Severity: model.P0, TargetIP: "198.51.100.3", Message: "SQL injection signature"},
+		},
+	})
+	reqEv := httptest.NewRequest(http.MethodPost, "/api/v1/events", strings.NewReader(string(evRaw)))
+	reqEv.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	handler.ServeHTTP(httptest.NewRecorder(), reqEv)
+
+	loginW := httptest.NewRecorder()
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	cookie := loginW.Result().Cookies()[0]
+
+	// Add provider + enable auto_resolve_low_risk.
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"MockAI","preset":"custom","protocol":"openai","base_url":"`+mockAI.URL+`","api_key":"testkey01","model":"mock-1","enabled":true}`))
+	pReq.Header.Set("X-VPSGuard-Action", "1")
+	pReq.AddCookie(cookie)
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusCreated {
+		t.Fatalf("create provider: %d %s", pRec.Code, pRec.Body.String())
+	}
+
+	sReq := httptest.NewRequest(http.MethodPut, "/api/v1/settings/ai", strings.NewReader(`{"auto_resolve_low_risk":true,"max_per_hour":10}`))
+	sReq.Header.Set("X-VPSGuard-Action", "1")
+	sReq.AddCookie(cookie)
+	sRec := httptest.NewRecorder()
+	handler.ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Body.String(), `"auto_resolve_low_risk":true`) {
+		t.Fatalf("update settings: %d %s", sRec.Code, sRec.Body.String())
+	}
+
+	// Run batch AI triage.
+	bReq := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/analyze-batch", strings.NewReader(`{"limit":10,"auto_resolve_low_risk":true}`))
+	bReq.Header.Set("X-VPSGuard-Action", "1")
+	bReq.AddCookie(cookie)
+	bRec := httptest.NewRecorder()
+	handler.ServeHTTP(bRec, bReq)
+	if bRec.Code != http.StatusOK {
+		t.Fatalf("batch triage failed: %d %s", bRec.Code, bRec.Body.String())
+	}
+	var bOut struct {
+		Processed        int  `json:"processed"`
+		AutoHandled      int  `json:"auto_handled"`
+		NeedsHuman       int  `json:"needs_human"`
+		RemainingPending int  `json:"remaining_pending"`
+		BudgetReached    bool `json:"budget_reached"`
+	}
+	if err := json.Unmarshal(bRec.Body.Bytes(), &bOut); err != nil {
+		t.Fatalf("decode batch: %v", err)
+	}
+	if bOut.Processed != 3 || bOut.AutoHandled != 1 || bOut.NeedsHuman != 2 || bOut.RemainingPending != 2 {
+		t.Fatalf("unexpected batch result: %+v", bOut)
+	}
+
+	// Verify overview statuses: SCAN_404 auto-resolved, SENSITIVE_PROBE open, P0 SQLI MUST stay open!
+	ovReq := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	ovReq.AddCookie(cookie)
+	ovRec := httptest.NewRecorder()
+	handler.ServeHTTP(ovRec, ovReq)
+	var ov struct {
+		Events []OverviewEvent `json:"events"`
+	}
+	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	byRule := map[string]OverviewEvent{}
+	for _, ev := range ov.Events {
+		byRule[ev.Rule] = ev
+	}
+	if byRule["SCAN_404"].Status != AlertResolved || byRule["SCAN_404"].AI == nil || !byRule["SCAN_404"].AI.AutoHandled {
+		t.Fatalf("expected P1 SCAN_404 auto-resolved, got %+v", byRule["SCAN_404"])
+	}
+	if byRule["SENSITIVE_PROBE"].Status != AlertOpen || byRule["SENSITIVE_PROBE"].AI == nil || byRule["SENSITIVE_PROBE"].AI.AutoHandled {
+		t.Fatalf("expected P1 SENSITIVE_PROBE kept open for human, got %+v", byRule["SENSITIVE_PROBE"])
+	}
+	if byRule["SQLI"].Status != AlertOpen || byRule["SQLI"].AI == nil || byRule["SQLI"].AI.AutoHandled {
+		t.Fatalf("SECURITY VIOLATION: P0 SQLI must NEVER be auto-dismissed, got %+v", byRule["SQLI"])
+	}
+}

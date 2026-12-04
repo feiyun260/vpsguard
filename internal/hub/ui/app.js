@@ -96,17 +96,37 @@ const copy = {
   aiModeManualTitle: ["仅手动点击（推荐）", "Manual only (Recommended)"],
   aiModeManualDesc: ["只在你点「AI 研判」时调用模型，平时零开销。", "Calls the model only when you click AI triage. Zero idle cost."],
   aiModeAutoTitle: ["新告警自动研判", "Auto-analyze new alerts"],
-  aiModeAutoDesc: ["收到选中级别的新告警时自动生成只读建议，不改状态。", "Automatically generates read-only advice for selected severities."],
+  aiModeAutoDesc: ["收到选中级别的新告警时自动分析；若下方开启自动处理，无害低危将直接消掉。", "Automatically analyzes new alerts; harmless P1/P2 auto-dismiss when auto-handling is enabled below."],
   aiDefaultProvider: ["默认主力渠道", "Default provider"], aiNoDefault: ["自动选择首个启用渠道", "Auto-select first enabled"],
   aiMaxPerHour: ["每小时上限（次）", "Max calls / hour"], aiOutputLang: ["输出语言", "Output language"],
   langZh: ["简体中文", "简体中文"], langEn: ["English", "English"],
   aiAutoSevs: ["自动研判级别", "Auto severities"], saveAiPolicy: ["保存规则", "Save rules"],
-  aiUsage: ["本小时用量 {0} / {1}", "Hourly {0} / {1}"],
+  aiUsage: ["本小时 AI 额度 {0} / {1} 次", "Hourly AI quota {0} / {1}"],
+  aiUsageTip: ["防刷爆费用的每小时调用上限，超限自动暂停，1 小时后恢复", "Hourly call cap to protect your API budget; resets after 1 hour"],
+  goToAlertsAi: ["前往告警记录使用 →", "Open Alerts to use →"],
+  aiAutoHandleLabel: ["自动处理权限", "Auto-handling"],
+  aiAutoResolveTitle: ["低危（P1/P2）没问题自动消掉", "Auto-dismiss harmless P1/P2 alerts"],
+  aiAutoResolveDesc: ["AI 判定为常规扫描或误报且把握高时，自动标为已处理并留痕；P0 高危与拿不准的永远留给你拍板。", "Auto-resolve/ignore high-confidence harmless P1/P2 alerts with audit trail; P0 & uncertain alerts always wait for you."],
+  aiAutoHandledPill: ["AI 已自动处理", "Auto-handled by AI"],
+  aiSuggestResolve: ["建议：可直接消掉", "Advice: Safe to resolve"],
+  aiSuggestIgnore: ["建议：误报可忽略", "Advice: Ignore false positive"],
+  aiSuggestCheck: ["建议：留待人工核查", "Advice: Needs manual check"],
+  aiAcceptResolve: ["采纳建议 · 标已处理", "Accept · Resolve"],
+  aiAcceptIgnore: ["采纳建议 · 误报忽略", "Accept · Ignore"],
+  aiAcceptCheck: ["采纳建议 · 标处理中", "Accept · Investigate"],
+  aiAcceptP0Review: ["采纳并核对处置", "Review & apply"],
+  aiBatchBtn: ["AI 批量研判清理（最多 {0} 条）", "AI batch triage (up to {0})"],
+  aiBatchRunning: ["AI 正在批量研判…", "Running AI batch triage…"],
+  aiBatchDone: ["AI 本批研判 {0} 条：自动消掉 {1} 条没问题的低危告警，留出 {2} 条高危或可疑告警待你拍板（当前剩余 {3} 条待处理）。", "AI triaged {0} alerts: auto-dismissed {1} harmless P1/P2, kept {2} for your review ({3} pending left)."],
+  aiBatchBudgetNote: ["已达本小时 AI 额度上限，稍后自动恢复。", "Hourly AI quota reached; resumes automatically later."],
+  aiBatchNone: ["当前筛选范围下没有待处理的未研判告警。", "No un-analyzed pending alerts in the current filter."],
+  aiBatchErr: ["AI 批量研判失败：{0}", "AI batch triage failed: {0}"],
+  verdictRoutine: ["常规扫描 · 无需紧张", "Routine scan · harmless"],
   aiHowItWorksTitle: ["配置后如何使用与安全边界", "How it works & safety guardrails"],
   aiGuideUseTitle: ["在告警记录里一键研判", "One-click triage on alerts"],
   aiGuideUseDesc: ["启用后，告警行与处置弹窗会出现「AI 研判」按钮，生成真伪判断与排查步骤，点「采纳建议」即可回填处置表单。", "Once enabled, an AI triage button appears on alerts and in the resolve dialog to draft a verdict and checklist."],
-  aiGuideSafeTitle: ["只读建议，绝不越权执行", "Read-only advice, never auto-mutates"],
-  aiGuideSafeDesc: ["AI 不会自动修改防火墙、不会自动关闭 P0 告警；所有外部报文均隔离防提示词注入，最终处置权始终在你手中。", "AI never touches firewall rules or closes P0 alerts automatically; untrusted payloads are isolated against prompt injection."],
+  aiGuideSafeTitle: ["低危可自动消掉，高危绝不越权", "Auto-dismiss P1/P2 only, never P0"],
+  aiGuideSafeDesc: ["开启自动处理后，AI 只会消掉高把握无害的 P1/P2 扫描杂音并留痕；P0 高危与防火墙规则永远由你拍板，且随时可重新打开。", "When auto-handling is on, AI only dismisses high-confidence harmless P1/P2 noise with full audit trail; P0 alerts and firewalls always require you."],
   aiGuideKeyTitle: ["密钥脱敏与预算熔断", "Masked keys & hourly budget fuse"],
   aiGuideKeyDesc: ["API 密钥仅以 0600 权限保存在本机状态目录，前端永不回显明文；内置公网 HTTPS 防 SSRF 校验与每小时调用上限。", "Keys are saved 0600 locally and masked in the UI, guarded by public-HTTPS SSRF checks and an hourly call cap."],
   addAiProvider: ["新增 AI 渠道", "Add AI provider"], editAiProvider: ["编辑渠道：{0}", "Edit provider: {0}"],
@@ -141,8 +161,8 @@ const copy = {
   aiRunning: ["研判中…", "Analyzing…"], applyAiAdvice: ["采纳建议", "Apply advice"],
   aiNotRunYet: ["点击「AI 研判」调用已配置的大模型生成风险分析与排查建议（只读分析，需人工确认后才会保存处置状态）。", "Click AI triage to analyze this alert with your configured model (read-only advice; nothing changes until you confirm)."],
   aiAnalyzeErr: ["AI 研判失败：{0}", "AI analysis failed: {0}"], aiApplied: ["已将 AI 建议填入下方处置表单，请核对后点击「保存处置结果」。", "AI suggestion applied below; review and click Save resolution to confirm."],
-  verdictTrue: ["真实攻击", "True positive"], verdictFalse: ["疑似误报", "Likely false positive"],
-  verdictSuspicious: ["高度可疑", "Suspicious"], verdictReview: ["需人工复核", "Needs review"],
+  verdictTrue: ["高危攻击 · 需核查", "High-risk attack"], verdictFalse: ["疑似误报 · 可忽略", "Likely false positive"],
+  verdictSuspicious: ["拿不准 · 需人工看", "Uncertain · check"], verdictReview: ["需人工复核", "Needs review"],
   confHigh: ["高置信", "High"], confMed: ["中置信", "Medium"], confLow: ["低置信", "Low"],
   auditLevel: ["审计级别", "Audit level"], securityForever: ["安全高危（永久保留）", "High-risk security (kept indefinitely)"], normalActions: ["普通操作", "Normal operations"], security: ["安全高危", "High risk"], normal: ["普通", "Normal"],
   action: ["操作", "Action"], actor: ["操作者", "Actor"], result: ["结果", "Result"], success: ["成功", "Success"], failure: ["失败", "Failed"], rateLimited: ["已锁定", "Locked"],
@@ -199,7 +219,7 @@ const copy = {
   loading: ["正在加载…", "Loading…"], unavailable: ["数据暂不可用。", "Data unavailable."],
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
-const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
+const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
 const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
 const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
@@ -227,7 +247,7 @@ const api = {
   retention:"/api/v1/settings/retention", cleanup:"/api/v1/settings/retention/cleanup",
   notifications:"/api/v1/settings/notifications",
   groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign",
-  alertStatus:"/api/v1/alerts/status",
+  alertStatus:"/api/v1/alerts/status", alertAnalyzeBatch:"/api/v1/alerts/analyze-batch",
   aiSettings:"/api/v1/settings/ai", aiProviders:"/api/v1/settings/ai/providers", aiModels:"/api/v1/settings/ai/models"
 };
 const aiPresetList = [
@@ -244,6 +264,7 @@ const aiPresetList = [
 const aiPresets = Object.fromEntries(aiPresetList.map(p => [p.key, p]));
 const verdictMeta = {
   true_positive:         ["verdictTrue",       "danger"],
+  routine_noise:         ["verdictRoutine",    "ok"],
   likely_false_positive: ["verdictFalse",      "ok"],
   suspicious:            ["verdictSuspicious", "warn"],
   needs_review:          ["verdictReview",     "info"],
@@ -780,8 +801,20 @@ function renderAlertsStatusBar(scopedEvents, filteredEvents, scopedNodes){
     return btn;
   }));
 
-  const resolveBtn=$("resolve-filtered-btn");
+  const aiBatchBtn=$("ai-batch-btn");
   const writable=canWriteAdmin();
+  const pendingToAnalyze=filteredEvents.filter(e=>isPendingAlert(e)&&!e.ai);
+  if(writable&&overview?.ai_ready&&(alertStatusFilter==="pending"||alertStatusFilter==="investigating")&&pendingToAnalyze.length>0){
+    const batchN=Math.min(10, pendingToAnalyze.length);
+    aiBatchBtn.hidden=false;
+    aiBatchBtn.textContent=t("aiBatchBtn",number(batchN));
+    aiBatchBtn.onclick=()=>runBatchAlertAI(scopedNodes, aiBatchBtn);
+  }else{
+    aiBatchBtn.hidden=true;
+    aiBatchBtn.onclick=null;
+  }
+
+  const resolveBtn=$("resolve-filtered-btn");
   const resolvableP12=filteredEvents.filter(e=>isPendingAlert(e)&&e.severity!=="P0");
   if(writable&&(alertStatusFilter==="pending"||alertStatusFilter==="investigating")&&resolvableP12.length>0){
     resolveBtn.hidden=false;
@@ -879,8 +912,48 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
       const [vKey,vTone]=verdictMeta[e.ai.verdict]??["verdictReview","info"];
       const aiCard=element("div",undefined,"ai-inline");
       const aiHead=element("div",undefined,"ai-inline-head");
-      aiHead.append(pill(t(vKey),vTone),element("span",e.ai.model||e.ai.provider_name||"AI","muted mono"));
-      aiCard.append(aiHead,element("div",e.ai.summary));
+      aiHead.append(pill(t(vKey),vTone));
+      if(e.ai.auto_handled){
+        aiHead.append(pill(t("aiAutoHandledPill"),"ok"));
+      }else{
+        const sugKey=e.ai.suggested_act==="resolved"?"aiSuggestResolve":e.ai.suggested_act==="ignored"?"aiSuggestIgnore":"aiSuggestCheck";
+        const sugTone=e.ai.suggested_act==="investigating"?"warn":"info";
+        aiHead.append(pill(t(sugKey),sugTone));
+      }
+      aiHead.append(element("span",e.ai.model||e.ai.provider_name||"AI","muted mono"));
+      aiCard.append(aiHead,element("div",e.ai.summary,"ai-inline-summary"));
+      if(e.ai.steps?.length){
+        const ol=element("ol",undefined,"ai-inline-steps");
+        for(const step of e.ai.steps)ol.append(element("li",step));
+        aiCard.append(ol);
+      }
+      if(writable&&e.id&&isPendingAlert(e)){
+        const actRow=element("div",undefined,"ai-inline-actions");
+        const actStatus=["resolved","ignored","investigating"].includes(e.ai.suggested_act)?e.ai.suggested_act:"investigating";
+        const isP0=e.severity==="P0";
+        const acceptLabel=isP0
+          ?t("aiAcceptP0Review")
+          :(actStatus==="resolved"?t("aiAcceptResolve"):actStatus==="ignored"?t("aiAcceptIgnore"):t("aiAcceptCheck"));
+        const bAccept=element("button",acceptLabel,"primary");bAccept.type="button";
+        bAccept.addEventListener("click",()=>{
+          if(isP0){
+            openResolveDialog([e],actStatus);
+            if(e.ai.suggested_res)resolveModalState.resolution=e.ai.suggested_res;
+            $("rd-note").value=(e.ai.summary||"").slice(0,250);
+            syncResolveDialogPills();
+          }else{
+            const resCode=e.ai.suggested_res||(actStatus==="ignored"?"false_positive":"verified_safe");
+            submitAlertStatus({event_ids:[e.id],status:actStatus,resolution:resCode,note:`[AI] ${(e.ai.summary||"").slice(0,220)}`},bAccept,"alerts-message");
+          }
+        });
+        actRow.append(bAccept);
+        if(overview?.ai_ready){
+          const bRerun=element("button",t("rerunAiTriage"));bRerun.type="button";
+          bRerun.addEventListener("click",()=>runSingleAlertAI(e,bRerun,true,false));
+          actRow.append(bRerun);
+        }
+        aiCard.append(actRow);
+      }
       detailCell.append(aiCard);
     }
     tr.insertCell().append(detailCell);
@@ -946,6 +1019,34 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
   root.replaceChildren(scroll);
   scroll.scrollLeft=position;
   if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});
+}
+
+async function runBatchAlertAI(scopedNodes, btn){
+  if(writing)return;
+  writing=true;
+  const orig=btn.textContent;
+  btn.disabled=true;
+  btn.textContent=t("aiBatchRunning");
+  notice("alerts-message");
+  try{
+    const body={limit:10,auto_resolve_low_risk:true};
+    if(selectedGroup!=="__all__")body.node_ids=scopedNodes.map(n=>n.node_id);
+    const sev=$("severity").value;
+    if(sev)body.severities=[sev];
+    const res=await request(api.alertAnalyzeBatch,{method:"POST",body});
+    await refreshOverview();
+    if((res?.processed??0)===0&&!res?.budget_reached){
+      notice("alerts-message","aiBatchNone","info");
+    }else if(res?.budget_reached){
+      notice("alerts-message","aiBatchBudgetNote","warn");
+    }else{
+      notice("alerts-message","aiBatchDone","ok",number(res.processed??0),number(res.auto_handled??0),number(res.needs_human??0),number(res.remaining_pending??0));
+    }
+  }catch(e){
+    notice("alerts-message","aiBatchErr","danger",e.detail||e.message);
+  }finally{
+    writing=false;btn.disabled=false;renderOverview();
+  }
 }
 
 function renderOverview(){
@@ -1467,13 +1568,15 @@ function renderAI(){
   const used=aiData.used_this_hour??0, maxH=aiData.max_per_hour??30;
   $("ai-usage-wrap").hidden=!hasAny;
   if(hasAny){
+    $("ai-usage-wrap").title=t("aiUsageTip");
     $("ai-usage-badge").textContent=t("aiUsage",number(used),number(maxH));
     const meter=$("ai-usage-meter");
     meter.max=Math.max(1,maxH);
     meter.value=Math.min(maxH,used);
   }
+  $("ai-goto-alerts").hidden=!activeProvider;
   $("ai-add-toggle").hidden=!writable||!hasAny||(aiFormOpen&&!editingAIProviderId);
-  $("ai-hero-right").hidden=$("ai-usage-wrap").hidden&&$("ai-add-toggle").hidden;
+  $("ai-hero-right").hidden=$("ai-usage-wrap").hidden&&$("ai-add-toggle").hidden&&$("ai-goto-alerts").hidden;
 
   const allow=aiData.allow_local_prefixes??[];
   $("ai-local-allow").hidden=!allow.length;
@@ -1547,6 +1650,8 @@ function renderAI(){
     syncAILangPills();
     $("ai-mode-auto").checked=Boolean(aiData.auto_analyze);
     $("ai-mode-manual").checked=!aiData.auto_analyze;
+    $("ai-auto-resolve").checked=Boolean(aiData.auto_resolve_low_risk);
+    $("ai-auto-resolve-card").dataset.selected=String(Boolean(aiData.auto_resolve_low_risk));
     const autoSevs=new Set(aiData.auto_severities??["P0"]);
     $("ai-auto-p0").checked=autoSevs.has("P0");
     $("ai-auto-p1").checked=autoSevs.has("P1");
@@ -1745,7 +1850,9 @@ $("resolve-form").addEventListener("submit",async ev=>{
   if(ok)closeResolveDialog();
 });
 
+$("ai-goto-alerts").addEventListener("click",()=>{alertStatusFilter="pending";$("tab-alerts").click();});
 $("ai-add-toggle").addEventListener("click",()=>{resetAIProviderForm(true);renderAI();$("ai-provider-form").scrollIntoView({behavior:"smooth",block:"nearest"});});
+$("ai-auto-resolve").addEventListener("change",()=>{$("ai-auto-resolve-card").dataset.selected=String($("ai-auto-resolve").checked);});
 $("ap-cancel").addEventListener("click",()=>{resetAIProviderForm(false);renderAI();});
 $("ap-key-toggle").addEventListener("click",()=>{$("ap-key").type=$("ap-key").type==="password"?"text":"password";$("ap-key-toggle").textContent=$("ap-key").type==="password"?t("show"):t("hide");});
 $("ap-endpoint-toggle").addEventListener("click",()=>{aiEndpointExpanded=true;syncAIEndpointUI();$("ap-url").focus();});
@@ -1767,6 +1874,7 @@ $("ai-policy-form").addEventListener("submit",async ev=>{
     aiData=await request(api.aiSettings,{method:"PUT",body:{
       default_provider_id:$("ai-default-provider").value,
       auto_analyze:isAuto,
+      auto_resolve_low_risk:$("ai-auto-resolve").checked,
       auto_severities:sevs.length?sevs:["P0"],
       max_per_hour:Number($("ai-max-hour").value),
       language:aiSelectedLang,
