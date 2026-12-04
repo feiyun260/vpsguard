@@ -27,12 +27,13 @@ const (
 )
 
 var (
-	sqli        = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark)\s*\(`)
-	rce         = regexp.MustCompile(`(?i)\b(?:invokefunction|think\\+app|pearcmd)\b|\b(?:call_user_func(?:_array)?|base64_decode)\s*\(|\beval\s*\(\s*(?:\$|['"]|(?:base64_decode|gzinflate|str_rot13|chr)\s*\()|<\?php\b|(?:\.\./)+etc/(?:passwd|shadow)\b`)
-	sqlComment  = regexp.MustCompile(`/\*[^*]{0,512}\*/`)
-	nginx       = regexp.MustCompile(`^([^\s]+) \S+ \S+ \[([^\]]+)\] "([^\s"]+) ([^\s"]+) HTTP/[0-9.]+" ([0-9]{3})(?:\s|$)`)
-	ssh         = regexp.MustCompile(`(?:^|\s)sshd(?:-session|-auth)?(?:\[[0-9]+\])?: (Failed (?:password|publickey|keyboard-interactive[/a-z]*)|Accepted (?:password|publickey))\b[^\r\n]*\bfrom ([0-9a-fA-F:.]+) port [0-9]+\b(.*)$`)
-	fingerprint = regexp.MustCompile(`\bSHA256:[A-Za-z0-9+/]{43}=?\b`)
+	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark)\s*\(`)
+	rce            = regexp.MustCompile(`(?i)\b(?:invokefunction|think\\+app|pearcmd)\b|\b(?:call_user_func(?:_array)?|base64_decode)\s*\(|\beval\s*\(\s*(?:\$|['"]|(?:base64_decode|gzinflate|str_rot13|chr)\s*\()|<\?php\b|(?:\.\./)+etc/(?:passwd|shadow)\b`)
+	sqlComment     = regexp.MustCompile(`/\*[^*]{0,512}\*/`)
+	nginx          = regexp.MustCompile(`^([^\s]+) \S+ \S+ \[([^\]]+)\] "([^\s"]+) ([^\s"]+) HTTP/[0-9.]+" ([0-9]{3})(?:\s+([0-9]+))?(?:\s|$)`)
+	sensitiveQuery = regexp.MustCompile(`(?i)([?&](?:token|access_token|auth|authorization|password|passwd|pwd|secret|api_key|apikey|cookie|session|sid)=)[^&#]*`)
+	ssh            = regexp.MustCompile(`(?:^|\s)sshd(?:-session|-auth)?(?:\[[0-9]+\])?: (Failed (?:password|publickey|keyboard-interactive[/a-z]*)|Accepted (?:password|publickey))\b[^\r\n]*\bfrom ([0-9a-fA-F:.]+) port [0-9]+\b(.*)$`)
+	fingerprint    = regexp.MustCompile(`\bSHA256:[A-Za-z0-9+/]{43}=?\b`)
 )
 
 type Counter struct {
@@ -122,6 +123,23 @@ func decode(value string, query bool) string {
 	return value
 }
 
+func sanitizeEvidencePath(raw string) string {
+	s := sensitiveQuery.ReplaceAllString(raw, `${1}[REDACTED]`)
+	var b strings.Builder
+	b.Grow(min(len(s), 180))
+	for _, r := range s {
+		if r < 32 || r == 127 {
+			continue
+		}
+		if b.Len()+len(string(r)) > 177 {
+			b.WriteString("...")
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func (n Network) Web(line string, now time.Time) []model.Event {
 	m := nginx.FindStringSubmatch(line)
 	if m == nil {
@@ -136,29 +154,48 @@ func (n Network) Web(line string, now time.Time) []model.Event {
 	rawPath, rawQuery, _ := strings.Cut(m[4], "?")
 	requestPath := decode(rawPath, false)
 	target := requestPath + "?" + decode(rawQuery, true)
+	status, _ := strconv.Atoi(m[5])
+	respBytes, _ := strconv.Atoi(m[6])
+	makeEv := func() *model.EventEvidence {
+		return &model.EventEvidence{
+			Method: m[3],
+			Path:   sanitizeEvidencePath(m[4]),
+			Status: status,
+			Bytes:  respBytes,
+		}
+	}
 	if sqli.MatchString(sqlComment.ReplaceAllString(target, " ")) {
-		events = append(events, Event(at, SQLI, model.P0, ip, "SQL injection signature in HTTP request"))
+		ev := Event(at, SQLI, model.P0, ip, "SQL injection signature in HTTP request")
+		ev.Evidence = makeEv()
+		events = append(events, ev)
 	}
 	if rce.MatchString(target) {
-		events = append(events, Event(at, RCE, model.P0, ip, "Code execution signature in HTTP request"))
+		ev := Event(at, RCE, model.P0, ip, "Code execution signature in HTTP request")
+		ev.Evidence = makeEv()
+		events = append(events, ev)
 	}
-	status, _ := strconv.Atoi(m[5])
 	clean := path.Clean(requestPath)
 	if m[3] == "POST" {
 		for _, adminPath := range n.Config.AdminPaths {
 			if clean == adminPath && n.threshold(AdminBrute, ip, n.Config.AdminThreshold, now) {
-				events = append(events, Event(at, AdminBrute, model.P1, ip, "Repeated POST requests to an administrative login"))
+				ev := Event(at, AdminBrute, model.P1, ip, "Repeated POST requests to an administrative login")
+				ev.Evidence = makeEv()
+				events = append(events, ev)
 				break
 			}
 		}
 	}
 	if (status == 404 || status == 403) && n.threshold(Scan404, ip, n.Config.ScanThreshold, now) {
-		events = append(events, Event(at, Scan404, model.P1, ip, "Repeated HTTP 403/404 responses"))
+		ev := Event(at, Scan404, model.P1, ip, "Repeated HTTP 403/404 responses")
+		ev.Evidence = makeEv()
+		events = append(events, ev)
 	}
 	lower := strings.ToLower(clean)
 	if (strings.HasPrefix(lower, "/.env") || lower == "/.git" || strings.HasPrefix(lower, "/.git/")) &&
 		n.threshold(SensitiveProbe, ip, n.Config.SensitiveThreshold, now) {
-		events = append(events, Event(at, SensitiveProbe, model.P1, ip, "Repeated requests for sensitive files"))
+		ev := Event(at, SensitiveProbe, model.P1, ip, "Repeated requests for sensitive files")
+		ev.Evidence = makeEv()
+		events = append(events, ev)
 	}
 	return events
 }

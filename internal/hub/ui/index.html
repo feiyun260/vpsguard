@@ -173,7 +173,12 @@
             <span id="bans-scope-badge" class="pill neutral" hidden></span>
           </div>
         </div>
+        <p id="bans-message" class="notice" role="status" hidden></p>
         <div id="bans-table"></div>
+        <div id="commands-section" class="sub-form" hidden>
+          <h3 data-t="remoteActionsTitle">近期远程封禁/解封指令</h3>
+          <div id="commands-table"></div>
+        </div>
       </section>
       <section id="panel-audit" class="panel" role="tabpanel" aria-labelledby="tab-audit" hidden>
         <div class="panel-heading"><h2 data-t="audit">操作审计</h2><label class="field"><span data-t="auditLevel">审计级别</span><select id="audit-level"><option value="all" data-t="all">全部</option><option value="security" data-t="securityForever">安全高危（永久保留）</option><option value="normal" data-t="normalActions">普通操作</option></select></label></div>
@@ -459,6 +464,34 @@
       <div class="toolbar modal-actions">
         <button type="submit" id="rd-submit" class="primary" data-t="saveResolution">保存处置结果</button>
         <button type="button" id="rd-cancel" data-t="btnCancel">取消</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="ban-dialog" class="modal-dialog" aria-labelledby="bd-title">
+    <form id="ban-form" class="modal-body" method="dialog">
+      <div class="panel-heading">
+        <h2 id="bd-title" data-t="remoteBanTitle">下发远程封禁 IP</h2>
+        <button type="button" id="bd-close" data-t="btnCancel">取消</button>
+      </div>
+      <p id="bd-summary" class="muted"></p>
+      <p id="bd-warn" class="notice warn" hidden></p>
+      <p id="bd-error" class="notice danger" role="status" hidden></p>
+      <div class="modal-section">
+        <span class="field-label" data-t="banTtlLabel">封禁时长（到期自动解封）</span>
+        <div id="bd-ttl-group" class="choice-pills" role="group">
+          <button type="button" class="choice-pill" data-ttl="1h" aria-pressed="false" data-t="ttl1h">1 小时</button>
+          <button type="button" class="choice-pill" data-ttl="24h" aria-pressed="true" data-t="ttl24h">24 小时（推荐）</button>
+          <button type="button" class="choice-pill" data-ttl="168h" aria-pressed="false" data-t="ttl7d">7 天</button>
+        </div>
+      </div>
+      <label class="field">
+        <span data-t="banReasonLabel">封禁原因（可选）</span>
+        <input id="bd-reason" maxlength="180" autocomplete="off" data-placeholder="banReasonPh">
+      </label>
+      <p class="footnote" data-t="banSafetyNote">节点端会自动校验防误封白名单与当前 SSH 会话，绝不会封掉回环、内网或你自己的 SSH 连接。</p>
+      <div class="toolbar modal-actions">
+        <button type="submit" id="bd-submit" class="primary" data-t="confirmRemoteBan">确认下发封禁</button>
+        <button type="button" id="bd-cancel" data-t="btnCancel">取消</button>
       </div>
     </form>
   </dialog>

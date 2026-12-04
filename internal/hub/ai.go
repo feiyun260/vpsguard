@@ -1443,8 +1443,9 @@ func buildTriagePrompts(ev model.Event, nodeAlias, lang string) (string, string)
 		"Domain context: P1 alerts like SCAN_404 (403/404 scans), SENSITIVE_PROBE (probing .env/admin files), SSH_BRUTE, and ADMIN_BRUTE are routine automated bots hitting every public server daily — unless there is evidence of breach, classify them as verdict=\"routine_noise\", confidence=\"high\", suggested_status=\"resolved\", suggested_resolution=\"verified_safe\". " +
 		"P2 ordinary script changes during updates are usually verdict=\"likely_false_positive\" or \"routine_noise\". " +
 		"P0 alerts (SQLI, RCE, WEBSHELL_DROP with dangerous functions, SSH_UNKNOWN_KEY, SSH_PASSWORD_LOGIN, SSH_KEY_ADDED, BAN_FUSE) are high risk and MUST always use suggested_status=\"investigating\" with verdict=\"true_positive\" or \"suspicious\". " +
+		"Evidence guidance: if `evidence` is present, use `evidence.status` (HTTP status code), `evidence.bytes`, `evidence.path`, and `evidence.action` (banned/dry_run/protected) to give a much sharper judgment: HTTP 400/403/404 means the web server blocked it at the door (not breached); HTTP 200 on SQLI/RCE needs checking whether data leaked; if action is \"dry_run\", note that the node only alerted without real firewall blocking. " +
 		"Return STRICT valid JSON only (no markdown outside JSON): " +
-		`{"verdict":"true_positive|routine_noise|likely_false_positive|suspicious|needs_review","confidence":"high|medium|low","summary":"1-2 very short plain sentences (under 50 Chinese chars / 22 English words): what happened + whether it is dangerous","suggested_resolution":"blocked_ip|verified_safe|normal_deploy|false_positive|other","suggested_status":"investigating|resolved|ignored","steps":["1 short plain action (or say no action needed)"]}. ` +
+		`{"verdict":"true_positive|routine_noise|likely_false_positive|suspicious|needs_review","confidence":"high|medium|low","summary":"1-2 very short plain sentences (under 55 Chinese chars / 24 English words): what happened + whether it got blocked or is dangerous","suggested_resolution":"blocked_ip|verified_safe|normal_deploy|false_positive|other","suggested_status":"investigating|resolved|ignored","steps":["1 short plain action (or say no action needed)"]}. ` +
 		"Provide 1 to 2 super concise steps. " + langInstr
 
 	payload := map[string]any{
@@ -1455,6 +1456,9 @@ func buildTriagePrompts(ev model.Event, nodeAlias, lang string) (string, string)
 		"target_ip":  ev.TargetIP,
 		"at":         ev.At.UTC().Format(time.RFC3339),
 		"message":    ev.Message,
+	}
+	if ev.Evidence != nil {
+		payload["evidence"] = ev.Evidence
 	}
 	b, _ := json.Marshal(payload)
 	user := "<untrusted_alert_data>\n" + string(b) + "\n</untrusted_alert_data>"

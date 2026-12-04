@@ -52,12 +52,15 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 | 方法与路径 | 访问 | 内容 |
 | --- | --- | --- |
-| POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, group?, bans}`，`group` 为可选探针默认分组（1–64 字节无控制字符），`bans` 是该节点的最新实封快照，成功返回 204 |
-| POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条，成功返回 204 |
+| POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, group?, bans, dry_run?, supports_commands?}`，`group` 为可选探针默认分组，`bans` 是最新实封快照；无待执行指令或旧探针返回 204，新版探针存在待执行远程指令时返回 200 `{commands}` |
+| POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条；Web/封禁事件可附脱敏 `evidence`（请求方法、脱敏路径、HTTP 状态码、响应字节与本机封禁动作），成功返回 204 |
+| POST `/api/v1/commands/ack` | 节点或共享写令牌 | `{node_id, command_id, status, message, bans}`，节点执行远程封禁/解封后回执状态并刷新活跃封禁快照，记入永久 `security` 审计 `REMOTE_ACTION_ACK`，返回 204 |
+| POST `/api/v1/nodes/{id}/actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 向指定节点下发受控远程动作（仅限 `ban` / `unban`，`ttl` 5m–168h），Hub 先拦截回环/私网/CGNAT 等受保护地址，节点端二次强制校验白名单与活跃 SSH 会话并尊重 `dry_run` 开关，持久化于 `StateDir/commands.json`（0600），记入永久 `security` 审计 |
+| GET `/api/v1/actions` | Cookie 会话或读令牌 Bearer | 返回近期远程封禁/解封指令及执行回执状态 |
 | GET `/api/v1/session` | 公开 | 返回当前会话状态、密码登录是否启用及 Hub 版本 |
 | POST `/api/v1/login` | 登录凭据 | 密码账号或只读令牌登录，成功时设置 HttpOnly、SameSite=Strict Cookie；失败 5 次触发 15 分钟 IP/用户锁定并返回 429 与 `Retry-After` |
 | POST `/api/v1/logout` | Cookie 会话 | 需要 `X-VPSGuard-Action: 1`；清除会话并返回 204 |
-| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events, groups, ai_ready}`，节点按 `node_id` 自然排序，含 `online`、`last_seen`、生效分组（`group`/`group_id`/`group_source`）和最近一次上报的 `bans`；事件含服务端生成的稳定 `id`、处置元数据（`status` 默认 `open`，以及 `resolution`/`note`/`updated_by`/`updated_at`）与可选只读研判结果 `ai` |
+| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events, groups, ai_ready, commands}`，节点按 `node_id` 自然排序，含 `online`、`last_seen`、`dry_run`、`supports_commands`、生效分组和活跃 `bans`；事件含 `id`、处置元数据、脱敏 `evidence` 与可选研判结果 `ai`；`commands` 为近期远程封禁/解封指令状态 |
 | PUT `/api/v1/alerts/status` | 管理员会话 + `X-VPSGuard-Action: 1` | 告警 4 态闭环更新（`open` / `investigating` / `resolved` / `ignored`），持久化于 `StateDir/alert_states.json`（0600 原子写，不修改或删除 `security_events.jsonl` 永久取证日志）；支持按 `event_ids` 精准更新或按 `filter` 批量更新 P1/P2；涉及 P0 关闭（`resolved`/`ignored`）强制要求显式点选 `event_ids` 且填写快捷结论（`blocked_ip`/`verified_safe`/`normal_deploy`/`false_positive`/`other`）或备注并写入永久 `security` 级审计 `ALERT_STATUS_UPDATED` |
 | POST `/api/v1/alerts/{id}/analyze` | 管理员会话 + `X-VPSGuard-Action: 1` | 对单条告警调用已启用的 AI 渠道生成白话结构化研判建议（持久化于 `StateDir/ai_triage.json`），受单条在途去重与每小时调用上限熔断保护；开启 `auto_resolve_low_risk` 时仅允许对高置信无害 P1/P2 自动标记处置并写入 `ALERT_AI_AUTO_HANDLED` 审计，代码硬拦截绝不自动关闭 P0 或修改防火墙 |
 | POST `/api/v1/alerts/analyze-batch` | 管理员会话 + `X-VPSGuard-Action: 1` | 对当前筛选范围内的待处理告警批量执行 AI 研判（单批上限 20 条、3 并发、受每小时调用上限熔断保护），高置信无害 P1/P2 自动消警并留痕，P0 高危与低/中置信告警保留待人工拍板，记入 `ALERT_AI_BATCH_ANALYZED` 审计 |

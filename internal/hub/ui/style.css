@@ -917,6 +917,24 @@ td:last-child { white-space: pre-wrap; }
 }
 .ai-box-body { display: grid; gap: .4rem; font-size: .8125rem; }
 .ai-steps { margin: .15rem 0 0; padding-inline-start: 1.15rem; display: grid; gap: .2rem; color: var(--text); }
+.ev-evidence {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem;
+  margin-top: .3rem;
+  font-size: .76rem;
+}
+.ev-path {
+  font-family: var(--mono);
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: .35rem;
+  padding: .08rem .4rem;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
 .ai-inline {
   margin-top: .45rem;
   padding: .55rem .72rem;

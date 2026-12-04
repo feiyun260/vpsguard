@@ -121,6 +121,29 @@ const copy = {
   aiBatchBudgetNote: ["已达本小时 AI 额度上限，稍后自动恢复。", "Hourly AI quota reached; resumes automatically later."],
   aiBatchNone: ["当前筛选范围下没有待处理的未研判告警。", "No un-analyzed pending alerts in the current filter."],
   aiBatchErr: ["AI 批量研判失败：{0}", "AI batch triage failed: {0}"],
+  banIpBtn: ["封禁 IP", "Ban IP"], unbanIpBtn: ["远程解封", "Unban"],
+  remoteBanTitle: ["下发远程封禁 IP", "Remote ban IP"],
+  remoteBanSummary: ["目标节点：{0} · 目标 IP：{1}", "Node: {0} · Target IP: {1}"],
+  banTtlLabel: ["封禁时长（到期自动解封）", "Ban duration (auto-unbans on expiry)"],
+  ttl1h: ["1 小时", "1 hour"], ttl24h: ["24 小时（推荐）", "24 hours (Rec.)"], ttl7d: ["7 天", "7 days"],
+  banReasonLabel: ["封禁原因（可选）", "Reason (optional)"],
+  banReasonPh: ["例如：SQL 注入攻击 / 高频恶意探测", "e.g. SQL injection probe"],
+  banSafetyNote: ["节点端会自动校验防误封白名单与当前 SSH 会话，绝不会封掉回环、内网或你自己的 SSH 连接。", "The node enforces its built-in allowlist and active SSH protection automatically."],
+  confirmRemoteBan: ["确认下发封禁", "Queue remote ban"],
+  banWarnOldAgent: ["提示：该节点探针尚未升级到 v0.4.0+，指令会先暂存（10 分钟内有效），升级探针后才会自动拉取执行。", "Note: this node's agent is below v0.4.0 and won't pick up remote commands until upgraded."],
+  banWarnDryRun: ["提示：该节点目前处于「演练模式 (dry-run)」，收到封禁指令后只会模拟回执，不会写入系统防火墙。", "Note: this node is in dry-run mode and will simulate the ban without changing the firewall."],
+  remoteBanQueued: ["已向「{0}」下发封禁 {1}（{2}），节点将在下一次心跳（约 15 秒内）执行。", "Queued ban for {1} ({2}) on {0}; applies on next heartbeat (~15s)."],
+  remoteUnbanQueued: ["已向「{0}」下发解封 {1}，节点将在下一次心跳执行。", "Queued unban for {1} on {0}; applies on next heartbeat."],
+  remoteActionErr: ["下发远程指令失败：{0}", "Remote action failed: {0}"],
+  confirmUnban: ["确定向节点「{0}」下发解封 {1} 吗？", "Queue remote unban for {1} on {0}?"],
+  remoteActionsTitle: ["近期远程封禁/解封指令", "Recent remote ban/unban commands"],
+  cmdStatusPending: ["指令待执行", "Pending"], cmdStatusApplied: ["已远程执行", "Applied"],
+  cmdStatusDryRun: ["演练未实封", "Dry-run only"], cmdStatusFailed: ["执行失败", "Failed"], cmdStatusExpired: ["已超时", "Expired"],
+  cmdActionBan: ["远程封禁", "Ban"], cmdActionUnban: ["远程解封", "Unban"],
+  evBlockedDoor: ["HTTP {0}（已拦在门外）", "HTTP {0} (blocked)"],
+  evHttpStatus: ["HTTP {0}", "HTTP {0}"],
+  evActBanned: ["探针已实封", "Auto-banned"], evActDryRun: ["演练未实封", "Dry-run"], evActProtected: ["白名单豁免", "Protected"],
+  modeLive: ["实封中", "Live ban"], modeDryRun: ["演练", "Dry-run"],
   verdictRoutine: ["常规扫描 · 无需紧张", "Routine scan · harmless"],
   aiHowItWorksTitle: ["配置后如何使用与安全边界", "How it works & safety guardrails"],
   aiGuideUseTitle: ["在告警记录里一键研判", "One-click triage on alerts"],
@@ -219,7 +242,7 @@ const copy = {
   loading: ["正在加载…", "Loading…"], unavailable: ["数据暂不可用。", "Data unavailable."],
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
-const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
+const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],REMOTE_BAN_REQUESTED:["看台下发远程封禁","Remote ban queued"],REMOTE_UNBAN_REQUESTED:["看台下发远程解封","Remote unban queued"],REMOTE_ACTION_ACK:["节点回执远程指令","Remote action ack"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
 const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
 const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
@@ -282,7 +305,7 @@ let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, lo
 let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEndpointExpanded=false, aiFetchedModels=[], aiModelsStatus=null;
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
-let resolveModalState=null; // { eventIds, hasP0, targetStatus, resolution, events }
+let resolveModalState=null, banModalState=null; // { nodeId, nodeLabel, ip, ttl, reason }
 const selectedNodeIDs = new Set();
 const selectedAlertIDs = new Set();
 const notices = new Map();
@@ -510,7 +533,13 @@ function renderNodesTable(visibleNodes, managedGroups, bansByNode, emptyKey){
     }else{
       tdGroup.append(n.group?pill(n.group,"neutral"):element("span","—","muted"));
     }
-    tr.insertCell().append(pill(t(n.online?"online":"offline"),n.online?"ok":"warn"));
+    const tdStatus=tr.insertCell();
+    const stWrap=element("div",undefined,"status-cell-head");
+    stWrap.append(pill(t(n.online?"online":"offline"),n.online?"ok":"warn"));
+    if(n.supports_commands&&n.dry_run!==undefined){
+      stWrap.append(pill(t(n.dry_run?"modeDryRun":"modeLive"),n.dry_run?"neutral":"ok"));
+    }
+    tdStatus.append(stWrap);
     tr.insertCell().append(timestamp(n.last_seen,true));
     const banCount=bansByNode.get(n.node_id)?.length??0;
     const tdBans=tr.insertCell();tdBans.className="col-num";
@@ -908,6 +937,32 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
     tdIP.append(mono(e.target_ip));
     const detailCell=element("div");
     detailCell.append(element("div",e.message||"—"));
+    if(e.evidence&&(e.evidence.path||e.evidence.status||e.evidence.action)){
+      const evRow=element("div",undefined,"ev-evidence");
+      if(e.evidence.status){
+        const blocked=[400,403,404].includes(e.evidence.status);
+        const stText=blocked?t("evBlockedDoor",e.evidence.status):t("evHttpStatus",e.evidence.status);
+        const fullText=e.evidence.bytes?`${stText} · ${bytes(e.evidence.bytes)}`:stText;
+        evRow.append(pill(fullText,blocked?"ok":e.evidence.status>=200&&e.evidence.status<300?"warn":"neutral"));
+      }
+      if(e.evidence.action==="banned")evRow.append(pill(t("evActBanned"),"ok"));
+      else if(e.evidence.action==="dry_run")evRow.append(pill(t("evActDryRun"),"neutral"));
+      else if(e.evidence.action==="protected")evRow.append(pill(t("evActProtected"),"info"));
+      if(e.evidence.path){
+        const pText=e.evidence.method?`${e.evidence.method} ${e.evidence.path}`:e.evidence.path;
+        evRow.append(element("span",pText,"ev-path"));
+      }
+      detailCell.append(evRow);
+    }
+    const latestCmd=e.target_ip?(overview?.commands??[]).find(c=>c.node_id===e.node_id&&c.target_ip===e.target_ip&&c.action==="ban"):null;
+    if(latestCmd){
+      const cmdTone={pending:"info",applied:"ok",dry_run:"warn",failed:"danger",expired:"neutral"}[latestCmd.status]??"neutral";
+      const cmdKey={pending:"cmdStatusPending",applied:"cmdStatusApplied",dry_run:"cmdStatusDryRun",failed:"cmdStatusFailed",expired:"cmdStatusExpired"}[latestCmd.status]??"cmdStatusPending";
+      const cmdRow=element("div",undefined,"ev-evidence");
+      cmdRow.append(pill(`${t("cmdActionBan")} · ${t(cmdKey)}`,cmdTone));
+      if(latestCmd.message)cmdRow.append(element("span",latestCmd.message,"footnote"));
+      detailCell.append(cmdRow);
+    }
     if(e.ai){
       const [vKey,vTone]=verdictMeta[e.ai.verdict]??["verdictReview","info"];
       const aiCard=element("div",undefined,"ai-inline");
@@ -1006,6 +1061,11 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
           const bAI=element("button",t("runAiTriage"));bAI.type="button";
           bAI.addEventListener("click",()=>runSingleAlertAI(e,bAI,false,false));
           ops.append(bAI);
+        }
+        if(e.target_ip&&e.node_id){
+          const bBan=element("button",t("banIpBtn"),"danger-btn");bBan.type="button";
+          bBan.addEventListener("click",()=>openBanDialog(byID.get(e.node_id)||{node_id:e.node_id},e.target_ip,ruleLabel(e.rule)));
+          ops.append(bBan);
         }
       }else{
         ops.append(mono("—"));
@@ -1131,7 +1191,38 @@ function renderOverview(){
     renderAlertBatchBar(filtered);
     renderAlertsTable(filtered, byID, empty(scoped.events.length?(alertStatusFilter==="pending"&&!severity&&!select.value&&!keyword?"noPendingAlerts":"noMatches"):"noAlerts"));
   }else if(activeTab==="bans"){
-    table("bans-table","activeBans",["node","group","ip","reason","backend","expires"],bans.map(({node,ban})=>[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),mono(ban.ip),ban.reason,mono(ban.backend),timestamp(ban.expires_at)]),empty("noBans"));
+    const writable=canWriteAdmin();
+    const banCols=writable?["node","group","ip","reason","backend","expires","colOps"]:["node","group","ip","reason","backend","expires"];
+    const banRows=bans.map(({node,ban})=>{
+      const row=[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),mono(ban.ip),ban.reason,mono(ban.backend),timestamp(ban.expires_at)];
+      if(writable){
+        const bUnban=element("button",t("unbanIpBtn"));bUnban.type="button";
+        bUnban.addEventListener("click",()=>queueRemoteUnban(node,ban.ip,bUnban));
+        const wrap=element("div",undefined,"row-actions");wrap.append(bUnban);
+        row.push(wrap);
+      }
+      return row;
+    });
+    table("bans-table","activeBans",banCols,banRows,empty("noBans"));
+    const scopedIDs=new Set(scoped.nodes.map(n=>n.node_id));
+    const cmds=(overview?.commands??[]).filter(c=>selectedGroup==="__all__"||scopedIDs.has(c.node_id));
+    $("commands-section").hidden=!cmds.length;
+    if(cmds.length){
+      const cmdRows=cmds.map(c=>{
+        const nd=byID.get(c.node_id);
+        const tone={pending:"info",applied:"ok",dry_run:"warn",failed:"danger",expired:"neutral"}[c.status]??"neutral";
+        const key={pending:"cmdStatusPending",applied:"cmdStatusApplied",dry_run:"cmdStatusDryRun",failed:"cmdStatusFailed",expired:"cmdStatusExpired"}[c.status]??"cmdStatusPending";
+        return [
+          timestamp(c.created_at,true),
+          nd?nodeText(nd):mono(c.node_id),
+          pill(t(c.action==="unban"?"cmdActionUnban":"cmdActionBan"),c.action==="ban"?"danger":"info"),
+          mono(c.target_ip),
+          pill(t(key),tone),
+          c.message||c.reason||"—"
+        ];
+      });
+      table("commands-table","remoteActionsTitle",["time","node","action","ip","result","details"],cmdRows,"noBans");
+    }
   }
 }
 
@@ -1761,7 +1852,37 @@ function scrollActiveTabIntoView(){
   if(active)active.scrollIntoView({behavior:"instant",block:"nearest",inline:"center"});
   syncTabsScroll();
 }
-function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message"])renderNotice(id);}
+function syncBanDialogPills(){
+  if(!banModalState)return;
+  for(const btn of document.querySelectorAll("#bd-ttl-group .choice-pill")){
+    btn.setAttribute("aria-pressed",String(btn.dataset.ttl===banModalState.ttl));
+  }
+}
+function openBanDialog(node, ip, reason=""){
+  banModalState={nodeId:node.node_id,nodeLabel:nodeText(node),ip,ttl:"24h",reason};
+  $("bd-summary").textContent=t("remoteBanSummary",banModalState.nodeLabel,ip);
+  $("bd-reason").value=reason;
+  $("bd-error").hidden=true;
+  const warn=$("bd-warn");
+  if(!node.supports_commands){warn.textContent=t("banWarnOldAgent");warn.hidden=false;}
+  else if(node.dry_run){warn.textContent=t("banWarnDryRun");warn.hidden=false;}
+  else warn.hidden=true;
+  syncBanDialogPills();
+  const dlg=$("ban-dialog");
+  if(!dlg.open)dlg.showModal();
+}
+async function queueRemoteUnban(node, ip, btn){
+  if(writing||!window.confirm(t("confirmUnban",nodeText(node),ip)))return;
+  writing=true;btn.disabled=true;notice("bans-message");
+  try{
+    await request(`/api/v1/nodes/${encodeURIComponent(node.node_id)}/actions`,{method:"POST",body:{action:"unban",target_ip:ip}});
+    await refreshOverview();
+    notice("bans-message","remoteUnbanQueued","ok",nodeText(node),ip);
+  }catch(e){notice("bans-message","remoteActionErr","danger",e.detail||e.message);}
+  finally{writing=false;btn.disabled=false;}
+}
+
+function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","bans-message","notify-message","ai-message","retention-message"])renderNotice(id);}
 function setLoginDisabled(disabled){for(const btn of document.querySelectorAll('#password-form [type="submit"], #token-form [type="submit"]'))btn.disabled=disabled;}
 function lockout(seconds){lockUntil=Date.now()+seconds*1000;setLoginDisabled(true);const update=()=>{const remaining=Math.max(0,Math.ceil((lockUntil-Date.now())/1000));if(remaining){notice("login-message","locked","danger",()=>number(remaining));setTimeout(update,Math.min(1000,remaining*1000));}else{loginBusy=false;setLoginDisabled(false);notice("login-message","lockEnded","info");}};update();}
 function renderLogin(){const enabled=session?.password_login_enabled===true;$("password-form").hidden=!enabled;$("token-details").hidden=false;$("token-details").open=!enabled;$("token-form").hidden=false;$("login").hidden=false;$("startup").hidden=true;$("dashboard").hidden=true;}
@@ -1848,6 +1969,29 @@ $("resolve-form").addEventListener("submit",async ev=>{
   $("rd-error").hidden=true;
   const ok=await submitAlertStatus({event_ids:eventIds,status:targetStatus,resolution,note},$("rd-submit"),activeTab==="alerts"?"alerts-message":"dashboard-message");
   if(ok)closeResolveDialog();
+});
+
+for(const btn of document.querySelectorAll("#bd-ttl-group .choice-pill")){
+  btn.addEventListener("click",()=>{if(!banModalState)return;banModalState.ttl=btn.dataset.ttl;syncBanDialogPills();});
+}
+const closeBanDialog=()=>{const dlg=$("ban-dialog");if(dlg.open)dlg.close();banModalState=null;};
+$("bd-close").addEventListener("click",closeBanDialog);
+$("bd-cancel").addEventListener("click",closeBanDialog);
+$("ban-form").addEventListener("submit",async ev=>{
+  ev.preventDefault();
+  if(!banModalState||writing)return;
+  writing=true;$("bd-submit").disabled=true;$("bd-error").hidden=true;
+  try{
+    const {nodeId,nodeLabel,ip,ttl}=banModalState;
+    const reason=$("bd-reason").value.trim();
+    await request(`/api/v1/nodes/${encodeURIComponent(nodeId)}/actions`,{method:"POST",body:{action:"ban",target_ip:ip,ttl,reason}});
+    closeBanDialog();
+    await refreshOverview();
+    notice(activeTab==="bans"?"bans-message":"alerts-message","remoteBanQueued","ok",nodeLabel,ip,ttl);
+  }catch(e){
+    $("bd-error").hidden=false;
+    $("bd-error").textContent=t("remoteActionErr",e.detail||e.message);
+  }finally{writing=false;$("bd-submit").disabled=false;}
 });
 
 $("ai-goto-alerts").addEventListener("click",()=>{alertStatusFilter="pending";$("tab-alerts").click();});

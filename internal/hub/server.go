@@ -48,10 +48,11 @@ type data struct {
 }
 
 type Overview struct {
-	Nodes   []Node          `json:"nodes"`
-	Events  []OverviewEvent `json:"events"`
-	Groups  []NodeGroup     `json:"groups"`
-	AIReady bool            `json:"ai_ready"`
+	Nodes    []Node              `json:"nodes"`
+	Events   []OverviewEvent     `json:"events"`
+	Groups   []NodeGroup         `json:"groups"`
+	AIReady  bool                `json:"ai_ready"`
+	Commands []model.NodeCommand `json:"commands"`
 }
 
 type Hub struct {
@@ -91,6 +92,8 @@ type Hub struct {
 	aiLastTest     map[string]time.Time
 	aiLastModels   time.Time
 	aiCh           chan []model.Event
+	cmdMu          sync.Mutex
+	commands       []model.NodeCommand
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -139,6 +142,9 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := h.loadAI(); err != nil {
 		return nil, err
 	}
+	if err := h.loadCommands(); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -156,6 +162,9 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("GET /favicon.ico", files)
 	mux.Handle("POST /api/v1/heartbeat", h.writeAuth(h.heartbeat))
 	mux.Handle("POST /api/v1/events", h.writeAuth(h.events))
+	mux.Handle("POST /api/v1/commands/ack", h.writeAuth(h.ackCommand))
+	mux.HandleFunc("GET /api/v1/actions", h.protected(h.getNodeActions))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/actions", h.adminWrite(h.createNodeAction))
 	mux.HandleFunc("GET /api/v1/session", h.sessionEndpoint)
 	mux.HandleFunc("GET /api/v1/audit", h.protected(h.audit))
 	mux.HandleFunc("GET /api/v1/settings/retention", h.protected(h.getRetention))
@@ -300,14 +309,15 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 			return
 		}
 	}
+	now := time.Now().UTC()
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	old, exists := h.state.Nodes[hb.NodeID]
 	if !exists && len(h.state.Nodes) >= maxNodes {
+		h.mu.Unlock()
 		http.Error(w, "node capacity reached", http.StatusInsufficientStorage)
 		return
 	}
-	h.state.Nodes[hb.NodeID] = Node{Heartbeat: hb, LastSeen: time.Now().UTC(), Online: true}
+	h.state.Nodes[hb.NodeID] = Node{Heartbeat: hb, LastSeen: now, Online: true}
 	offline := h.state.OfflineSent[hb.NodeID]
 	delete(h.state.OfflineSent, hb.NodeID)
 	if err := store.Write(h.path, h.state); err != nil {
@@ -319,8 +329,18 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 		if offline {
 			h.state.OfflineSent[hb.NodeID] = true
 		}
+		h.mu.Unlock()
 		http.Error(w, "cannot persist heartbeat", http.StatusInsufficientStorage)
 		return
+	}
+	h.mu.Unlock()
+
+	if hb.SupportsCommands {
+		if pending := h.pendingCommandsForNode(hb.NodeID, now); len(pending) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(model.HeartbeatResponse{Commands: pending})
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -343,6 +363,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		event.ID = ""
 		if !config.ValidNode(event.Rule) || len(event.Message) > 2048 || event.At.IsZero() ||
 			(event.TargetIP != "" && !validIP(event.TargetIP)) || (event.Ban != nil && !validBan(*event.Ban)) ||
+			!validEventEvidence(event.Evidence) ||
 			!slices.Contains([]model.Severity{model.P0, model.P1, model.P2}, event.Severity) {
 			http.Error(w, "invalid event", http.StatusBadRequest)
 			return
@@ -430,7 +451,8 @@ func (h *Hub) snapshot(now time.Time) Overview {
 
 	slices.SortFunc(nodes, func(a, b Node) int { return compareNodeID(a.NodeID, b.NodeID) })
 	slices.Reverse(ovEvents)
-	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady}
+	cmds := h.recentCommandsSnapshot(now)
+	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds}
 }
 
 func (h *Hub) readTokenDigest() [sha256.Size]byte {

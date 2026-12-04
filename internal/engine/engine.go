@@ -242,6 +242,9 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 		event := &events[i]
 		event.NodeID = cfg.NodeID
 		if !detector.BanEligible(event.Rule) {
+			if event.Evidence != nil && event.Evidence.Action == "" {
+				event.Evidence.Action = "alert_only"
+			}
 			continue
 		}
 		ban, transition, err := manager.Ban(ctx, event.TargetIP, event.Rule, event.Message, config.Duration(cfg.Firewall.TTL), now)
@@ -249,6 +252,19 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 			result = errors.Join(result, fmt.Errorf("ban %s: %w", event.TargetIP, err))
 		}
 		event.Ban = ban
+		if event.Evidence == nil {
+			event.Evidence = &model.EventEvidence{}
+		}
+		switch {
+		case ban != nil && !ban.DryRun:
+			event.Evidence.Action = "banned"
+		case ban != nil && ban.DryRun:
+			event.Evidence.Action = "dry_run"
+		case errors.Is(err, firewall.ErrProtected):
+			event.Evidence.Action = "protected"
+		default:
+			event.Evidence.Action = "alert_only"
+		}
 		if transition != nil {
 			transition.NodeID = cfg.NodeID
 			fuse = transition

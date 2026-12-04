@@ -17,15 +17,24 @@ const (
 	P2 Severity = "P2"
 )
 
+type EventEvidence struct {
+	Method string `json:"method,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Status int    `json:"status,omitempty"`
+	Bytes  int    `json:"bytes,omitempty"`
+	Action string `json:"action,omitempty"` // "banned" | "dry_run" | "protected" | "alert_only"
+}
+
 type Event struct {
-	ID       string    `json:"id,omitempty"`
-	At       time.Time `json:"at"`
-	Rule     string    `json:"rule"`
-	Severity Severity  `json:"severity"`
-	TargetIP string    `json:"target_ip,omitempty"`
-	Message  string    `json:"message"`
-	NodeID   string    `json:"node_id,omitempty"`
-	Ban      *Ban      `json:"ban,omitempty"`
+	ID       string         `json:"id,omitempty"`
+	At       time.Time      `json:"at"`
+	Rule     string         `json:"rule"`
+	Severity Severity       `json:"severity"`
+	TargetIP string         `json:"target_ip,omitempty"`
+	Message  string         `json:"message"`
+	NodeID   string         `json:"node_id,omitempty"`
+	Ban      *Ban           `json:"ban,omitempty"`
+	Evidence *EventEvidence `json:"evidence,omitempty"`
 }
 
 type Ban struct {
@@ -39,10 +48,39 @@ type Ban struct {
 }
 
 type Heartbeat struct {
-	NodeID string `json:"node_id"`
-	Alias  string `json:"alias"`
-	Group  string `json:"group,omitempty"`
-	Bans   []Ban  `json:"bans"`
+	NodeID           string `json:"node_id"`
+	Alias            string `json:"alias"`
+	Group            string `json:"group,omitempty"`
+	Bans             []Ban  `json:"bans"`
+	DryRun           *bool  `json:"dry_run,omitempty"`
+	SupportsCommands bool   `json:"supports_commands,omitempty"`
+}
+
+type NodeCommand struct {
+	ID          string    `json:"id"`
+	NodeID      string    `json:"node_id"`
+	Action      string    `json:"action"` // "ban" | "unban"
+	TargetIP    string    `json:"target_ip"`
+	TTL         string    `json:"ttl,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	RequestedBy string    `json:"requested_by,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	Status      string    `json:"status"` // "pending" | "applied" | "dry_run" | "failed" | "expired"
+	Message     string    `json:"message,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
+type HeartbeatResponse struct {
+	Commands []NodeCommand `json:"commands,omitempty"`
+}
+
+type CommandAck struct {
+	NodeID    string `json:"node_id"`
+	CommandID string `json:"command_id"`
+	Status    string `json:"status"` // "applied" | "dry_run" | "failed"
+	Message   string `json:"message,omitempty"`
+	Bans      []Ban  `json:"bans,omitempty"`
 }
 
 type EventBatch struct {
