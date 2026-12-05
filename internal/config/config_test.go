@@ -53,3 +53,31 @@ func TestValidatePerNodeHubTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWebExcludeDirs(t *testing.T) {
+	cfg := Defaults()
+	cfg.WebExcludeDirs = []string{"tests", "tests/", "site-a/code/tests", "extend/org/payments/"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid web_exclude_dirs rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"",
+		"/",
+		".",
+		"..",
+		"/etc",
+		"a/../b",
+		"a/./b",
+		"a//b",
+		"tests/*",
+		"tests?",
+		`site\tests`,
+		" tests",
+		"tests\n",
+	} {
+		cfg.WebExcludeDirs = []string{bad}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("accepted invalid web_exclude_dirs entry %q", bad)
+		}
+	}
+}

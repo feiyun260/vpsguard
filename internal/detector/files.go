@@ -116,12 +116,31 @@ type FileMark struct {
 	Size   int64  `json:"size"`
 }
 
-func ScanWeb(ctx context.Context, rootName string, window time.Duration, now time.Time, previous map[string]FileMark, emit func(model.Event)) error {
+func ScanWeb(ctx context.Context, rootName string, window time.Duration, now time.Time, previous map[string]FileMark, excludeDirs []string, emit func(model.Event)) error {
 	root, err := os.OpenRoot(rootName)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
+	excludedNames := map[string]bool{
+		"runtime":      true,
+		"vendor":       true,
+		".git":         true,
+		"node_modules": true,
+		"cache":        true,
+	}
+	excludedPaths := make(map[string]bool)
+	for _, raw := range excludeDirs {
+		norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+		if norm == "" {
+			continue
+		}
+		if strings.Contains(norm, "/") {
+			excludedPaths[norm] = true
+		} else {
+			excludedNames[norm] = true
+		}
+	}
 	var entries int
 	var walk func(string, int) error
 	walk = func(dir string, depth int) error {
@@ -148,8 +167,7 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 				}
 				name := filepath.Join(dir, entry.Name())
 				if entry.IsDir() {
-					switch strings.ToLower(entry.Name()) {
-					case "runtime", "vendor", ".git", "node_modules", "cache":
+					if excludedNames[strings.ToLower(entry.Name())] || excludedPaths[strings.ToLower(filepath.ToSlash(name))] {
 						continue
 					}
 					if err := walk(name, depth+1); err != nil && !errors.Is(err, os.ErrNotExist) {

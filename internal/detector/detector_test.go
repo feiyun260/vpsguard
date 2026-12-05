@@ -178,7 +178,7 @@ func TestKeyChangesAndWebFiles(t *testing.T) {
 	}
 	marks := make(map[string]FileMark)
 	var web []model.Event
-	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, func(e model.Event) { web = append(web, e) }); err != nil {
+	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, nil, func(e model.Event) { web = append(web, e) }); err != nil {
 		t.Fatal(err)
 	}
 	levels := make(map[model.Severity]int)
@@ -191,8 +191,46 @@ func TestKeyChangesAndWebFiles(t *testing.T) {
 	if len(web) != 2 || levels[model.P0] != 1 || levels[model.P2] != 1 {
 		t.Fatalf("incorrect file detection: %+v", web)
 	}
-	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, func(e model.Event) { t.Errorf("repeated finding: %v", e) }); err != nil {
+	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, nil, func(e model.Event) { t.Errorf("repeated finding: %v", e) }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestScanWebCustomExcludeDirs(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().Add(time.Second)
+
+	for _, rel := range []string{
+		"site-a/tests/unit.php",
+		"site-b/sub/Tests/spec.php",
+		"site-a/extend/payments/sdk.php",
+		"site-b/extend/payments/evil.php",
+		"site-a/public/shell.php",
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, full, "<?php eval($_POST['x']);")
+	}
+
+	marks := make(map[string]FileMark)
+	var findings []model.Event
+	excludes := []string{"tests", "site-a/extend/payments/"}
+	if err := ScanWeb(context.Background(), dir, time.Minute, now, marks, excludes, func(e model.Event) {
+		findings = append(findings, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 2 {
+		t.Fatalf("expected exactly 2 findings (site-b payments + site-a public), got %d: %+v", len(findings), findings)
+	}
+	joined := findings[0].Message + "\n" + findings[1].Message
+	if strings.Contains(joined, "tests") || strings.Contains(joined, "Tests") || strings.Contains(joined, "site-a/extend/payments") {
+		t.Fatalf("excluded directory leaked into findings: %s", joined)
+	}
+	if !strings.Contains(joined, "site-b/extend/payments/evil.php") || !strings.Contains(joined, "site-a/public/shell.php") {
+		t.Fatalf("expected non-excluded malicious scripts to still alert: %s", joined)
 	}
 }
 

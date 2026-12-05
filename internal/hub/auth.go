@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"vpsguard/internal/model"
 	"vpsguard/internal/store"
 )
 
@@ -101,7 +102,7 @@ func (h *Hub) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 			return method
 		}
 		return ""
-	}(), "password_login_enabled": len(h.cfg.Hub.UIUsers) > 0, "version": "0.4.1"})
+	}(), "password_login_enabled": len(h.cfg.Hub.UIUsers) > 0, "version": model.Version})
 }
 
 type loginRequest struct {

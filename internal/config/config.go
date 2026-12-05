@@ -32,6 +32,7 @@ type Config struct {
 	SSHKeyAllow        []string  `json:"ssh_key_allow"`
 	AuthorizedKeys     []string  `json:"authorized_keys"`
 	WebRoots           []string  `json:"web_roots"`
+	WebExcludeDirs     []string  `json:"web_exclude_dirs,omitempty"`
 	WebWindow          string    `json:"web_window"`
 	AdminPaths         []string  `json:"admin_paths"`
 	Window             string    `json:"window"`
@@ -156,6 +157,30 @@ func ValidNode(node string) bool {
 	return true
 }
 
+func validWebExcludeDir(raw string) bool {
+	if len(raw) == 0 || len(raw) > 256 || strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
+		return false
+	}
+	if strings.ContainsAny(raw, "\\*?") {
+		return false
+	}
+	for _, r := range raw {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	trimmed := strings.TrimSuffix(raw, "/")
+	if trimmed == "" {
+		return false
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.TrimSpace(seg) != seg {
+			return false
+		}
+	}
+	return true
+}
+
 func ValidGroupName(name string) bool {
 	trimmed := strings.TrimSpace(name)
 	if len(trimmed) == 0 || len(trimmed) > 64 {
@@ -240,6 +265,14 @@ func (c Config) Validate() error {
 			if path == "" {
 				return errors.New("path entries must be nonempty")
 			}
+		}
+	}
+	if len(c.WebExcludeDirs) > 256 {
+		return errors.New("web_exclude_dirs may contain at most 256 entries")
+	}
+	for _, dir := range c.WebExcludeDirs {
+		if !validWebExcludeDir(dir) {
+			return errors.New("web_exclude_dirs entries must be clean relative directory names or paths")
 		}
 	}
 	for _, pattern := range append(append([]string(nil), c.NginxLogs...), c.SSHLogs...) {

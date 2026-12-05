@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/model"
 )
 
 func TestLoginRateLimitLocksAfterFiveFailures(t *testing.T) {
@@ -78,8 +79,8 @@ func TestSessionUnauthenticatedAndLogin(t *testing.T) {
 		t.Fatalf("session: %d", r.Code)
 	}
 	var got map[string]any
-	if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || got["authenticated"] != false {
-		t.Fatalf("body=%s err=%v", r.Body.String(), err)
+	if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || got["authenticated"] != false || got["version"] != model.Version {
+		t.Fatalf("body=%s err=%v wantVersion=%s", r.Body.String(), err, model.Version)
 	}
 }
 

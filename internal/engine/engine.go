@@ -198,7 +198,7 @@ func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]
 		if ctx.Err() != nil {
 			break
 		}
-		if err := detector.ScanWeb(ctx, path, window, now, s.Files, f.add); err != nil {
+		if err := detector.ScanWeb(ctx, path, window, now, s.Files, cfg.WebExcludeDirs, f.add); err != nil {
 			result = errors.Join(result, fmt.Errorf("scan web root %s: %w", path, err))
 		}
 	}
