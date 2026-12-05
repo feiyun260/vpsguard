@@ -118,10 +118,16 @@ const copy = {
   aiAcceptP0Review: ["采纳并核对处置", "Review & apply"],
   aiBatchBtn: ["AI 批量研判清理（最多 {0} 条）", "AI batch triage (up to {0})"],
   aiBatchRunning: ["AI 正在批量研判…", "Running AI batch triage…"],
+  aiBatchProgress: ["AI 正在批量研判（{0}/{1}）…", "AI triaging ({0}/{1})…"],
   aiBatchDone: ["AI 本批研判 {0} 条：自动消掉 {1} 条没问题的低危告警，留出 {2} 条高危或可疑告警待你拍板（当前剩余 {3} 条待处理）。", "AI triaged {0} alerts: auto-dismissed {1} harmless P1/P2, kept {2} for your review ({3} pending left)."],
+  aiBatchPartial: ["AI 本批已研判 {0} 条（自动消掉 {1} 条、待你拍板 {2} 条），另有 {3} 条失败：{4}（当前剩余 {5} 条待处理）。", "AI triaged {0} alerts (auto-dismissed {1}, for review {2}), {3} failed: {4} ({5} pending left)."],
+  aiBatchPartialBudget: ["已达本小时 AI 额度上限：本批已研判 {0} 条（自动消掉 {1} 条、待你拍板 {2} 条），当前剩余 {3} 条待处理。", "Hourly AI quota reached after {0} alerts (auto-dismissed {1}, for review {2}); {3} pending left."],
   aiBatchBudgetNote: ["已达本小时 AI 额度上限，稍后自动恢复。", "Hourly AI quota reached; resumes automatically later."],
   aiBatchNone: ["当前筛选范围下没有待处理的未研判告警。", "No un-analyzed pending alerts in the current filter."],
   aiBatchErr: ["AI 批量研判失败：{0}", "AI batch triage failed: {0}"],
+  httpErr504: ["HTTP 504 网关超时（请求处理耗时超过反向代理上限，请稍后重试或检查 AI 渠道响应速度）", "HTTP 504 Gateway Timeout (request exceeded reverse proxy timeout; retry or check AI provider latency)"],
+  httpErrGateway: ["HTTP {0} 网关或上游服务暂不可用，请稍后重试", "HTTP {0} Gateway or upstream service unavailable; please retry"],
+  httpErr413: ["HTTP 413 请求内容超出上限", "HTTP 413 Request payload too large"],
   banIpBtn: ["封禁 IP", "Ban IP"], unbanIpBtn: ["远程解封", "Unban"],
   remoteBanTitle: ["下发远程封禁 IP", "Remote ban IP"],
   remoteBanSummary: ["目标节点：{0} · 目标 IP：{1}", "Node: {0} · Target IP: {1}"],
@@ -294,16 +300,38 @@ const verdictMeta = {
   needs_review:          ["verdictReview",     "info"],
 };
 const confidenceKey = { high:"confHigh", medium:"confMed", low:"confLow" };
+function formatHttpErrorDetail(status, contentType, rawText) {
+  const text = (rawText || "").trim();
+  const isHtml = /text\/html/i.test(contentType || "") || /^\s*(<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(text);
+  if (isHtml) {
+    if (status === 504) return t("httpErr504");
+    if (status === 502 || status === 503) return t("httpErrGateway", status);
+    if (status === 413) return t("httpErr413");
+    const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text) || /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(text);
+    const title = m ? m[1].replace(/\s+/g, " ").trim().slice(0, 120) : "";
+    return title ? `HTTP ${status}: ${title}` : `HTTP ${status}`;
+  }
+  if (!text) return `HTTP ${status}`;
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      const msg = typeof parsed?.error === "string" ? parsed.error : typeof parsed?.error?.message === "string" ? parsed.error.message : typeof parsed?.message === "string" ? parsed.message : "";
+      if (msg.trim()) return msg.trim().slice(0, 220);
+    } catch {}
+  }
+  const compact = text.replace(/\s+/g, " ").trim();
+  return compact.length > 220 ? compact.slice(0, 220) + "…" : compact;
+}
 async function request(path,{method="GET",body,signal}={}) {
   const headers={}; if(method!=="GET")headers["X-VPSGuard-Action"]="1"; if(body!==undefined)headers["Content-Type"]="application/json";
   const res=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:"same-origin",cache:"no-store",signal});
-  if(!res.ok){const retry=res.headers.get("Retry-After");const seconds=retry===null?0:/^\d+$/.test(retry)?Number(retry):Math.ceil((Date.parse(retry)-Date.now())/1000);let detail="";try{detail=(await res.text()).trim();}catch{}throw Object.assign(new Error(detail||`HTTP ${res.status}`),{status:res.status,seconds,detail});}
+  if(!res.ok){const retry=res.headers.get("Retry-After");const seconds=retry===null?0:/^\d+$/.test(retry)?Number(retry):Math.ceil((Date.parse(retry)-Date.now())/1000);let raw="";try{raw=await res.text();}catch{}const detail=formatHttpErrorDetail(res.status,res.headers.get("Content-Type")||"",raw);throw Object.assign(new Error(detail||`HTTP ${res.status}`),{status:res.status,seconds,detail});}
   return [api.login,api.logout].includes(path)?null:res.json();
 }
 
 let session, overview, audit, retention, notificationsData, aiData, updated, refreshRequest, panelRequest;
 let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
-let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEndpointExpanded=false, aiFetchedModels=[], aiModelsStatus=null;
+let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEndpointExpanded=false, aiFetchedModels=[], aiModelsStatus=null, aiBatchProgressText="";
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
 let resolveModalState=null, banModalState=null; // { nodeId, nodeLabel, ip, ttl, reason }
@@ -874,13 +902,20 @@ function renderAlertsStatusBar(scopedEvents, filteredEvents, scopedNodes){
   const aiBatchBtn=$("ai-batch-btn");
   const writable=canWriteAdmin();
   const pendingToAnalyze=filteredEvents.filter(e=>isPendingAlert(e)&&!e.ai);
-  if(writable&&overview?.ai_ready&&(alertStatusFilter==="pending"||alertStatusFilter==="investigating")&&pendingToAnalyze.length>0){
+  if(aiBatchProgressText){
+    aiBatchBtn.hidden=false;
+    aiBatchBtn.disabled=true;
+    aiBatchBtn.textContent=aiBatchProgressText;
+    aiBatchBtn.onclick=null;
+  }else if(writable&&overview?.ai_ready&&(alertStatusFilter==="pending"||alertStatusFilter==="investigating")&&pendingToAnalyze.length>0){
     const batchN=Math.min(10, pendingToAnalyze.length);
     aiBatchBtn.hidden=false;
+    aiBatchBtn.disabled=false;
     aiBatchBtn.textContent=t("aiBatchBtn",number(batchN));
-    aiBatchBtn.onclick=()=>runBatchAlertAI(scopedNodes, aiBatchBtn);
+    aiBatchBtn.onclick=()=>runBatchAlertAI(scopedNodes, pendingToAnalyze.slice(0, batchN), aiBatchBtn);
   }else{
     aiBatchBtn.hidden=true;
+    aiBatchBtn.disabled=false;
     aiBatchBtn.onclick=null;
   }
 
@@ -1122,31 +1157,77 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
   if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});
 }
 
-async function runBatchAlertAI(scopedNodes, btn){
+async function runBatchAlertAI(scopedNodes, targetEvents, btn){
   if(writing)return;
+  const targetIds=(targetEvents||[]).map(e=>e.id).filter(Boolean).slice(0,10);
+  if(!targetIds.length){
+    notice("alerts-message","aiBatchNone","info");
+    return;
+  }
   writing=true;
-  const orig=btn.textContent;
   btn.disabled=true;
-  btn.textContent=t("aiBatchRunning");
+  aiBatchProgressText=t("aiBatchProgress",number(0),number(targetIds.length));
+  btn.textContent=aiBatchProgressText;
   notice("alerts-message");
+
+  // Chunk into small groups of 3 (matching Hub's 3 concurrent AI workers) so each
+  // HTTP request stays well within typical 60s reverse-proxy timeouts and shows live progress.
+  const chunkSize=3;
+  const nodeIds=selectedGroup!=="__all__"?scopedNodes.map(n=>n.node_id):null;
+  const sev=$("severity").value;
+  let totalProcessed=0, totalAutoHandled=0, totalNeedsHuman=0, totalFailed=0;
+  let remainingPending=null, budgetReached=false, lastErr="", fatalErr="", attempted=0;
   try{
-    const body={limit:10,auto_resolve_low_risk:true};
-    if(selectedGroup!=="__all__")body.node_ids=scopedNodes.map(n=>n.node_id);
-    const sev=$("severity").value;
-    if(sev)body.severities=[sev];
-    const res=await request(api.alertAnalyzeBatch,{method:"POST",body});
-    await refreshOverview();
-    if((res?.processed??0)===0&&!res?.budget_reached){
-      notice("alerts-message","aiBatchNone","info");
-    }else if(res?.budget_reached){
-      notice("alerts-message","aiBatchBudgetNote","warn");
-    }else{
-      notice("alerts-message","aiBatchDone","ok",number(res.processed??0),number(res.auto_handled??0),number(res.needs_human??0),number(res.remaining_pending??0));
+    for(let i=0;i<targetIds.length;i+=chunkSize){
+      const chunk=targetIds.slice(i,i+chunkSize);
+      const body={event_ids:chunk,limit:chunk.length,auto_resolve_low_risk:true};
+      if(nodeIds)body.node_ids=nodeIds;
+      if(sev)body.severities=[sev];
+      aiBatchProgressText=t("aiBatchProgress",number(attempted),number(targetIds.length));
+      btn.textContent=aiBatchProgressText;
+      try{
+        const res=await request(api.alertAnalyzeBatch,{method:"POST",body});
+        attempted+=chunk.length;
+        totalProcessed+=Number(res?.processed??0);
+        totalAutoHandled+=Number(res?.auto_handled??0);
+        totalNeedsHuman+=Number(res?.needs_human??0);
+        totalFailed+=Number(res?.failed??0);
+        if(typeof res?.remaining_pending==="number")remainingPending=res.remaining_pending;
+        if(res?.error)lastErr=res.error;
+        if(res?.budget_reached)budgetReached=true;
+        if((res?.processed??0)>0){
+          aiBatchProgressText=t("aiBatchProgress",number(attempted),number(targetIds.length));
+          try{await refreshOverview();}catch{}
+        }
+        if(budgetReached)break;
+      }catch(e){
+        fatalErr=e.detail||e.message||"request failed";
+        totalFailed+=chunk.length;
+        break;
+      }
     }
-  }catch(e){
-    notice("alerts-message","aiBatchErr","danger",e.detail||e.message);
+    try{await refreshOverview();}catch{}
+    const rem=remainingPending!==null?remainingPending:0;
+    if(fatalErr&&totalProcessed===0){
+      notice("alerts-message","aiBatchErr","danger",fatalErr);
+    }else if(budgetReached&&totalProcessed>0){
+      notice("alerts-message","aiBatchPartialBudget","warn",number(totalProcessed),number(totalAutoHandled),number(totalNeedsHuman),number(rem));
+    }else if(budgetReached){
+      notice("alerts-message","aiBatchBudgetNote","warn");
+    }else if(totalProcessed===0&&totalFailed>0){
+      notice("alerts-message","aiBatchErr","danger",lastErr||fatalErr||"HTTP error");
+    }else if(totalProcessed>0&&(totalFailed>0||fatalErr)){
+      notice("alerts-message","aiBatchPartial","warn",number(totalProcessed),number(totalAutoHandled),number(totalNeedsHuman),number(totalFailed),lastErr||fatalErr||"error",number(rem));
+    }else if(totalProcessed===0){
+      notice("alerts-message","aiBatchNone","info");
+    }else{
+      notice("alerts-message","aiBatchDone","ok",number(totalProcessed),number(totalAutoHandled),number(totalNeedsHuman),number(rem));
+    }
   }finally{
-    writing=false;btn.disabled=false;renderOverview();
+    aiBatchProgressText="";
+    writing=false;
+    btn.disabled=false;
+    renderOverview();
   }
 }
 

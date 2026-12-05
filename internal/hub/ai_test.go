@@ -516,3 +516,173 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: P0 SQLI must NEVER be auto-dismissed, got %+v", byRule["SQLI"])
 	}
 }
+
+func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
+	nginx504 := "<html>\r\n<head><title>504 Gateway Time-out</title></head>\r\n<body>\r\n<center><h1>504 Gateway Time-out</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->"
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = w.Write([]byte(nginx504))
+	}))
+	defer mockAI.Close()
+
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("open hub: %v", err)
+	}
+	handler := h.Handler()
+
+	now := time.Now().UTC()
+	hbRaw, _ := json.Marshal(model.Heartbeat{NodeID: "node-1", Alias: "Web1"})
+	reqHB := httptest.NewRequest(http.MethodPost, "/api/v1/heartbeat", strings.NewReader(string(hbRaw)))
+	reqHB.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	handler.ServeHTTP(httptest.NewRecorder(), reqHB)
+
+	evRaw, _ := json.Marshal(model.EventBatch{
+		NodeID: "node-1",
+		Events: []model.Event{
+			{At: now, Rule: "SCAN_404", Severity: model.P1, TargetIP: "198.51.100.9", Message: "Repeated HTTP 404"},
+		},
+	})
+	reqEv := httptest.NewRequest(http.MethodPost, "/api/v1/events", strings.NewReader(string(evRaw)))
+	reqEv.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	handler.ServeHTTP(httptest.NewRecorder(), reqEv)
+
+	loginW := httptest.NewRecorder()
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	cookie := loginW.Result().Cookies()[0]
+
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"Mock504","preset":"custom","protocol":"openai","base_url":"`+mockAI.URL+`","api_key":"testkey01","model":"mock-1","enabled":true}`))
+	pReq.Header.Set("X-VPSGuard-Action", "1")
+	pReq.AddCookie(cookie)
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusCreated {
+		t.Fatalf("create provider: %d %s", pRec.Code, pRec.Body.String())
+	}
+
+	bReq := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/analyze-batch", strings.NewReader(`{"limit":5}`))
+	bReq.Header.Set("X-VPSGuard-Action", "1")
+	bReq.AddCookie(cookie)
+	bRec := httptest.NewRecorder()
+	handler.ServeHTTP(bRec, bReq)
+	if bRec.Code != http.StatusOK {
+		t.Fatalf("batch request status = %d, body = %s", bRec.Code, bRec.Body.String())
+	}
+	var bOut struct {
+		Failed int    `json:"failed"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal(bRec.Body.Bytes(), &bOut); err != nil {
+		t.Fatalf("decode batch: %v", err)
+	}
+	if bOut.Failed != 1 {
+		t.Fatalf("expected failed=1, got %+v", bOut)
+	}
+	if strings.Contains(strings.ToLower(bOut.Error), "<html") || strings.Contains(bOut.Error, "padding") {
+		t.Fatalf("expected raw HTML to be stripped from error, got %q", bOut.Error)
+	}
+	if !strings.Contains(bOut.Error, "504 Gateway Time-out") {
+		t.Fatalf("expected concise 504 title summary, got %q", bOut.Error)
+	}
+}
+
+func TestAIBatchRespectsSoftBudgetAndReturnsPartial(t *testing.T) {
+	origSoft, origHard := aiBatchSoftBudget, aiBatchHardTimeout
+	aiBatchSoftBudget = 80 * time.Millisecond
+	aiBatchHardTimeout = 400 * time.Millisecond
+	defer func() {
+		aiBatchSoftBudget = origSoft
+		aiBatchHardTimeout = origHard
+	}()
+
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(110 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"routine_noise\",\"confidence\":\"high\",\"summary\":\"常规扫描，无需处理。\",\"suggested_resolution\":\"verified_safe\",\"suggested_status\":\"resolved\",\"steps\":[\"无需操作\"]}"}}]}`))
+	}))
+	defer mockAI.Close()
+
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("open hub: %v", err)
+	}
+	handler := h.Handler()
+
+	now := time.Now().UTC()
+	hbRaw, _ := json.Marshal(model.Heartbeat{NodeID: "node-1", Alias: "Web1"})
+	reqHB := httptest.NewRequest(http.MethodPost, "/api/v1/heartbeat", strings.NewReader(string(hbRaw)))
+	reqHB.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	handler.ServeHTTP(httptest.NewRecorder(), reqHB)
+
+	events := make([]model.Event, 0, 6)
+	for i := range 6 {
+		events = append(events, model.Event{
+			At:       now.Add(-time.Duration(i+1) * time.Minute),
+			Rule:     "SCAN_404",
+			Severity: model.P1,
+			TargetIP: "198.51.100." + string(rune('1'+i)),
+			Message:  "Repeated HTTP 404",
+		})
+	}
+	evRaw, _ := json.Marshal(model.EventBatch{NodeID: "node-1", Events: events})
+	reqEv := httptest.NewRequest(http.MethodPost, "/api/v1/events", strings.NewReader(string(evRaw)))
+	reqEv.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	handler.ServeHTTP(httptest.NewRecorder(), reqEv)
+
+	loginW := httptest.NewRecorder()
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	cookie := loginW.Result().Cookies()[0]
+
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"SlowMock","preset":"custom","protocol":"openai","base_url":"`+mockAI.URL+`","api_key":"testkey01","model":"mock-1","enabled":true}`))
+	pReq.Header.Set("X-VPSGuard-Action", "1")
+	pReq.AddCookie(cookie)
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusCreated {
+		t.Fatalf("create provider: %d %s", pRec.Code, pRec.Body.String())
+	}
+
+	bReq := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/analyze-batch", strings.NewReader(`{"limit":10,"auto_resolve_low_risk":true}`))
+	bReq.Header.Set("X-VPSGuard-Action", "1")
+	bReq.AddCookie(cookie)
+	bRec := httptest.NewRecorder()
+	handler.ServeHTTP(bRec, bReq)
+	if bRec.Code != http.StatusOK {
+		t.Fatalf("batch request status = %d, body = %s", bRec.Code, bRec.Body.String())
+	}
+	var bOut struct {
+		Processed        int  `json:"processed"`
+		AutoHandled      int  `json:"auto_handled"`
+		Failed           int  `json:"failed"`
+		RemainingPending int  `json:"remaining_pending"`
+		Partial          bool `json:"partial"`
+	}
+	if err := json.Unmarshal(bRec.Body.Bytes(), &bOut); err != nil {
+		t.Fatalf("decode batch: %v", err)
+	}
+	if !bOut.Partial {
+		t.Fatalf("expected partial=true when soft budget exceeded, got %+v", bOut)
+	}
+	if bOut.Processed != 3 || bOut.AutoHandled != 3 || bOut.Failed != 0 || bOut.RemainingPending != 3 {
+		t.Fatalf("expected first wave of 3 to succeed cleanly and stop before wave 2, got %+v", bOut)
+	}
+}

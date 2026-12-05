@@ -39,6 +39,13 @@ const (
 	aiMaxListedModels = 500
 )
 
+var (
+	// Keep each synchronous analyze-batch HTTP request safely below common 60s
+	// reverse-proxy timeouts (e.g. nginx proxy_read_timeout 60s).
+	aiBatchSoftBudget  = 35 * time.Second
+	aiBatchHardTimeout = 48 * time.Second
+)
+
 type AIProvider struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -824,7 +831,7 @@ func (h *Hub) queryModelListEndpoint(ctx context.Context, endpoint, kind, apiKey
 		return nil, errors.New("failed reading models response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, sanitizeAudit(redactSecret(string(body), apiKey), 140))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, sanitizeAudit(summarizeUpstreamErrorBody(redactSecret(string(body), apiKey)), 140))
 	}
 	return parseModelListResponse(body, kind)
 }
@@ -1140,7 +1147,7 @@ func (h *Hub) analyzeAlertsBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(aiRequestTimeout*3 + 15*time.Second))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(aiBatchHardTimeout + 10*time.Second))
 
 	h.aiMu.Lock()
 	if !h.aiReadyLocked() {
@@ -1248,28 +1255,75 @@ func (h *Hub) analyzeAlertsBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Run up to 3 concurrent AI triage workers for un-analyzed pending alerts.
+	// Run up to 3 concurrent AI triage workers for un-analyzed pending alerts
+	// within a bounded time budget so reverse proxies (typically 60s) never 504.
+	batchStart := time.Now()
+	batchCtx, cancelBatch := context.WithTimeout(r.Context(), aiBatchHardTimeout)
+	defer cancelBatch()
+
 	var resMu sync.Mutex
+	var partial bool
 	sem := make(chan struct{}, 3)
 	var wg sync.WaitGroup
-	for _, ev := range queue {
+	for i, ev := range queue {
 		resMu.Lock()
 		stop := budgetReached
 		resMu.Unlock()
-		if stop || r.Context().Err() != nil {
+		if stop {
 			break
 		}
-		sem <- struct{}{}
+		if batchCtx.Err() != nil {
+			if r.Context().Err() == nil {
+				resMu.Lock()
+				partial = true
+				resMu.Unlock()
+			}
+			break
+		}
+		if i > 0 && time.Since(batchStart) >= aiBatchSoftBudget {
+			resMu.Lock()
+			partial = true
+			resMu.Unlock()
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-batchCtx.Done():
+			if r.Context().Err() == nil {
+				resMu.Lock()
+				partial = true
+				resMu.Unlock()
+			}
+			goto waitBatch
+		}
+		resMu.Lock()
+		stop = budgetReached
+		resMu.Unlock()
+		if stop {
+			<-sem
+			break
+		}
+		if batchCtx.Err() != nil || (i > 0 && time.Since(batchStart) >= aiBatchSoftBudget) {
+			<-sem
+			if r.Context().Err() == nil {
+				resMu.Lock()
+				partial = true
+				resMu.Unlock()
+			}
+			break
+		}
 		wg.Add(1)
 		go func(ev model.Event) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			tr, err := h.runAlertTriage(r.Context(), ev, aliases[ev.NodeID], "", req.Force, autoResolve)
+			tr, err := h.runAlertTriage(batchCtx, ev, aliases[ev.NodeID], "", req.Force, autoResolve)
 			resMu.Lock()
 			defer resMu.Unlock()
 			if err != nil {
 				if errors.Is(err, errAIRateLimited) {
 					budgetReached = true
+				} else if batchCtx.Err() != nil && r.Context().Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+					partial = true
 				} else if !errors.Is(err, errAIInFlight) {
 					failed++
 					lastErr = sanitizeAudit(err.Error(), 180)
@@ -1284,6 +1338,7 @@ func (h *Hub) analyzeAlertsBatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}(ev)
 	}
+waitBatch:
 	wg.Wait()
 
 	// Recount remaining pending alerts in scope.
@@ -1308,7 +1363,7 @@ func (h *Hub) analyzeAlertsBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.appendAudit("normal", "ALERT_AI_BATCH_ANALYZED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success",
-		fmt.Sprintf("processed=%d auto_handled=%d needs_human=%d failed=%d remaining=%d", processed, autoHandled, needsHuman, failed, remaining))
+		fmt.Sprintf("processed=%d auto_handled=%d needs_human=%d failed=%d remaining=%d partial=%t", processed, autoHandled, needsHuman, failed, remaining, partial))
 
 	resp := map[string]any{
 		"processed":         processed,
@@ -1317,6 +1372,7 @@ func (h *Hub) analyzeAlertsBatch(w http.ResponseWriter, r *http.Request) {
 		"failed":            failed,
 		"remaining_pending": remaining,
 		"budget_reached":    budgetReached,
+		"partial":           partial,
 	}
 	if lastErr != "" {
 		resp["error"] = lastErr
@@ -1507,6 +1563,48 @@ func redactSecret(text, secret string) string {
 	return strings.ReplaceAll(text, secret, "[REDACTED]")
 }
 
+func summarizeUpstreamErrorBody(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "<!doctype") || strings.HasPrefix(lower, "<html") || strings.HasPrefix(lower, "<head") || strings.HasPrefix(lower, "<body") || (strings.Contains(lower, "<html") && strings.Contains(lower, "</html>")) {
+		for _, tag := range []string{"title", "h1"} {
+			openTag, closeTag := "<"+tag+">", "</"+tag+">"
+			if s := strings.Index(lower, openTag); s >= 0 {
+				restLower := lower[s+len(openTag):]
+				if e := strings.Index(restLower, closeTag); e >= 0 {
+					inner := strings.Join(strings.Fields(trimmed[s+len(openTag):s+len(openTag)+e]), " ")
+					if inner != "" {
+						return inner
+					}
+				}
+			}
+		}
+		return "upstream HTML error page"
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			if msg, ok := obj["message"].(string); ok && strings.TrimSpace(msg) != "" {
+				return strings.TrimSpace(msg)
+			}
+			switch e := obj["error"].(type) {
+			case string:
+				if strings.TrimSpace(e) != "" {
+					return strings.TrimSpace(e)
+				}
+			case map[string]any:
+				if msg, ok := e["message"].(string); ok && strings.TrimSpace(msg) != "" {
+					return strings.TrimSpace(msg)
+				}
+			}
+		}
+	}
+	return trimmed
+}
+
 func parseAITriage(raw string, provider AIProvider) (AITriage, error) {
 	cleaned := stripCodeFence(raw)
 	var parsed struct {
@@ -1655,7 +1753,7 @@ func (h *Hub) invokeAI(ctx context.Context, p AIProvider, sysPrompt, userPrompt 
 		return "", errors.New("failed reading AI response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("AI endpoint returned HTTP %d: %s", resp.StatusCode, sanitizeAudit(redactSecret(string(respBody), p.APIKey), 140))
+		return "", fmt.Errorf("AI endpoint returned HTTP %d: %s", resp.StatusCode, sanitizeAudit(summarizeUpstreamErrorBody(redactSecret(string(respBody), p.APIKey)), 140))
 	}
 
 	switch p.Protocol {
