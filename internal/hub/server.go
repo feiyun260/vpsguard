@@ -48,12 +48,13 @@ type data struct {
 }
 
 type Overview struct {
-	Nodes    []Node              `json:"nodes"`
-	Events   []OverviewEvent     `json:"events"`
-	Groups   []NodeGroup         `json:"groups"`
-	AIReady  bool                `json:"ai_ready"`
-	Commands []model.NodeCommand `json:"commands"`
-	IPGeo    map[string]IPGeo    `json:"ip_geo,omitempty"`
+	Nodes     []Node              `json:"nodes"`
+	Events    []OverviewEvent     `json:"events"`
+	Groups    []NodeGroup         `json:"groups"`
+	AIReady   bool                `json:"ai_ready"`
+	Commands  []model.NodeCommand `json:"commands"`
+	Allowlist []AllowlistEntry    `json:"allowlist"`
+	IPGeo     map[string]IPGeo    `json:"ip_geo,omitempty"`
 }
 
 type Hub struct {
@@ -95,6 +96,10 @@ type Hub struct {
 	aiCh           chan []model.Event
 	cmdMu          sync.Mutex
 	commands       []model.NodeCommand
+	allowMu        sync.Mutex
+	allowlist      []AllowlistEntry
+	allowPrefixes  []netip.Prefix
+	allowVer       string
 	geoMu          sync.Mutex
 	ipGeo          map[string]IPGeo
 	ipGeoQueued    map[string]bool
@@ -152,6 +157,9 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := h.loadCommands(); err != nil {
 		return nil, err
 	}
+	if err := h.loadAllowlist(); err != nil {
+		return nil, err
+	}
 	if err := h.loadIPGeo(); err != nil {
 		return nil, err
 	}
@@ -175,6 +183,9 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("POST /api/v1/commands/ack", h.writeAuth(h.ackCommand))
 	mux.HandleFunc("GET /api/v1/actions", h.protected(h.getNodeActions))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/actions", h.adminWrite(h.createNodeAction))
+	mux.HandleFunc("GET /api/v1/settings/allowlist", h.protected(h.getAllowlist))
+	mux.HandleFunc("POST /api/v1/settings/allowlist", h.adminWrite(h.addAllowlistEntry))
+	mux.HandleFunc("DELETE /api/v1/settings/allowlist/{id}", h.adminWrite(h.deleteAllowlistEntry))
 	mux.HandleFunc("GET /api/v1/session", h.sessionEndpoint)
 	mux.HandleFunc("GET /api/v1/audit", h.protected(h.audit))
 	mux.HandleFunc("GET /api/v1/settings/retention", h.protected(h.getRetention))
@@ -295,7 +306,7 @@ func validIP(text string) bool {
 
 func validBan(b model.Ban) bool {
 	return validIP(b.IP) && len(b.Reason) <= 512 && config.ValidNode(b.Rule) &&
-		!b.CreatedAt.IsZero() && b.ExpiresAt.After(b.CreatedAt) &&
+		!b.CreatedAt.IsZero() && (b.Permanent && (b.ExpiresAt.IsZero() || b.ExpiresAt.After(b.CreatedAt)) || !b.Permanent && b.ExpiresAt.After(b.CreatedAt)) &&
 		slices.Contains([]string{"ufw", "firewalld", "iptables", "noop"}, b.Backend)
 }
 
@@ -346,9 +357,18 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 	h.mu.Unlock()
 
 	if hb.SupportsCommands {
-		if pending := h.pendingCommandsForNode(hb.NodeID, now); len(pending) > 0 {
+		pending := h.pendingCommandsForNode(hb.NodeID, now)
+		allowVer, allowCIDRs := h.allowlistSyncPayload()
+		syncAllow := hb.AllowlistVersion != allowVer
+		if len(pending) > 0 || syncAllow {
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(model.HeartbeatResponse{Commands: pending})
+			resp := model.HeartbeatResponse{Commands: pending}
+			if syncAllow {
+				resp.SyncAllowlist = true
+				resp.AllowlistVersion = allowVer
+				resp.Allowlist = allowCIDRs
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
 	}
@@ -368,6 +388,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		http.Error(w, "invalid event batch", http.StatusBadRequest)
 		return
 	}
+	filtered := make([]model.Event, 0, len(batch.Events))
 	for i := range batch.Events {
 		event := &batch.Events[i]
 		event.ID = ""
@@ -384,18 +405,26 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			// normalize them to P2 so routine code deployments do not spam P0/P1 alerts.
 			event.Severity = model.P2
 		}
+		if event.TargetIP != "" && h.isAllowlistedIP(event.TargetIP) {
+			continue
+		}
+		filtered = append(filtered, *event)
+	}
+	if len(filtered) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	h.mu.Lock()
 	old := h.state.Events
 	startIdx := len(h.state.Events)
-	h.appendEvents(batch.Events)
+	h.appendEvents(filtered)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
 	}
-	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(batch.Events)):]...)
+	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(filtered)):]...)
 	_ = startIdx
 	h.mu.Unlock()
 	for _, event := range persisted {
@@ -483,8 +512,14 @@ func (h *Hub) snapshot(now time.Time) Overview {
 			geoIPs = append(geoIPs, c.TargetIP)
 		}
 	}
+	allowlist := h.allowlistSnapshot()
+	for _, a := range allowlist {
+		if a.CIDR != "" && !strings.Contains(a.CIDR, "/") {
+			geoIPs = append(geoIPs, a.CIDR)
+		}
+	}
 	ipGeo := h.ipGeoSnapshotFor(geoIPs)
-	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds, IPGeo: ipGeo}
+	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds, Allowlist: allowlist, IPGeo: ipGeo}
 }
 
 func (h *Hub) readTokenDigest() [sha256.Size]byte {

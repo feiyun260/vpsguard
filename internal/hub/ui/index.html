@@ -175,6 +175,21 @@
         </div>
         <p id="bans-message" class="notice" role="status" hidden></p>
         <div id="bans-table"></div>
+        <div id="allowlist-section" class="sub-form">
+          <div class="panel-heading">
+            <div>
+              <h3 data-t="allowlistTitle">免报警白名单 IP（兼免封禁）</h3>
+              <p class="footnote" data-t="allowlistDesc">加入白名单的 IP 或网段（IPv4 ≥/16，IPv6 ≥/48）将在全舰队自动免报警且免封禁，约 15 秒内同步至在线探针，随时可移除。</p>
+            </div>
+          </div>
+          <p id="allowlist-message" class="notice" role="status" hidden></p>
+          <form id="allowlist-form" class="group-create-form" method="post" action="/api/v1/settings/allowlist">
+            <label class="field group-create-field"><span class="sr" data-t="allowlistCidr">白名单 IP / CIDR</span><input id="al-cidr" maxlength="64" autocomplete="off" data-placeholder="allowlistCidrPh" required></label>
+            <label class="field group-create-field"><span class="sr" data-t="allowlistNote">备注</span><input id="al-note" maxlength="120" autocomplete="off" data-placeholder="allowlistNotePh"></label>
+            <button type="submit" id="al-submit" class="primary" data-t="allowlistAddBtn">加入白名单</button>
+          </form>
+          <div id="allowlist-table"></div>
+        </div>
         <div id="commands-section" class="sub-form" hidden>
           <h3 data-t="remoteActionsTitle">近期远程封禁/解封指令</h3>
           <div id="commands-table"></div>
@@ -477,11 +492,13 @@
       <p id="bd-warn" class="notice warn" hidden></p>
       <p id="bd-error" class="notice danger" role="status" hidden></p>
       <div class="modal-section">
-        <span class="field-label" data-t="banTtlLabel">封禁时长（到期自动解封）</span>
+        <span class="field-label" data-t="banTtlLabel">封禁时长（随时可在「活跃封禁」一键解封）</span>
         <div id="bd-ttl-group" class="choice-pills" role="group">
           <button type="button" class="choice-pill" data-ttl="1h" aria-pressed="false" data-t="ttl1h">1 小时</button>
           <button type="button" class="choice-pill" data-ttl="24h" aria-pressed="true" data-t="ttl24h">24 小时（推荐）</button>
           <button type="button" class="choice-pill" data-ttl="168h" aria-pressed="false" data-t="ttl7d">7 天</button>
+          <button type="button" class="choice-pill" data-ttl="720h" aria-pressed="false" data-t="ttl30d">30 天</button>
+          <button type="button" class="choice-pill" data-ttl="permanent" aria-pressed="false" data-t="ttlPermanent">永久</button>
         </div>
       </div>
       <label class="field">

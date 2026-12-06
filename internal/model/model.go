@@ -45,7 +45,8 @@ type Ban struct {
 	Reason    string    `json:"reason"`
 	Rule      string    `json:"rule"`
 	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at"`
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Permanent bool      `json:"permanent,omitempty"`
 	Backend   string    `json:"backend"`
 	DryRun    bool      `json:"dry_run"`
 }
@@ -57,6 +58,7 @@ type Heartbeat struct {
 	Bans             []Ban  `json:"bans"`
 	DryRun           *bool  `json:"dry_run,omitempty"`
 	SupportsCommands bool   `json:"supports_commands,omitempty"`
+	AllowlistVersion string `json:"allowlist_version,omitempty"`
 }
 
 type NodeCommand struct {
@@ -75,7 +77,10 @@ type NodeCommand struct {
 }
 
 type HeartbeatResponse struct {
-	Commands []NodeCommand `json:"commands,omitempty"`
+	Commands         []NodeCommand `json:"commands,omitempty"`
+	Allowlist        []string      `json:"allowlist,omitempty"`
+	AllowlistVersion string        `json:"allowlist_version,omitempty"`
+	SyncAllowlist    bool          `json:"sync_allowlist,omitempty"`
 }
 
 type CommandAck struct {

@@ -165,15 +165,23 @@ func (h *Hub) createNodeAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "target_ip is a protected loopback/private/reserved address", http.StatusBadRequest)
 		return
 	}
+	if action == "ban" && h.isAllowlistedIP(ipRaw) {
+		http.Error(w, "target_ip is in Hub allowlist", http.StatusBadRequest)
+		return
+	}
 	ttl := strings.TrimSpace(req.TTL)
 	if action == "ban" {
 		if ttl == "" {
 			ttl = "24h"
 		}
-		d, err := time.ParseDuration(ttl)
-		if err != nil || d < 5*time.Minute || d > 168*time.Hour {
-			http.Error(w, "ttl must be between 5m and 168h", http.StatusBadRequest)
-			return
+		if strings.EqualFold(ttl, "permanent") {
+			ttl = "permanent"
+		} else {
+			d, err := time.ParseDuration(ttl)
+			if err != nil || d < 5*time.Minute || d > 720*time.Hour {
+				http.Error(w, "ttl must be between 5m and 720h, or permanent", http.StatusBadRequest)
+				return
+			}
 		}
 	} else {
 		ttl = ""

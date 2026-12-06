@@ -27,58 +27,67 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 	if cfg.Hub.URL != "" {
 		client := notify.Client()
 		dry := report.DryRun
-		cmds, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
+		allowVer := readHubAllowlist(cfg.StateDir).Version
+		hbResp, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
 			NodeID:           cfg.NodeID,
 			Alias:            cfg.NodeAlias(),
 			Group:            strings.TrimSpace(cfg.Group),
 			Bans:             report.Bans,
 			DryRun:           &dry,
 			SupportsCommands: true,
+			AllowlistVersion: allowVer,
 		})
 		hubErr = errors.Join(hubErr, err)
+		if err == nil && hbResp.SyncAllowlist {
+			if lock, lerr := store.Lock(cfg.StateDir, "agent"); lerr == nil {
+				hubErr = errors.Join(hubErr, saveHubAllowlist(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist), lock.Close())
+			} else {
+				hubErr = errors.Join(hubErr, lerr)
+			}
+		}
 		if len(report.Events) != 0 {
 			hubErr = errors.Join(hubErr, post(ctx, client, cfg.Hub, "/api/v1/events", model.EventBatch{
 				NodeID: cfg.NodeID, Events: report.Events,
 			}))
 		}
-		if len(cmds) > 0 && ctx.Err() == nil {
-			hubErr = errors.Join(hubErr, handleRemoteCommands(ctx, client, cfg, report.DryRun, cmds, now))
+		if len(hbResp.Commands) > 0 && ctx.Err() == nil {
+			hubErr = errors.Join(hubErr, handleRemoteCommands(ctx, client, cfg, report.DryRun, hbResp.Commands, now))
 		}
 	}
 	return errors.Join(hubErr, <-channel)
 }
 
-func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb model.Heartbeat) ([]model.NodeCommand, error) {
+func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb model.Heartbeat) (model.HeartbeatResponse, error) {
 	data, err := json.Marshal(hb)
 	if err != nil {
-		return nil, err
+		return model.HeartbeatResponse{}, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub.URL, "/")+"/api/v1/heartbeat", bytes.NewReader(data))
 	if err != nil {
-		return nil, errors.New("cannot construct hub request")
+		return model.HeartbeatResponse{}, errors.New("cannot construct hub request")
 	}
 	request.Header.Set("Authorization", "Bearer "+hub.WriteToken)
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, errors.New("hub /api/v1/heartbeat transport failed")
+		return model.HeartbeatResponse{}, errors.New("hub /api/v1/heartbeat transport failed")
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNoContent {
-		return nil, nil
+		return model.HeartbeatResponse{}, nil
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("hub /api/v1/heartbeat returned HTTP %d", response.StatusCode)
+		return model.HeartbeatResponse{}, fmt.Errorf("hub /api/v1/heartbeat returned HTTP %d", response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 256<<10))
 	if err != nil {
-		return nil, errors.New("hub /api/v1/heartbeat response read failed")
+		return model.HeartbeatResponse{}, errors.New("hub /api/v1/heartbeat response read failed")
 	}
 	var resp model.HeartbeatResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, errors.New("hub /api/v1/heartbeat returned invalid JSON")
+		return model.HeartbeatResponse{}, errors.New("hub /api/v1/heartbeat returned invalid JSON")
 	}
-	return resp.Commands, nil
+	return resp, nil
 }
 
 func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.Config, forceDry bool, cmds []model.NodeCommand, now time.Time) error {
@@ -88,7 +97,8 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 	if err != nil {
 		return err
 	}
-	manager, openErr := firewall.Open(cfg.StateDir, cfg.Firewall, forceDry)
+	hubAllow := readHubAllowlist(cfg.StateDir)
+	manager, openErr := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry)
 	if openErr != nil {
 		_ = lock.Close()
 		return openErr
@@ -104,8 +114,10 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 		switch cmd.Action {
 		case "ban":
 			ttl := config.Duration(cfg.Firewall.TTL)
-			if cmd.TTL != "" {
-				if parsed, perr := time.ParseDuration(cmd.TTL); perr == nil && parsed >= 5*time.Minute && parsed <= 168*time.Hour {
+			if strings.EqualFold(strings.TrimSpace(cmd.TTL), "permanent") {
+				ttl = firewall.PermanentTTL
+			} else if cmd.TTL != "" {
+				if parsed, perr := time.ParseDuration(cmd.TTL); perr == nil && parsed >= 5*time.Minute && parsed <= 720*time.Hour {
 					ttl = parsed
 				}
 			}

@@ -16,6 +16,12 @@ import (
 	"vpsguard/internal/store"
 )
 
+const (
+	// PermanentTTL marks an explicit non-expiring ban (still removable via Unban/Cleanup
+	// and automatically revoked if the IP later matches an allowlist or active SSH session).
+	PermanentTTL time.Duration = -1
+)
+
 var (
 	ErrDryRun        = errors.New("dry-run leaves firewall rules unchanged")
 	ErrAlreadyBanned = errors.New("IP is already banned")
@@ -91,8 +97,9 @@ func (m *Manager) prune(now time.Time) {
 // Ban returns a record for newly applied or simulated bans and a one-time
 // P0 transition event when the persisted rate fuse opens.
 func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Duration, now time.Time) (*model.Ban, *model.Event, error) {
-	if ttl < time.Second || ttl > 365*24*time.Hour || len(reason) > 512 {
-		return nil, nil, errors.New("ban requires TTL 1s–8760h and reason up to 512 bytes")
+	permanent := ttl == PermanentTTL
+	if (!permanent && (ttl < time.Second || ttl > 365*24*time.Hour)) || len(reason) > 512 {
+		return nil, nil, errors.New("ban requires TTL 1s–8760h (or permanent) and reason up to 512 bytes")
 	}
 	ip, err := m.guard.Check(ctx, raw, false)
 	if err != nil {
@@ -100,11 +107,17 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	}
 	if existing, exists := m.state.Active[ip.String()]; exists {
 		if rule == "MANUAL_BAN" {
+			if existing.Permanent {
+				return nil, nil, fmt.Errorf("%w permanently", ErrAlreadyBanned)
+			}
 			return nil, nil, fmt.Errorf("%w until %s", ErrAlreadyBanned, existing.ExpiresAt.UTC().Format(time.RFC3339))
 		}
 		return nil, nil, nil
 	}
-	ban := model.Ban{IP: ip.String(), Rule: rule, Reason: reason, CreatedAt: now, ExpiresAt: now.Add(ttl), Backend: "noop", DryRun: m.dry}
+	ban := model.Ban{IP: ip.String(), Rule: rule, Reason: reason, CreatedAt: now, Permanent: permanent, Backend: "noop", DryRun: m.dry}
+	if !permanent {
+		ban.ExpiresAt = now.Add(ttl)
+	}
 	if m.dry {
 		if !m.previewChecked {
 			m.previewChecked = true
@@ -212,7 +225,8 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 	var candidates []netip.Addr
 	for _, ban := range m.Active() {
 		ip, err := m.guard.Check(ctx, ban.IP, false)
-		if errors.Is(err, ErrProtected) || peers[ip] || !ban.ExpiresAt.After(now) {
+		expired := !ban.Permanent && !ban.ExpiresAt.After(now)
+		if errors.Is(err, ErrProtected) || peers[ip] || expired {
 			result = errors.Join(result, m.Unban(ctx, ban.IP))
 		} else if err == nil && ban.Backend == "firewalld" && !ban.DryRun && inspectErr == nil {
 			candidates = append(candidates, ip)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -221,18 +222,94 @@ func Round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time)
 	return report, errors.Join(roundErr, Deliver(ctx, cfg, report, now))
 }
 
+type hubAllowlistState struct {
+	Version string   `json:"version"`
+	Entries []string `json:"entries"`
+}
+
+func readHubAllowlist(dir string) hubAllowlistState {
+	var st hubAllowlistState
+	if err := store.Read(filepath.Join(dir, "hub_allowlist.json"), &st); err != nil {
+		return hubAllowlistState{}
+	}
+	return st
+}
+
+func saveHubAllowlist(dir string, version string, entries []string) error {
+	clean := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		if _, canon, err := config.ParseStrictAllow(raw); err == nil {
+			clean = append(clean, canon)
+		}
+	}
+	return store.Write(filepath.Join(dir, "hub_allowlist.json"), hubAllowlistState{
+		Version: version,
+		Entries: clean,
+	})
+}
+
+func effectiveFirewallConfig(cfg config.Config, hubEntries []string) config.Firewall {
+	fw := cfg.Firewall
+	merged := make([]string, 0, len(fw.AllowIPs)+len(cfg.IgnoreIPs)+len(hubEntries))
+	merged = append(merged, fw.AllowIPs...)
+	merged = append(merged, cfg.IgnoreIPs...)
+	merged = append(merged, hubEntries...)
+	fw.AllowIPs = merged
+	return fw
+}
+
+func compileIgnorePrefixes(cfg config.Config, hubEntries []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cfg.IgnoreIPs)+len(hubEntries))
+	for _, list := range [][]string{cfg.IgnoreIPs, hubEntries} {
+		for _, raw := range list {
+			if prefix, _, err := config.ParseStrictAllow(raw); err == nil {
+				out = append(out, prefix)
+			}
+		}
+	}
+	return out
+}
+
+func filterIgnoredEvents(events []model.Event, prefixes []netip.Prefix) []model.Event {
+	if len(events) == 0 || len(prefixes) == 0 {
+		return events
+	}
+	out := make([]model.Event, 0, len(events))
+	for _, ev := range events {
+		if ev.TargetIP != "" {
+			if addr, err := netip.ParseAddr(ev.TargetIP); err == nil {
+				addr = addr.Unmap()
+				ignored := false
+				for _, p := range prefixes {
+					if p.Contains(addr) {
+						ignored = true
+						break
+					}
+				}
+				if ignored {
+					continue
+				}
+			}
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
 func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
 	s, err := readState(cfg.StateDir)
 	if err != nil {
 		return Report{}, err
 	}
-	manager, err := firewall.Open(cfg.StateDir, cfg.Firewall, forceDry)
+	hubAllow := readHubAllowlist(cfg.StateDir)
+	manager, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry)
 	if err != nil {
 		return Report{}, err
 	}
 	result := manager.Reap(ctx, now)
 	events, err := collect(ctx, cfg, s, now)
 	result = errors.Join(result, err)
+	events = filterIgnoredEvents(events, compileIgnorePrefixes(cfg, hubAllow.Entries))
 	events = notify.Filter(events, s.Cooldown, config.Duration(cfg.Cooldown), now)
 	var fuse *model.Event
 	if ctx.Err() != nil {
@@ -289,7 +366,8 @@ func Status(cfg config.Config) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	m, err := firewall.Open(cfg.StateDir, cfg.Firewall, false)
+	hubAllow := readHubAllowlist(cfg.StateDir)
+	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false)
 	if err != nil {
 		return Report{}, err
 	}
@@ -303,7 +381,8 @@ func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, t
 	if err != nil {
 		return nil, err
 	}
-	m, err := firewall.Open(cfg.StateDir, cfg.Firewall, false)
+	hubAllow := readHubAllowlist(cfg.StateDir)
+	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false)
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}

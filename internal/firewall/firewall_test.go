@@ -241,3 +241,50 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 		t.Fatal("mutated a chain with an unowned rule")
 	}
 }
+
+func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	m, err := Open(dir, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.selectBackend = func(context.Context, string) (Firewall, error) { return mem, nil }
+	m.resolve = func(string) (Firewall, error) { return mem, nil }
+
+	now := time.Now().UTC()
+	ban, _, err := m.Ban(ctx, "198.51.100.77", "REMOTE_BAN", "persistent scanner", PermanentTTL, now)
+	if err != nil || ban == nil || !ban.Permanent || !ban.ExpiresAt.IsZero() {
+		t.Fatalf("expected permanent ban without expiry, got ban=%+v err=%v", ban, err)
+	}
+	// Duplicate manual ban reports permanently.
+	if _, _, err := m.Ban(ctx, "198.51.100.77", "MANUAL_BAN", "dup", time.Hour, now); !errors.Is(err, ErrAlreadyBanned) || !strings.Contains(err.Error(), "permanently") {
+		t.Fatalf("expected permanent duplicate error, got %v", err)
+	}
+	// Permanent ban MUST survive Reap even far in the future.
+	if err := m.Reap(ctx, now.Add(10*365*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Active()) != 1 || !mem.active[netip.MustParseAddr("198.51.100.77")] {
+		t.Fatalf("permanent ban was prematurely reaped: %+v", m.Active())
+	}
+	// Adding the IP to allowlist MUST still override and revoke the permanent ban on Reap.
+	cfg.AllowIPs = []string{"198.51.100.77"}
+	m2, err := Open(dir, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m2.resolve = func(string) (Firewall, error) { return mem, nil }
+	if err := m2.Reap(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(m2.Active()) != 0 || mem.active[netip.MustParseAddr("198.51.100.77")] {
+		t.Fatalf("allowlisted permanent ban should have been revoked: %+v", m2.Active())
+	}
+}

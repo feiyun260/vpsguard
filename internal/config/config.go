@@ -40,6 +40,7 @@ type Config struct {
 	ScanThreshold      int       `json:"scan_threshold"`
 	SensitiveThreshold int       `json:"sensitive_threshold"`
 	SSHThreshold       int       `json:"ssh_threshold"`
+	IgnoreIPs          []string  `json:"ignore_ips,omitempty"`
 	Firewall           Firewall  `json:"firewall"`
 	Cooldown           string    `json:"cooldown"`
 	Notifications      []Channel `json:"notifications"`
@@ -285,6 +286,14 @@ func (c Config) Validate() error {
 	default:
 		return errors.New("unknown firewall backend")
 	}
+	if len(c.IgnoreIPs) > 256 {
+		return errors.New("ignore_ips may contain at most 256 entries")
+	}
+	for _, item := range c.IgnoreIPs {
+		if _, _, err := ParseStrictAllow(item); err != nil {
+			return errors.New("invalid ignore_ips entry")
+		}
+	}
 	for _, item := range c.Firewall.AllowIPs {
 		if _, err := ParseAllow(item); err != nil {
 			return errors.New("invalid firewall allow_ips entry")
@@ -480,6 +489,29 @@ func ParseAllow(item string) (netip.Prefix, error) {
 		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 	}
 	return prefix.Masked(), nil
+}
+
+// ParseStrictAllow parses a single IP or bounded CIDR (IPv4 /16..32, IPv6 /48..128)
+// and returns its canonical prefix and display string.
+func ParseStrictAllow(item string) (netip.Prefix, string, error) {
+	trimmed := strings.TrimSpace(item)
+	if trimmed == "" || len(trimmed) > 64 {
+		return netip.Prefix{}, "", errors.New("invalid IP or CIDR")
+	}
+	prefix, err := ParseAllow(trimmed)
+	if err != nil {
+		return netip.Prefix{}, "", err
+	}
+	if prefix.Addr().Is4() && prefix.Bits() < 16 {
+		return netip.Prefix{}, "", errors.New("IPv4 CIDR prefix must be /16 or narrower")
+	}
+	if prefix.Addr().Is6() && prefix.Bits() < 48 {
+		return netip.Prefix{}, "", errors.New("IPv6 CIDR prefix must be /48 or narrower")
+	}
+	if prefix.Bits() == prefix.Addr().BitLen() {
+		return prefix, prefix.Addr().String(), nil
+	}
+	return prefix, prefix.String(), nil
 }
 
 func (c Config) NodeAlias() string {

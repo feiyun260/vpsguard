@@ -21,6 +21,7 @@ import (
 
 	"vpsguard/internal/config"
 	"vpsguard/internal/engine"
+	"vpsguard/internal/firewall"
 	"vpsguard/internal/hub"
 	"vpsguard/internal/model"
 	"vpsguard/internal/notify"
@@ -200,7 +201,11 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		if ttlText == "" {
 			ttlText = cfg.Firewall.TTL
 		}
-		ban, err := engine.Manage(ctx, cfg, command, ip, reason, config.Duration(ttlText))
+		banTTL := config.Duration(ttlText)
+		if strings.EqualFold(strings.TrimSpace(ttlText), "permanent") {
+			banTTL = firewall.PermanentTTL
+		}
+		ban, err := engine.Manage(ctx, cfg, command, ip, reason, banTTL)
 		action := map[string]string{"ban": "CLI_BAN", "unban": "CLI_UNBAN", "cleanup": "CLI_CLEANUP"}[command]
 		entry := map[string]any{"at": time.Now().UTC(), "level": "security", "action": action, "actor": "cli", "result": "success", "target_ip": ip}
 		if err != nil {

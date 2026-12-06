@@ -81,3 +81,17 @@ func TestValidateWebExcludeDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateIgnoreIPsAndStrictAllow(t *testing.T) {
+	cfg := Defaults()
+	cfg.IgnoreIPs = []string{"198.51.100.5", "198.51.100.0/24", "198.51.0.0/16", "2001:db8:1::/48"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid ignore_ips rejected: %v", err)
+	}
+	for _, bad := range []string{"", "not-an-ip", "0.0.0.0/0", "10.0.0.0/8", "198.0.0.0/15", "::/0", "2001:db8::/32"} {
+		cfg.IgnoreIPs = []string{bad}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("accepted overly broad or invalid ignore_ips entry %q", bad)
+		}
+	}
+}

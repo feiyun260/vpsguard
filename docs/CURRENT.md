@@ -26,7 +26,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
-- `ban <ip> [--ttl 24h] [--reason "..."]`、`unban <ip>`、`cleanup`、`status`、`test-notify`、`hub`、`version`。除 version 外可用 `--config`，默认 `vpsguard.json`。相对状态目录以配置文件目录为基准；相对监控路径以进程工作目录为基准。
+- `ban <ip> [--ttl 24h|permanent] [--reason "..."]`、`unban <ip>`、`cleanup`、`status`、`test-notify`、`hub`、`version`。除 version 外可用 `--config`，默认 `vpsguard.json`。相对状态目录以配置文件目录为基准；相对监控路径以进程工作目录为基准。
 - 通知支持飞书签名、通用 Webhook、钉钉/企业微信/Slack 格式、自定义 HTTP 短信模板和 Telegram。HTTP 单次超时 5 秒，不跟随 3xx。送达失败写服务错误日志，当前版本无持久重试队列。
 
 ## 检测、封禁和状态
@@ -43,7 +43,8 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 - 首次发现的日志从 EOF 开始，之后按设备号、inode、offset 处理追加；替换时先在同一预算内读完设备号和 inode 相符的 `.1` 旧文件尾部，然后从新文件头读取。若无匹配的未压缩 `.1`，从新文件头读取。观测到同 inode 文件变短时从头读取。默认每轮合计读 512 KiB，单行上限 32 KiB。Nginx combined 前缀的首列必须是可信客户端地址。Web 行以日志时间做新鲜度检查，阈值以探针消费时间计入窗口。OpenSSH 使用可读文本日志。
 - Web 根目录只读扫描改动窗口内的脚本（默认 10 分钟）。默认跳过目录 `runtime`、`vendor`、`.git`、`node_modules`、`cache` 和符号链接，并支持通过 `web_exclude_dirs` 追加自定义忽略目录名（如 `"tests"`，任意深度大小写不敏感匹配）或相对子路径（如 `"site-a/extend/payments"`，仅跳过指定子目录，拒绝绝对路径、`..` 与通配符）。每根目录每轮最多检查 50,000 个条目，读取单个文件前 64 KiB。规则是启发式，应用发布时可能产生告警。
 - 封禁 IP 经 `netip.ParseAddr` 校验后以参数方式传给系统命令。自动和手动入口共享回环、私网、链路本地、运营商级 NAT、IETF 保留网络、受限广播网段、静态 IP/CIDR、`SSH_CONNECTION`、`SSH_CLIENT` 和活跃会话豁免。实封前读取 `ss`，失败时保守豁免 proc TCP 表中的活动对端。无法读取时拒绝实封。SSH 会话快照与防火墙命令之间存在系统级时间差。
-- 默认 TTL 1 小时。1 小时内达到 50 次实封尝试，或活跃封禁记录达到 512 条时，暂停新增封禁并记录一次 P0 `BAN_FUSE`。写入回滚记录后才调用后端。到期或出现豁免时，运行中的 agent 尝试解封，失败留记录重试。模拟记录可出现在告警，永不成为活跃规则。回滚针对登记过的规则，UFW 需避免同时外部改规则，iptables 保留专用空链及跳转。规则到期依赖 agent 持续运行。firewalld 后端依赖 rich rule 的 `priority="-100"`，需要上游 0.7.0 或已回移植该功能的发行版。探针对全部活跃 zone 下发并查验运行时规则。如果没有活跃 zone，则使用默认 zone。agent 对本次主机启动内的未过期规则补齐重载漂移，补齐前重新核实活跃 SSH。主机重启不恢复上一轮启动的 firewalld 封禁。iptables 的专用跳转若被放在 INPUT 的 ACCEPT 之后，将在下发时移到链首。
+- 默认 TTL 1 小时，手动或远程封禁支持 `permanent` 永久封禁（不自动过期，可随时 `unban` / 远程解封，且若命中白名单或活跃 SSH 会话仍自动撤销）。1 小时内达到 50 次实封尝试，或活跃封禁记录达到 512 条时，暂停新增封禁并记录一次 P0 `BAN_FUSE`。写入回滚记录后才调用后端。到期或出现豁免时，运行中的 agent 尝试解封，失败留记录重试。模拟记录可出现在告警，永不成为活跃规则。回滚针对登记过的规则，UFW 需避免同时外部改规则，iptables 保留专用空链及跳转。规则到期依赖 agent 持续运行。firewalld 后端依赖 rich rule 的 `priority="-100"`，需要上游 0.7.0 或已回移植该功能的发行版。探针对全部活跃 zone 下发并查验运行时规则。如果没有活跃 zone，则使用默认 zone。agent 对本次主机启动内的未过期规则补齐重载漂移，补齐前重新核实活跃 SSH。主机重启不恢复上一轮启动的 firewalld 封禁。iptables 的专用跳转若被放在 INPUT 的 ACCEPT 之后，将在下发时移到链首。
+- 免报警白名单：支持在探针配置 `ignore_ips`（IPv4 `≥/16`、IPv6 `≥/48`）及 Hub 看台集中管理免报警白名单（`StateDir/allowlist.json`），命中白名单的来源 IP 既不触发告警/通知、也不被封禁；Hub 侧即时过滤上报事件并通过心跳增量版本号（`allowlist_version`）同步至在线探针（持久化于 `StateDir/hub_allowlist.json`）。
 - 单轮最多 128 条告警，持久历史保留最近 512 条。按规则与 IP 去重，无源 IP 的文件和密钥事件区分各变动对象。检测规则、事件正文和命令均不得含实际业务域名、服务器 IP 或凭据。
 
 ## Hub HTTP
@@ -52,10 +53,13 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 | 方法与路径 | 访问 | 内容 |
 | --- | --- | --- |
-| POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, group?, bans, dry_run?, supports_commands?}`，`group` 为可选探针默认分组，`bans` 是最新实封快照；无待执行指令或旧探针返回 204，新版探针存在待执行远程指令时返回 200 `{commands}` |
-| POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条；Web/封禁事件可附脱敏 `evidence`（请求方法、脱敏路径、HTTP 状态码、响应字节与本机封禁动作），成功返回 204 |
+| POST `/api/v1/heartbeat` | 节点或共享写令牌 | `{node_id, alias, group?, bans, dry_run?, supports_commands?, allowlist_version?}`，`group` 为可选探针默认分组，`bans` 是最新实封快照（含 `permanent` 标记）；无待执行指令且白名单版本一致或旧探针返回 204，否则返回 200 `{commands?, allowlist?, allowlist_version?, sync_allowlist?}` |
+| POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条；命中 Hub 免报警白名单的事件静默过滤不入库不通知；Web/封禁事件可附脱敏 `evidence`（请求方法、脱敏路径、HTTP 状态码、响应字节与本机封禁动作），成功返回 204 |
 | POST `/api/v1/commands/ack` | 节点或共享写令牌 | `{node_id, command_id, status, message, bans}`，节点执行远程封禁/解封后回执状态并刷新活跃封禁快照，记入永久 `security` 审计 `REMOTE_ACTION_ACK`，返回 204 |
-| POST `/api/v1/nodes/{id}/actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 向指定节点下发受控远程动作（仅限 `ban` / `unban`，`ttl` 5m–168h），Hub 先拦截回环/私网/CGNAT 等受保护地址，节点端二次强制校验白名单与活跃 SSH 会话并尊重 `dry_run` 开关，持久化于 `StateDir/commands.json`（0600），记入永久 `security` 审计 |
+| POST `/api/v1/nodes/{id}/actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 向指定节点下发受控远程动作（仅限 `ban` / `unban`，`ttl` 支持 `5m`–`720h` 或 `permanent` 永久封禁），Hub 先拦截回环/私网/CGNAT 等受保护地址及 Hub 白名单 IP，节点端二次强制校验白名单与活跃 SSH 会话并尊重 `dry_run` 开关，持久化于 `StateDir/commands.json`（0600），记入永久 `security` 审计 |
+| GET `/api/v1/settings/allowlist` | Cookie 会话或读令牌 Bearer | 返回全舰队免报警白名单条目 `{entries}`（持久化于 `StateDir/allowlist.json`，0600 原子写） |
+| POST `/api/v1/settings/allowlist` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增免报警白名单 IP/CIDR（严格校验 IPv4 `≥/16`、IPv6 `≥/48`，去重、上限 256），即时生效并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_ADDED` |
+| DELETE `/api/v1/settings/allowlist/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 移除白名单条目并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_DELETED` |
 | GET `/api/v1/actions` | Cookie 会话或读令牌 Bearer | 返回近期远程封禁/解封指令及执行回执状态 |
 | GET `/api/v1/session` | 公开 | 返回当前会话状态、密码登录是否启用及 Hub 版本 |
 | POST `/api/v1/login` | 登录凭据 | 密码账号或只读令牌登录，成功时设置 HttpOnly、SameSite=Strict Cookie；失败 5 次触发 15 分钟 IP/用户锁定并返回 429 与 `Retry-After` |

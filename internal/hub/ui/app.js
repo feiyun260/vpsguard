@@ -129,10 +129,27 @@ const copy = {
   httpErrGateway: ["HTTP {0} 网关或上游服务暂不可用，请稍后重试", "HTTP {0} Gateway or upstream service unavailable; please retry"],
   httpErr413: ["HTTP 413 请求内容超出上限", "HTTP 413 Request payload too large"],
   banIpBtn: ["封禁 IP", "Ban IP"], unbanIpBtn: ["远程解封", "Unban"],
+  quickAllowBtn: ["加白名单", "Allowlist"], allowlistedBadge: ["已加白名单", "Allowlisted"],
   remoteBanTitle: ["下发远程封禁 IP", "Remote ban IP"],
   remoteBanSummary: ["目标节点：{0} · 目标 IP：{1}", "Node: {0} · Target IP: {1}"],
-  banTtlLabel: ["封禁时长（到期自动解封）", "Ban duration (auto-unbans on expiry)"],
-  ttl1h: ["1 小时", "1 hour"], ttl24h: ["24 小时（推荐）", "24 hours (Rec.)"], ttl7d: ["7 天", "7 days"],
+  banTtlLabel: ["封禁时长（随时可在「活跃封禁」一键解封）", "Ban duration (unban anytime in Active bans)"],
+  ttl1h: ["1 小时", "1 hour"], ttl24h: ["24 小时（推荐）", "24 hours (Rec.)"], ttl7d: ["7 天", "7 days"], ttl30d: ["30 天", "30 days"], ttlPermanent: ["永久", "Permanent"],
+  banPermanent: ["永久封禁", "Permanent"],
+  allowlistTitle: ["免报警白名单 IP（兼免封禁）", "Alert & ban allowlist"],
+  allowlistDesc: ["加入白名单的 IP 或网段（IPv4 ≥/16，IPv6 ≥/48）将在全舰队自动免报警且免封禁，约 15 秒内同步至在线探针，随时可移除。", "Trusted IPs or CIDRs (IPv4 ≥/16, IPv6 ≥/48) are exempt from alerts and bans fleet-wide, syncing to agents within ~15s."],
+  allowlistCidr: ["白名单 IP / CIDR", "IP or CIDR"],
+  allowlistCidrPh: ["输入 IP 或网段，例如 203.0.113.5 或 203.0.113.0/24", "IP or CIDR, e.g. 203.0.113.5 or 203.0.113.0/24"],
+  allowlistNote: ["备注", "Note"],
+  allowlistNotePh: ["备注（可选），例如：公司固定出口 / 监控节点", "Optional note, e.g. office IP / monitor"],
+  allowlistAddBtn: ["加入白名单", "Add to allowlist"],
+  allowlistRemoveBtn: ["移除", "Remove"],
+  allowlistEmpty: ["暂未配置免报警白名单 IP。", "No allowlisted IPs configured."],
+  allowlistAdded: ["已将 {0} 加入全舰队免报警白名单（约 15 秒内同步至各节点）。", "Added {0} to fleet allowlist (syncs within ~15s)."],
+  allowlistRemoved: ["已从白名单移除 {0}。", "Removed {0} from allowlist."],
+  allowlistErr: ["白名单操作失败：{0}", "Allowlist update failed: {0}"],
+  allowlistConfirmAdd: ["确定将 {0} 加入全舰队免报警白名单吗？加入后该 IP 将不再触发告警也不会被封禁。", "Add {0} to fleet allowlist? Alerts and bans from this IP will be suppressed."],
+  allowlistConfirmDel: ["确定从白名单移除 {0} 吗？移除后该 IP 将恢复正常监控与防护。", "Remove {0} from allowlist? Normal monitoring and banning will resume."],
+  colCidr: ["IP / 网段", "IP / CIDR"], colNote: ["备注", "Note"], colAddedBy: ["添加人", "Added by"], colAddedAt: ["添加时间", "Added at"],
   banReasonLabel: ["封禁原因（可选）", "Reason (optional)"],
   banReasonPh: ["例如：SQL 注入攻击 / 高频恶意探测", "e.g. SQL injection probe"],
   banSafetyNote: ["节点端会自动校验防误封白名单与当前 SSH 会话，绝不会封掉回环、内网或你自己的 SSH 连接。", "The node enforces its built-in allowlist and active SSH protection automatically."],
@@ -277,6 +294,7 @@ const api = {
   retention:"/api/v1/settings/retention", cleanup:"/api/v1/settings/retention/cleanup",
   notifications:"/api/v1/settings/notifications",
   groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign",
+  allowlist:"/api/v1/settings/allowlist",
   alertStatus:"/api/v1/alerts/status", alertAnalyzeBatch:"/api/v1/alerts/analyze-batch",
   aiSettings:"/api/v1/settings/ai", aiProviders:"/api/v1/settings/ai/providers", aiModels:"/api/v1/settings/ai/models"
 };
@@ -1139,9 +1157,16 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
           ops.append(bAI);
         }
         if(e.target_ip&&e.node_id){
-          const bBan=element("button",t("banIpBtn"),"danger-btn");bBan.type="button";
-          bBan.addEventListener("click",()=>openBanDialog(byID.get(e.node_id)||{node_id:e.node_id},e.target_ip,ruleLabel(e.rule)));
-          ops.append(bBan);
+          const inAllowlist=(overview?.allowlist??[]).some(a=>a.cidr===e.target_ip);
+          if(inAllowlist){
+            ops.append(pill(t("allowlistedBadge"),"ok"));
+          }else{
+            const bBan=element("button",t("banIpBtn"),"danger-btn");bBan.type="button";
+            bBan.addEventListener("click",()=>openBanDialog(byID.get(e.node_id)||{node_id:e.node_id},e.target_ip,ruleLabel(e.rule)));
+            const bAllow=element("button",t("quickAllowBtn"));bAllow.type="button";
+            bAllow.addEventListener("click",()=>quickAddAllowlist(e.target_ip,nodeText(byID.get(e.node_id)||{node_id:e.node_id}),bAllow));
+            ops.append(bBan,bAllow);
+          }
         }
       }else{
         ops.append(mono("—"));
@@ -1239,7 +1264,7 @@ function renderOverview(){
   const scoped=filterBySelectedGroup(nodes, events);
   const now=Date.now();
   const byID=new Map(nodes.map(n=>[n.node_id,n]));
-  const bansByNode=new Map(scoped.nodes.map(n=>[n.node_id,(n.bans??[]).filter(b=>Date.parse(b.expires_at)>now&&!b.dry_run)]));
+  const bansByNode=new Map(scoped.nodes.map(n=>[n.node_id,(n.bans??[]).filter(b=>(b.permanent||Date.parse(b.expires_at)>now)&&!b.dry_run)]));
   const online=scoped.nodes.filter(n=>n.online).length;
   const bans=scoped.nodes.flatMap(n=>(bansByNode.get(n.node_id)??[]).map(ban=>({node:n,ban})));
 
@@ -1317,7 +1342,8 @@ function renderOverview(){
     const writable=canWriteAdmin();
     const banCols=writable?["node","group","ip","reason","backend","expires","colOps"]:["node","group","ip","reason","backend","expires"];
     const banRows=bans.map(({node,ban})=>{
-      const row=[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),ipCell(ban.ip),ban.reason,mono(ban.backend),timestamp(ban.expires_at)];
+      const expCell=ban.permanent?pill(t("banPermanent"),"danger"):timestamp(ban.expires_at);
+      const row=[nodeText(node),node.group?pill(node.group,"neutral"):element("span","—","muted"),ipCell(ban.ip),ban.reason,mono(ban.backend),expCell];
       if(writable){
         const bUnban=element("button",t("unbanIpBtn"));bUnban.type="button";
         bUnban.addEventListener("click",()=>queueRemoteUnban(node,ban.ip,bUnban));
@@ -1327,6 +1353,21 @@ function renderOverview(){
       return row;
     });
     table("bans-table","activeBans",banCols,banRows,empty("noBans"));
+    const alEntries=overview?.allowlist??[];
+    $("allowlist-form").hidden=!writable;
+    const alCols=writable?["colCidr","colNote","colAddedBy","colAddedAt","colOps"]:["colCidr","colNote","colAddedBy","colAddedAt"];
+    const alRows=alEntries.map(a=>{
+      const cidrEl=a.cidr.includes("/")?mono(a.cidr):ipCell(a.cidr);
+      const row=[cidrEl,a.note||"—",a.created_by||"—",timestamp(a.created_at,true)];
+      if(writable){
+        const bDel=element("button",t("allowlistRemoveBtn"),"danger-btn");bDel.type="button";
+        bDel.addEventListener("click",()=>deleteAllowlistEntry(a,bDel));
+        const wrap=element("div",undefined,"row-actions");wrap.append(bDel);
+        row.push(wrap);
+      }
+      return row;
+    });
+    table("allowlist-table","allowlistTitle",alCols,alRows,"allowlistEmpty");
     const scopedIDs=new Set(scoped.nodes.map(n=>n.node_id));
     const cmds=(overview?.commands??[]).filter(c=>selectedGroup==="__all__"||scopedIDs.has(c.node_id));
     $("commands-section").hidden=!cmds.length;
@@ -1996,6 +2037,28 @@ function openBanDialog(node, ip, reason=""){
   const dlg=$("ban-dialog");
   if(!dlg.open)dlg.showModal();
 }
+async function quickAddAllowlist(ip, nodeLabel, btn){
+  if(writing||!window.confirm(t("allowlistConfirmAdd",ip)))return;
+  writing=true;btn.disabled=true;notice("alerts-message");
+  try{
+    await request(api.allowlist,{method:"POST",body:{cidr:ip,note:nodeLabel?`${nodeLabel}`:""}});
+    await refreshOverview();
+    notice("alerts-message","allowlistAdded","ok",ip);
+  }catch(e){
+    notice("alerts-message","allowlistErr","danger",e.detail||e.message);
+  }finally{writing=false;btn.disabled=false;}
+}
+async function deleteAllowlistEntry(entry, btn){
+  if(writing||!window.confirm(t("allowlistConfirmDel",entry.cidr)))return;
+  writing=true;btn.disabled=true;notice("allowlist-message");
+  try{
+    await request(`${api.allowlist}/${encodeURIComponent(entry.id)}`,{method:"DELETE"});
+    await refreshOverview();
+    notice("allowlist-message","allowlistRemoved","ok",entry.cidr);
+  }catch(e){
+    notice("allowlist-message","allowlistErr","danger",e.detail||e.message);
+  }finally{writing=false;btn.disabled=false;}
+}
 async function queueRemoteUnban(node, ip, btn){
   if(writing||!window.confirm(t("confirmUnban",nodeText(node),ip)))return;
   writing=true;btn.disabled=true;notice("bans-message");
@@ -2112,11 +2175,28 @@ $("ban-form").addEventListener("submit",async ev=>{
     await request(`/api/v1/nodes/${encodeURIComponent(nodeId)}/actions`,{method:"POST",body:{action:"ban",target_ip:ip,ttl,reason}});
     closeBanDialog();
     await refreshOverview();
-    notice(activeTab==="bans"?"bans-message":"alerts-message","remoteBanQueued","ok",nodeLabel,ip,ttl);
+    const ttlLabel=ttl==="permanent"?t("banPermanent"):ttl;
+    notice(activeTab==="bans"?"bans-message":"alerts-message","remoteBanQueued","ok",nodeLabel,ip,ttlLabel);
   }catch(e){
     $("bd-error").hidden=false;
     $("bd-error").textContent=t("remoteActionErr",e.detail||e.message);
   }finally{writing=false;$("bd-submit").disabled=false;}
+});
+
+$("allowlist-form").addEventListener("submit",async ev=>{
+  ev.preventDefault();
+  if(writing)return;
+  const cidr=$("al-cidr").value.trim(), note=$("al-note").value.trim();
+  if(!cidr)return;
+  writing=true;$("al-submit").disabled=true;notice("allowlist-message");
+  try{
+    const res=await request(api.allowlist,{method:"POST",body:{cidr,note}});
+    $("al-cidr").value="";$("al-note").value="";
+    await refreshOverview();
+    notice("allowlist-message","allowlistAdded","ok",res?.entry?.cidr||cidr);
+  }catch(e){
+    notice("allowlist-message","allowlistErr","danger",e.detail||e.message);
+  }finally{writing=false;$("al-submit").disabled=false;}
 });
 
 $("ai-goto-alerts").addEventListener("click",()=>{alertStatusFilter="pending";$("tab-alerts").click();});
