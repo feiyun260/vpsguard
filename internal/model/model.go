@@ -3,7 +3,7 @@ package model
 import "time"
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.4.3"
+const Version = "0.5.0"
 
 type LogLevel string
 
