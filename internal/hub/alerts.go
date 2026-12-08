@@ -26,8 +26,6 @@ const (
 	maxAlertNote   = 256
 )
 
-const autoArchivedResolution = "auto_archived"
-
 type AlertStatus string
 
 const (
@@ -62,7 +60,6 @@ var allowedAlertResolutions = []string{
 	"normal_deploy",
 	"false_positive",
 	"other",
-	autoArchivedResolution,
 }
 
 func validAlertStatus(s AlertStatus) bool {
@@ -73,17 +70,8 @@ func validAlertResolution(code string) bool {
 	return slices.Contains(allowedAlertResolutions, code)
 }
 
-func validEditableAlertResolution(code string) bool {
-	return code != autoArchivedResolution && validAlertResolution(code)
-}
-
-func isBlockedHTTPStatus(status int) bool {
-	switch status {
-	case 400, 403, 404, 405, 444, 499:
-		return true
-	default:
-		return false
-	}
+func hasBlockedHTTPEvidence(ev model.Event) bool {
+	return ev.Evidence != nil && model.IsBlockedHTTPStatus(ev.Evidence.Status)
 }
 
 func isAutoArchivedScanNoise(ev model.Event) bool {
@@ -92,9 +80,9 @@ func isAutoArchivedScanNoise(ev model.Event) bool {
 	}
 	switch ev.Rule {
 	case "SCAN_404":
-		return ev.Evidence == nil || isBlockedHTTPStatus(ev.Evidence.Status)
+		return ev.Evidence == nil || hasBlockedHTTPEvidence(ev)
 	case "SENSITIVE_PROBE":
-		return ev.Evidence != nil && isBlockedHTTPStatus(ev.Evidence.Status)
+		return hasBlockedHTTPEvidence(ev)
 	default:
 		return false
 	}
@@ -117,7 +105,7 @@ func validEventID(id string) bool {
 }
 
 func eventSignature(e model.Event) string {
-	return strings.Join([]string{
+	key := strings.Join([]string{
 		e.At.UTC().Format(time.RFC3339Nano),
 		e.NodeID,
 		e.Rule,
@@ -125,6 +113,11 @@ func eventSignature(e model.Event) string {
 		e.TargetIP,
 		e.Message,
 	}, "\x00")
+	if ev := e.Evidence; ev != nil {
+		// Separate evidence-aware signatures from the legacy timestamp-prefixed format.
+		return fmt.Sprintf("\x00%s\x00%q\x00%q\x00%d\x00%d\x00%q", key, ev.Method, ev.Path, ev.Status, ev.Bytes, ev.Action)
+	}
+	return key
 }
 
 // ensureEventIDs assigns deterministic, collision-free IDs to any event missing one
@@ -260,7 +253,7 @@ func pruneAlertStates(states map[string]AlertResolution, activeIDs map[string]bo
 	}
 }
 
-func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) {
+func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) map[string]bool {
 	var ids []string
 	for _, ev := range events {
 		if isAutoArchivedScanNoise(ev) && validEventID(ev.ID) {
@@ -268,7 +261,7 @@ func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) {
 		}
 	}
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 
 	// Snapshot active IDs without nesting the state and alert locks.
@@ -282,27 +275,35 @@ func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) {
 	h.alertMu.Lock()
 	defer h.alertMu.Unlock()
 	next := maps.Clone(h.alertStates)
+	archivedIDs := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if _, exists := next[id]; exists {
 			continue
 		}
 		next[id] = AlertResolution{
 			Status:     AlertResolved,
-			Resolution: autoArchivedResolution,
+			Resolution: "false_positive",
 			Note:       "Routine blocked scan noise auto-archived",
 			UpdatedBy:  "system",
 			UpdatedAt:  now.UTC(),
 		}
+		archivedIDs[id] = true
 	}
-	if len(next) == len(h.alertStates) {
-		return
+	if len(archivedIDs) == 0 {
+		return nil
 	}
 	pruneAlertStates(next, activeIDs)
 	if err := h.saveAlertStatesLocked(next); err != nil {
 		logError(fmt.Errorf("persist auto-archived alert states: %w", err))
-		return
+		return nil
 	}
 	h.alertStates = next
+	for id := range archivedIDs {
+		if _, persisted := next[id]; !persisted {
+			delete(archivedIDs, id)
+		}
+	}
+	return archivedIDs
 }
 
 type alertFilterSpec struct {
@@ -332,7 +333,7 @@ func (h *Hub) updateAlertsStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resCode := strings.TrimSpace(req.Resolution)
-	if !validEditableAlertResolution(resCode) {
+	if !validAlertResolution(resCode) {
 		http.Error(w, "invalid alert resolution", http.StatusBadRequest)
 		return
 	}

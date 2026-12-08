@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -385,6 +386,34 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	_ = postModels(`{"provider_id":"` + pid + `","protocol":"openai","base_url":"` + mockB.URL + `"}`)
 	if otherHostGotAuth != "" {
 		t.Fatalf("cross-origin request leaked stored Authorization header: %q", otherHostGotAuth)
+	}
+}
+
+func TestAIAutoDismissRequiresBlockedEvidenceForSensitiveProbes(t *testing.T) {
+	triage := AITriage{Verdict: "routine_noise", Confidence: "high", SuggestedAct: "resolved", SuggestedRes: "false_positive"}
+	for _, tc := range []struct {
+		rule   string
+		status int
+		want   bool
+	}{
+		{"SSH_BRUTE", 404, false},
+		{"ADMIN_BRUTE", 403, false},
+		{"SENSITIVE_PROBE", -1, false},
+		{"SENSITIVE_PROBE", 200, false},
+		{"SENSITIVE_PROBE", 499, false},
+		{"SENSITIVE_PROBE", 404, true},
+		{"SENSITIVE_PROBE", 405, true},
+		{"SCAN_404", -1, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.rule, tc.status), func(t *testing.T) {
+			ev := model.Event{Rule: tc.rule, Severity: model.P1}
+			if tc.status >= 0 {
+				ev.Evidence = &model.EventEvidence{Status: tc.status}
+			}
+			if _, _, ok := canAutoDismissLowRisk(ev, triage); ok != tc.want {
+				t.Fatalf("AI auto-dismiss = %t, want %t", ok, tc.want)
+			}
+		})
 	}
 }
 

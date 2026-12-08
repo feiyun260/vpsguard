@@ -57,10 +57,10 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 			for _, status := range []int{404, 403, -1} {
 				add("SCAN_404", model.P1, status, true)
 			}
-			for _, status := range []int{404, 403, 400, 405, 444, 499} {
+			for _, status := range []int{404, 403, 400, 405, 444} {
 				add("SENSITIVE_PROBE", model.P1, status, true)
 			}
-			for _, status := range []int{200, 206, 301, 302, 500, 0, -1} {
+			for _, status := range []int{200, 206, 301, 302, 499, 500, 0, -1} {
 				add("SENSITIVE_PROBE", model.P1, status, false)
 			}
 			add("SCAN_404", model.P1, 200, false)
@@ -175,7 +175,7 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 						t.Errorf("event ID or evidence lost: %+v", row)
 					}
 					if wantArchived[ev.Message] {
-						if row.Status != AlertResolved || row.Resolution != "auto_archived" || row.UpdatedBy != "system" || row.UpdatedAt == nil || row.Note != "Routine blocked scan noise auto-archived" {
+						if row.Status != AlertResolved || row.Resolution != "false_positive" || row.UpdatedBy != "system" || row.UpdatedAt == nil || row.Note != "Routine blocked scan noise auto-archived" {
 							t.Errorf("%s: not auto-archived: %+v", ev.Message, row)
 						}
 					} else if row.Status != AlertOpen || row.Resolution != "" {
@@ -204,6 +204,10 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 			handler = restarted.Handler()
 			checkOverview()
 			got := getOverview()
+			call("PUT", "/api/v1/alerts/status", fmt.Appendf(nil, `{"event_ids":[%q],"status":"resolved","resolution":"false_positive","note":"Reviewed"}`, got[events[0].Message].ID), http.StatusOK)
+			if row := getOverview()[events[0].Message]; row.Resolution != "false_positive" || row.Note != "Reviewed" {
+				t.Errorf("editing the note lost the resolution: %+v", row)
+			}
 			p0 := got["SCAN_404/P0/404"].ID
 			call("PUT", "/api/v1/alerts/status", fmt.Appendf(nil, `{"event_ids":[%q],"status":"resolved","resolution":"auto_archived"}`, p0), http.StatusBadRequest)
 			for i, status := range []AlertStatus{AlertOpen, AlertInvestigating} {
@@ -223,11 +227,14 @@ func TestAutoArchiveNoiseEventsPreservesExistingState(t *testing.T) {
 	manual := AlertResolution{Status: AlertInvestigating, UpdatedBy: "admin", UpdatedAt: now}
 	const manualID = "ev-existing"
 	h.alertStates[manualID] = manual
-	h.autoArchiveNoiseEvents([]model.Event{
+	archived := h.autoArchiveNoiseEvents([]model.Event{
 		{ID: manualID, Rule: "SCAN_404", Severity: model.P1},
 		{ID: "!invalid", Rule: "SCAN_404", Severity: model.P1},
 		{ID: "ev-new", Rule: "SCAN_404", Severity: model.P1},
 	}, now)
+	if len(archived) != 1 || !archived["ev-new"] {
+		t.Errorf("only the newly persisted event should skip dispatch: %v", archived)
+	}
 	if len(h.alertStates) != 2 || h.alertStates[manualID] != manual || h.alertStates["ev-new"].Status != AlertResolved {
 		t.Fatalf("expected only the new valid event to be archived: %+v", h.alertStates)
 	}
@@ -238,9 +245,75 @@ func TestAutoArchiveNoiseEventsDoesNotCommitOnSaveFailure(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(cfg.StateDir, "alert_states.json"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	h.autoArchiveNoiseEvents([]model.Event{{ID: "ev-new", Rule: "SCAN_404", Severity: model.P1}}, time.Now())
+	if archived := h.autoArchiveNoiseEvents([]model.Event{{ID: "ev-new", Rule: "SCAN_404", Severity: model.P1}}, time.Now()); len(archived) != 0 {
+		t.Errorf("failed save must not suppress dispatch: %v", archived)
+	}
 	if len(h.alertStates) != 0 {
 		t.Fatalf("failed save changed alert states: %+v", h.alertStates)
+	}
+}
+
+func TestHubScanArchiveFailureKeepsDispatch(t *testing.T) {
+	h, _, cfg := makeAdminHub(t, nil)
+	h.aiCfg = AIConfig{AutoAnalyze: true, AutoSeverities: []string{"P1"}, Providers: []AIProvider{{Enabled: true}}}
+	if err := os.Mkdir(filepath.Join(cfg.StateDir, "alert_states.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ev := model.Event{Rule: "SCAN_404", Severity: model.P1, At: time.Now()}
+	body, err := json.Marshal(model.EventBatch{NodeID: "node-1", Events: []model.Event{ev}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/api/v1/events", bytes.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	w := httptest.NewRecorder()
+	h.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("ingestion returned %d: %s", w.Code, w.Body.String())
+	}
+	ov := h.snapshot(time.Now())
+	if len(ov.Events) != 1 || ov.Events[0].Status != AlertOpen {
+		t.Fatalf("scan with failed archive must stay open: %+v", ov.Events)
+	}
+	for name, queue := range map[string]chan []model.Event{"notify": h.notifyCh, "auto-AI": h.aiCh} {
+		select {
+		case events := <-queue:
+			if len(events) != 1 || events[0].ID != ov.Events[0].ID {
+				t.Errorf("%s got wrong event: %+v", name, events)
+			}
+		default:
+			t.Errorf("scan with failed archive was dropped by %s", name)
+		}
+	}
+}
+
+func TestEventIDSeparatesHTTPEvidence(t *testing.T) {
+	original := model.Event{
+		At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), NodeID: "node-1", Rule: "SENSITIVE_PROBE", Severity: model.P1,
+		TargetIP: "192.0.2.23", Message: "Sensitive path probe",
+	}
+	legacySignature := strings.Join([]string{"2026-01-02T03:04:05Z", "node-1", "SENSITIVE_PROBE", "P1", "192.0.2.23", "Sensitive path probe"}, "\x00")
+	if got := eventSignature(original); got != legacySignature {
+		t.Fatalf("legacy signature changed: %q", got)
+	}
+	seen := map[string]bool{}
+	baseline := model.EventEvidence{Method: "GET", Path: "/demo", Status: 404, Bytes: 10, Action: "dry_run"}
+	for _, evidence := range []*model.EventEvidence{
+		nil, &baseline,
+		{Method: "HEAD", Path: "/demo", Status: 404, Bytes: 10, Action: "dry_run"},
+		{Method: "GET", Path: "/demo-2", Status: 404, Bytes: 10, Action: "dry_run"},
+		{Method: "GET", Path: "/demo", Status: 200, Bytes: 10, Action: "dry_run"},
+		{Method: "GET", Path: "/demo", Status: 404, Bytes: 11, Action: "dry_run"},
+		{Method: "GET", Path: "/demo", Status: 404, Bytes: 10, Action: "alert_only"},
+	} {
+		batch := []model.Event{original}
+		batch[0].Evidence = evidence
+		// Derive each ID independently, as when the previous event has aged out of history.
+		ensureEventIDs(batch)
+		if seen[batch[0].ID] {
+			t.Errorf("ID %s reused with evidence %+v", batch[0].ID, evidence)
+		}
+		seen[batch[0].ID] = true
 	}
 }
 

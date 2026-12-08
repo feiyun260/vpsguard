@@ -267,6 +267,9 @@ func Key(event model.Event) string {
 		// File and local key events have no source IP; distinct findings remain visible.
 		return event.Rule + "|" + event.Message
 	}
+	if event.Rule == "SENSITIVE_PROBE" && (event.Evidence == nil || !model.IsBlockedHTTPStatus(event.Evidence.Status)) {
+		return "SENSITIVE_PROBE|unblocked|" + event.TargetIP
+	}
 	return event.Rule + "|" + event.TargetIP
 }
 

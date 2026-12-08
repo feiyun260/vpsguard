@@ -20,6 +20,16 @@ const (
 	P2 Severity = "P2"
 )
 
+// IsBlockedHTTPStatus reports whether an HTTP status counts as blocked scan evidence.
+func IsBlockedHTTPStatus(status int) bool {
+	switch status {
+	case 400, 403, 404, 405, 444:
+		return true
+	default:
+		return false
+	}
+}
+
 type EventEvidence struct {
 	Method string `json:"method,omitempty"`
 	Path   string `json:"path,omitempty"`

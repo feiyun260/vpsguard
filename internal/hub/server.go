@@ -437,11 +437,13 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	actionable := persisted
 	if h.cfg.Hub.AutoArchiveScanNoiseEnabled() {
-		h.autoArchiveNoiseEvents(persisted, time.Now().UTC())
-		actionable = make([]model.Event, 0, len(persisted))
-		for _, event := range persisted {
-			if !isAutoArchivedScanNoise(event) {
-				actionable = append(actionable, event)
+		archivedIDs := h.autoArchiveNoiseEvents(persisted, time.Now().UTC())
+		if len(archivedIDs) > 0 {
+			actionable = make([]model.Event, 0, len(persisted)-len(archivedIDs))
+			for _, event := range persisted {
+				if !archivedIDs[event.ID] {
+					actionable = append(actionable, event)
+				}
 			}
 		}
 	}

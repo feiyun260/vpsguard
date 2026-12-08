@@ -51,6 +51,59 @@ func TestRoundCheckpointsAndReportsDryRun(t *testing.T) {
 	}
 }
 
+func TestSensitiveProbeCooldownKeepsUnblockedResponses(t *testing.T) {
+	for _, separateRounds := range []bool{false, true} {
+		t.Run(fmt.Sprintf("separate_rounds=%t", separateRounds), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "nginx.log")
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Defaults()
+			cfg.StateDir, cfg.NodeID = dir, "test-node"
+			cfg.Firewall.Backend = "noop"
+			cfg.NginxLogs = []string{path}
+			cfg.SensitiveThreshold = 1
+			now := time.Now().UTC().Truncate(time.Second)
+			ctx := context.Background()
+			if _, err := Round(ctx, cfg, true, now); err != nil {
+				t.Fatal(err)
+			}
+
+			row := func(status int) string {
+				return fmt.Sprintf(`192.0.2.20 - - [%s] "GET /.env HTTP/1.1" %d 10`+"\n", now.Format("02/Jan/2006:15:04:05 -0700"), status)
+			}
+			poll := func(rows string, at time.Time, want ...int) {
+				t.Helper()
+				f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.WriteString(rows)
+				closeErr := f.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("append log: %v, close: %v", err, closeErr)
+				}
+				report, err := Round(ctx, cfg, true, at)
+				if err != nil || len(report.Events) != len(want) {
+					t.Fatalf("got %d findings, want statuses %v: %v", len(report.Events), want, err)
+				}
+				for i, ev := range report.Events {
+					if ev.Rule != detector.SensitiveProbe || ev.Evidence == nil || ev.Evidence.Status != want[i] {
+						t.Errorf("finding %d = %+v, want SENSITIVE_PROBE with HTTP %d", i, ev, want[i])
+					}
+				}
+			}
+			if separateRounds {
+				poll(row(404), now, 404)
+				poll(row(200), now.Add(time.Second), 200)
+			} else {
+				poll(row(403)+row(404)+row(200), now, 403, 200)
+			}
+		})
+	}
+}
+
 func TestRoundReleasesLockBeforeDeliver(t *testing.T) {
 	started, done := make(chan struct{}), make(chan struct{})
 	unblock := make(chan struct{})

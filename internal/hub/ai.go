@@ -71,7 +71,7 @@ type AITriage struct {
 	Verdict      string    `json:"verdict"`       // "true_positive" | "likely_false_positive" | "routine_noise" | "suspicious" | "needs_review"
 	Confidence   string    `json:"confidence"`    // "high" | "medium" | "low"
 	Summary      string    `json:"summary"`       // <= 400 bytes
-	SuggestedRes string    `json:"suggested_res"` // accepts editable alert resolutions
+	SuggestedRes string    `json:"suggested_res"` // matches allowedAlertResolutions
 	SuggestedAct string    `json:"suggested_act"` // "investigating" | "resolved" | "ignored"
 	Steps        []string  `json:"steps,omitempty"`
 	AutoHandled  bool      `json:"auto_handled,omitempty"`
@@ -1038,6 +1038,14 @@ func canAutoDismissLowRisk(ev model.Event, tr AITriage) (AlertStatus, string, bo
 	if ev.Severity != model.P1 && ev.Severity != model.P2 {
 		return "", "", false
 	}
+	switch ev.Rule {
+	case "SSH_BRUTE", "ADMIN_BRUTE":
+		return "", "", false
+	case "SENSITIVE_PROBE":
+		if !hasBlockedHTTPEvidence(ev) {
+			return "", "", false
+		}
+	}
 	if tr.Confidence != "high" {
 		return "", "", false
 	}
@@ -1054,7 +1062,7 @@ func canAutoDismissLowRisk(ev model.Event, tr AITriage) (AlertStatus, string, bo
 		return "", "", false
 	}
 	res := tr.SuggestedRes
-	if !validEditableAlertResolution(res) || res == "" {
+	if !validAlertResolution(res) || res == "" {
 		if status == AlertIgnored {
 			res = "false_positive"
 		} else {
@@ -1631,7 +1639,7 @@ func parseAITriage(raw string, provider AIProvider) (AITriage, error) {
 		return AITriage{}, errors.New("AI returned empty triage summary")
 	}
 	res := strings.TrimSpace(parsed.SuggestedResolution)
-	if !validEditableAlertResolution(res) {
+	if !validAlertResolution(res) {
 		res = "other"
 	}
 	act := strings.TrimSpace(parsed.SuggestedStatus)
