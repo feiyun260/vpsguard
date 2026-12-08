@@ -115,6 +115,11 @@ type Hub struct {
 	Retention            *RetentionPolicy  `json:"retention,omitempty"`
 	AllowLocalNotifyURLs []string          `json:"allow_local_notify_urls,omitempty"`
 	AllowLocalAIURLs     []string          `json:"allow_local_ai_urls,omitempty"`
+	AutoArchiveScanNoise *bool             `json:"auto_archive_scan_noise,omitempty"`
+}
+
+func (h Hub) AutoArchiveScanNoiseEnabled() bool {
+	return h.AutoArchiveScanNoise == nil || *h.AutoArchiveScanNoise
 }
 
 type UIUser struct {

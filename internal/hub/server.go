@@ -435,8 +435,20 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			h.enqueueIPGeo(event.TargetIP)
 		}
 	}
-	h.enqueueNotify(persisted)
-	h.enqueueAutoAI(persisted)
+	actionable := persisted
+	if h.cfg.Hub.AutoArchiveScanNoiseEnabled() {
+		h.autoArchiveNoiseEvents(persisted, time.Now().UTC())
+		actionable = make([]model.Event, 0, len(persisted))
+		for _, event := range persisted {
+			if !isAutoArchivedScanNoise(event) {
+				actionable = append(actionable, event)
+			}
+		}
+	}
+	if len(actionable) > 0 {
+		h.enqueueNotify(actionable)
+		h.enqueueAutoAI(actionable)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

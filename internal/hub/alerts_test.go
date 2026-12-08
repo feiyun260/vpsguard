@@ -1,11 +1,16 @@
 package hub
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +18,231 @@ import (
 	"vpsguard/internal/config"
 	"vpsguard/internal/model"
 )
+
+func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
+	for _, optOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("opt-out=%t", optOut), func(t *testing.T) {
+			delivered := make(chan []model.Event, 2)
+			webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct{ Events []model.Event }
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					http.Error(w, "bad payload", http.StatusBadRequest)
+					return
+				}
+				delivered <- payload.Events
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer webhook.Close()
+
+			h, cookie, cfg := makeAdminHub(t, []string{webhook.URL + "/"})
+			if optOut {
+				if err := json.Unmarshal([]byte(`{"auto_archive_scan_noise":false}`), &h.cfg.Hub); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.channels = []config.Channel{{ID: "test-webhook", Type: "webhook", URL: webhook.URL + "/", Severities: []string{"P0", "P1", "P2"}}}
+			h.aiCfg = AIConfig{AutoAnalyze: true, AutoSeverities: []string{"P0", "P1", "P2"}, Providers: []AIProvider{{Enabled: true}}}
+
+			now := time.Now().UTC()
+			var events []model.Event
+			wantArchived := map[string]bool{}
+			add := func(rule string, sev model.Severity, status int, archive bool) {
+				ev := model.Event{At: now, Rule: rule, Severity: sev, Message: fmt.Sprintf("%s/%s/%d", rule, sev, status), TargetIP: "192.0.2.23"}
+				if status >= 0 {
+					ev.Evidence = &model.EventEvidence{Status: status}
+				}
+				wantArchived[ev.Message] = archive && !optOut
+				events = append(events, ev)
+			}
+			for _, status := range []int{404, 403, -1} {
+				add("SCAN_404", model.P1, status, true)
+			}
+			for _, status := range []int{404, 403, 400, 405, 444, 499} {
+				add("SENSITIVE_PROBE", model.P1, status, true)
+			}
+			for _, status := range []int{200, 206, 301, 302, 500, 0, -1} {
+				add("SENSITIVE_PROBE", model.P1, status, false)
+			}
+			add("SCAN_404", model.P1, 200, false)
+			add("SCAN_404", model.P2, 404, true)
+			for _, rule := range []string{"RCE", "SQLI", "WEBSHELL_DROP", "SCAN_404", "SENSITIVE_PROBE"} {
+				add(rule, model.P0, 404, false)
+			}
+			for _, rule := range []string{"SSH_BRUTE", "ADMIN_BRUTE", "NODE_OFFLINE", "UNKNOWN_RULE"} {
+				add(rule, model.P1, 404, false)
+			}
+
+			handler := h.Handler()
+			call := func(method, path string, body []byte, want int) *httptest.ResponseRecorder {
+				t.Helper()
+				req := httptest.NewRequest(method, path, bytes.NewReader(body))
+				if method == "POST" {
+					req.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+				} else {
+					req.AddCookie(cookie)
+					req.Header.Set("X-VPSGuard-Action", "1")
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				if w.Code != want {
+					t.Fatalf("%s %s: got %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+				}
+				return w
+			}
+			post := func(batch []model.Event) {
+				t.Helper()
+				body, err := json.Marshal(model.EventBatch{NodeID: "node-1", Events: batch})
+				if err != nil {
+					t.Fatal(err)
+				}
+				call("POST", "/api/v1/events", body, http.StatusNoContent)
+			}
+			checkDispatch := func(batch []model.Event) {
+				t.Helper()
+				var want []string
+				for _, ev := range batch {
+					if !wantArchived[ev.Message] {
+						want = append(want, ev.Message)
+					}
+				}
+				var gotAI []string
+				select {
+				case triage := <-h.aiCh:
+					for _, ev := range triage {
+						gotAI = append(gotAI, ev.Message)
+					}
+				default:
+				}
+				if !slices.Equal(gotAI, want) {
+					t.Errorf("auto-AI input = %v, want %v", gotAI, want)
+				}
+				select {
+				case pending := <-h.notifyCh:
+					h.dispatchNotifications(context.Background(), pending, now, func(err error) { t.Error(err) })
+				default:
+				}
+				var gotDelivery []string
+				select {
+				case delivery := <-delivered:
+					for _, ev := range delivery {
+						gotDelivery = append(gotDelivery, ev.Message)
+					}
+				default:
+				}
+				if !slices.Equal(gotDelivery, want) {
+					t.Errorf("notification payload = %v, want %v", gotDelivery, want)
+				}
+			}
+
+			if !optOut {
+				post(events[:1])
+				checkDispatch(events[:1])
+				select {
+				case ip := <-h.ipGeoCh:
+					if ip != events[0].TargetIP {
+						t.Fatalf("unexpected GeoIP lookup: %s", ip)
+					}
+				default:
+					t.Fatal("archived scan did not enqueue GeoIP lookup")
+				}
+				post(events[1:])
+				checkDispatch(events[1:])
+			} else {
+				post(events)
+				checkDispatch(events)
+			}
+			getOverview := func() map[string]OverviewEvent {
+				t.Helper()
+				var ov Overview
+				if err := json.Unmarshal(call("GET", "/api/v1/overview", nil, http.StatusOK).Body.Bytes(), &ov); err != nil {
+					t.Fatal(err)
+				}
+				if len(ov.Events) != len(events) {
+					t.Fatalf("overview got %d events, want %d", len(ov.Events), len(events))
+				}
+				byMsg := make(map[string]OverviewEvent, len(ov.Events))
+				for _, ev := range ov.Events {
+					byMsg[ev.Message] = ev
+				}
+				return byMsg
+			}
+			checkOverview := func() {
+				t.Helper()
+				got := getOverview()
+				for _, ev := range events {
+					row := got[ev.Message]
+					if row.ID == "" || !reflect.DeepEqual(row.Evidence, ev.Evidence) {
+						t.Errorf("event ID or evidence lost: %+v", row)
+					}
+					if wantArchived[ev.Message] {
+						if row.Status != AlertResolved || row.Resolution != "auto_archived" || row.UpdatedBy != "system" || row.UpdatedAt == nil || row.Note != "Routine blocked scan noise auto-archived" {
+							t.Errorf("%s: not auto-archived: %+v", ev.Message, row)
+						}
+					} else if row.Status != AlertOpen || row.Resolution != "" {
+						t.Errorf("%s: expected open: %+v", ev.Message, row)
+					}
+				}
+			}
+			checkOverview()
+			if optOut {
+				return
+			}
+			securityLog, err := os.ReadFile(filepath.Join(cfg.StateDir, "security_events.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range events {
+				if ev.Severity == model.P0 && !strings.Contains(string(securityLog), ev.Message) {
+					t.Errorf("P0 evidence missing from security log: %s", ev.Message)
+				}
+			}
+
+			restarted, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler = restarted.Handler()
+			checkOverview()
+			got := getOverview()
+			p0 := got["SCAN_404/P0/404"].ID
+			call("PUT", "/api/v1/alerts/status", fmt.Appendf(nil, `{"event_ids":[%q],"status":"resolved","resolution":"auto_archived"}`, p0), http.StatusBadRequest)
+			for i, status := range []AlertStatus{AlertOpen, AlertInvestigating} {
+				message := events[i].Message
+				call("PUT", "/api/v1/alerts/status", fmt.Appendf(nil, `{"event_ids":[%q],"status":%q}`, got[message].ID, status), http.StatusOK)
+				if ev := getOverview()[message]; ev.Status != status || ev.Resolution != "" {
+					t.Errorf("manual transition to %s failed: %+v", status, ev)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoArchiveNoiseEventsPreservesExistingState(t *testing.T) {
+	h, _, _ := makeAdminHub(t, nil)
+	now := time.Now()
+	manual := AlertResolution{Status: AlertInvestigating, UpdatedBy: "admin", UpdatedAt: now}
+	const manualID = "ev-existing"
+	h.alertStates[manualID] = manual
+	h.autoArchiveNoiseEvents([]model.Event{
+		{ID: manualID, Rule: "SCAN_404", Severity: model.P1},
+		{ID: "!invalid", Rule: "SCAN_404", Severity: model.P1},
+		{ID: "ev-new", Rule: "SCAN_404", Severity: model.P1},
+	}, now)
+	if len(h.alertStates) != 2 || h.alertStates[manualID] != manual || h.alertStates["ev-new"].Status != AlertResolved {
+		t.Fatalf("expected only the new valid event to be archived: %+v", h.alertStates)
+	}
+}
+
+func TestAutoArchiveNoiseEventsDoesNotCommitOnSaveFailure(t *testing.T) {
+	h, _, cfg := makeAdminHub(t, nil)
+	if err := os.Mkdir(filepath.Join(cfg.StateDir, "alert_states.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	h.autoArchiveNoiseEvents([]model.Event{{ID: "ev-new", Rule: "SCAN_404", Severity: model.P1}}, time.Now())
+	if len(h.alertStates) != 0 {
+		t.Fatalf("failed save changed alert states: %+v", h.alertStates)
+	}
+}
 
 func TestAlertStatusLifecycleP0GuardFilterAndPersistence(t *testing.T) {
 	cfg := config.Defaults()

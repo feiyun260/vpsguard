@@ -65,6 +65,7 @@ const copy = {
   targetStatus: ["处置状态", "Target status"], quickResolution: ["快捷结论", "Quick resolution"],
   resBlockedIp: ["已封禁来源 IP", "Source IP blocked"], resVerifiedSafe: ["已核查无入侵", "Verified safe"],
   resNormalDeploy: ["正常发版变更", "Normal deployment"], resFalsePositive: ["扫描噪点/误报", "Noise / false positive"], resOther: ["其他（见备注）", "Other (see note)"],
+  resAutoArchived: ["自动归档（常规扫描）", "Auto-archived (routine scan)"],
   resolveNoteLabel: ["处置备注（可选，最多 256 字节）", "Resolution note (optional, max 256 bytes)"],
   resolveNotePh: ["补充排查结论、处置单号或放行原因…", "Add investigation summary or context…"],
   saveResolution: ["保存处置结果", "Save resolution"],
@@ -267,7 +268,7 @@ const copy = {
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
 const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],REMOTE_BAN_REQUESTED:["看台下发远程封禁","Remote ban queued"],REMOTE_UNBAN_REQUESTED:["看台下发远程解封","Remote unban queued"],REMOTE_ACTION_ACK:["节点回执远程指令","Remote action ack"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
-const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
+const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther",auto_archived:"resAutoArchived"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
 const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
 
@@ -642,7 +643,7 @@ function openResolveDialog(targetEvents, defaultStatus="resolved"){
     eventIds: targetEvents.map(e=>e.id),
     hasP0,
     targetStatus: defaultStatus,
-    resolution: single?.resolution||"",
+    resolution: single?.resolution==="auto_archived"?"":single?.resolution||"",
     events: targetEvents,
   };
   const byID=new Map((overview?.nodes??[]).map(n=>[n.node_id,n]));

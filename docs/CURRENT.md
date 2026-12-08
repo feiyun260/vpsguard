@@ -1,4 +1,4 @@
-# VPSGuard v0.5.0 现行规格
+# VPSGuard v0.5.1 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -99,5 +99,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 默认安全日志策略为只读 `keep_security_forever: true`；后台 PUT 不能变更 `security_days`、`security_rotate_mb`、`security_max_total_mb` 或关闭永久保护。超过单文件阈值后先原子改名暂存，再无损 gzip 压缩到 `archives/*.jsonl.gz`，确认归档落盘后才删除暂存文件。归档不会被普通清理删除。所有安全文件及归档计入总量上限；达到上限后保留既有记录并拒绝新安全日志写入，不会为了腾空间删旧文件。普通审计支持按 `normal_days` 与 `normal_max_mb` 清理，`cleanup_interval` 有效范围为 5 分钟至 168 小时。安全日志防护说明在看板始终可见。
 
 ### Hub 统一通知代发与安全护栏
+
+`hub.auto_archive_scan_noise` 默认为 `true`，仅对新收到的非 P0 事件生效。`SCAN_404` 无证据或 HTTP 状态码为 `400`、`403`、`404`、`405`、`444`、`499` 时归档；`SENSITIVE_PROBE` 仅在证据明确为上述状态码时归档。符合条件的事件在总览标为 `resolved`，结论为系统专用的 `auto_archived`；保留事件证据和 GeoIP 流程，但不发送 Hub 通知、不触发自动 AI 研判。管理员可重新打开或转入调查。所有 P0、缺少拦截证据的 `SENSITIVE_PROBE` 以及 SSH/后台暴力尝试等其他告警不受此规则影响，继续按原设置分发。设为 `false` 可关闭此行为，不回退既有归档状态。
 
 Hub 收到节点上报事件与离线事件后，通过有界异步队列统一按渠道勾选的严重级别（`P0`/`P1`/`P2`，短信默认 `P0`，其余默认 `P0`+`P1`）分流代发，内置 5 分钟「渠道+节点+规则+目标 IP」冷却去重与单渠道每小时发送上限熔断（短信默认 20/h，其余默认 60/h）。对于不含危险函数的普通脚本变动（`WEBSHELL_DROP` 非 `P0`），探针与 Hub 均按 `P2` 归档展示（兼容旧版探针上报的 `P1 WEBSHELL_DROP` 亦自动降级为 `P2`），仅含危险函数的疑似木马（`P0`）触发高危告警与永久安全留痕，避免正常发版刷屏。动态渠道持久化于 `StateDir/notifications.json`（0600，跨进程 `notifications` 锁），若文件不存在则回退读取只读配置中的 `notifications`。安全护栏：默认仅允许公网 `https://` 目标并在拨号阶段复验解析 IP（严格按 IANA 排除回环、私网、CGNAT、广播/组播、保留与 `169.254.0.0/16` 云元数据 SSRF），仅当只读配置 `hub.allow_local_notify_urls` 显式放行字面回环或私网 IP 前缀时才允许对应本地目标（如本地短信中转服务）；启用管理员密码登录后，通知渠道增删改测仅允许密码会话操作（拒绝携带 `Authorization` 读令牌）且所有变更记入永久 `security` 审计日志。

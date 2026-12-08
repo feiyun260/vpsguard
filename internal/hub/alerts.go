@@ -26,6 +26,8 @@ const (
 	maxAlertNote   = 256
 )
 
+const autoArchivedResolution = "auto_archived"
+
 type AlertStatus string
 
 const (
@@ -60,6 +62,7 @@ var allowedAlertResolutions = []string{
 	"normal_deploy",
 	"false_positive",
 	"other",
+	autoArchivedResolution,
 }
 
 func validAlertStatus(s AlertStatus) bool {
@@ -68,6 +71,33 @@ func validAlertStatus(s AlertStatus) bool {
 
 func validAlertResolution(code string) bool {
 	return slices.Contains(allowedAlertResolutions, code)
+}
+
+func validEditableAlertResolution(code string) bool {
+	return code != autoArchivedResolution && validAlertResolution(code)
+}
+
+func isBlockedHTTPStatus(status int) bool {
+	switch status {
+	case 400, 403, 404, 405, 444, 499:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAutoArchivedScanNoise(ev model.Event) bool {
+	if ev.Severity == model.P0 {
+		return false
+	}
+	switch ev.Rule {
+	case "SCAN_404":
+		return ev.Evidence == nil || isBlockedHTTPStatus(ev.Evidence.Status)
+	case "SENSITIVE_PROBE":
+		return ev.Evidence != nil && isBlockedHTTPStatus(ev.Evidence.Status)
+	default:
+		return false
+	}
 }
 
 func validAlertNote(note string) bool {
@@ -230,6 +260,51 @@ func pruneAlertStates(states map[string]AlertResolution, activeIDs map[string]bo
 	}
 }
 
+func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) {
+	var ids []string
+	for _, ev := range events {
+		if isAutoArchivedScanNoise(ev) && validEventID(ev.ID) {
+			ids = append(ids, ev.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+
+	// Snapshot active IDs without nesting the state and alert locks.
+	h.mu.Lock()
+	activeIDs := make(map[string]bool, len(h.state.Events))
+	for _, ev := range h.state.Events {
+		activeIDs[ev.ID] = true
+	}
+	h.mu.Unlock()
+
+	h.alertMu.Lock()
+	defer h.alertMu.Unlock()
+	next := maps.Clone(h.alertStates)
+	for _, id := range ids {
+		if _, exists := next[id]; exists {
+			continue
+		}
+		next[id] = AlertResolution{
+			Status:     AlertResolved,
+			Resolution: autoArchivedResolution,
+			Note:       "Routine blocked scan noise auto-archived",
+			UpdatedBy:  "system",
+			UpdatedAt:  now.UTC(),
+		}
+	}
+	if len(next) == len(h.alertStates) {
+		return
+	}
+	pruneAlertStates(next, activeIDs)
+	if err := h.saveAlertStatesLocked(next); err != nil {
+		logError(fmt.Errorf("persist auto-archived alert states: %w", err))
+		return
+	}
+	h.alertStates = next
+}
+
 type alertFilterSpec struct {
 	Severities      []model.Severity `json:"severities,omitempty"`
 	CurrentStatuses []AlertStatus    `json:"current_statuses,omitempty"`
@@ -257,7 +332,7 @@ func (h *Hub) updateAlertsStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resCode := strings.TrimSpace(req.Resolution)
-	if !validAlertResolution(resCode) {
+	if !validEditableAlertResolution(resCode) {
 		http.Error(w, "invalid alert resolution", http.StatusBadRequest)
 		return
 	}

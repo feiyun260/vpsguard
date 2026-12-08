@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,6 +32,48 @@ func TestInitAndStrictLoad(t *testing.T) {
 		if _, err := Load(path); err == nil {
 			t.Fatalf("accepted invalid config %q", body)
 		}
+	}
+}
+
+func TestHubAutoArchiveScanNoiseConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		want  bool
+	}{
+		{"omitted", "", true},
+		{"enabled", `"auto_archive_scan_noise":true`, true},
+		{"disabled", `"auto_archive_scan_noise":false`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hub.json")
+			if err := os.WriteFile(path, []byte(`{"hub":{`+tc.field+`}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Hub.AutoArchiveScanNoiseEnabled(); got != tc.want {
+				t.Fatalf("AutoArchiveScanNoiseEnabled() = %t, want %t", got, tc.want)
+			}
+			b, err := json.Marshal(cfg.Hub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(b, &fields); err != nil {
+				t.Fatal(err)
+			}
+			key := "auto_archive_scan_noise"
+			if tc.field == "" {
+				if _, ok := fields[key]; ok {
+					t.Fatalf("default must omit %s on marshal", key)
+				}
+			} else if string(fields[key]) != strconv.FormatBool(tc.want) {
+				t.Fatalf("explicit value lost on marshal: %s", b)
+			}
+		})
 	}
 }
 

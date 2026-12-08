@@ -55,6 +55,8 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+	// Keep scan fixtures open so these tests exercise the AI path.
+	cfg.Hub.AutoArchiveScanNoise = new(bool)
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -419,6 +421,8 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+	// Keep scan fixtures open so these tests exercise the AI path.
+	cfg.Hub.AutoArchiveScanNoise = new(bool)
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -532,6 +536,8 @@ func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+	// Keep scan fixtures open so these tests exercise the AI path.
+	cfg.Hub.AutoArchiveScanNoise = new(bool)
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -620,6 +626,8 @@ func TestAIBatchRespectsSoftBudgetAndReturnsPartial(t *testing.T) {
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
+	// Keep scan fixtures open so these tests exercise the AI path.
+	cfg.Hub.AutoArchiveScanNoise = new(bool)
 
 	h, err := Open(cfg)
 	if err != nil {

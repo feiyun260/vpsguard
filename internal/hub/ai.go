@@ -71,7 +71,7 @@ type AITriage struct {
 	Verdict      string    `json:"verdict"`       // "true_positive" | "likely_false_positive" | "routine_noise" | "suspicious" | "needs_review"
 	Confidence   string    `json:"confidence"`    // "high" | "medium" | "low"
 	Summary      string    `json:"summary"`       // <= 400 bytes
-	SuggestedRes string    `json:"suggested_res"` // matches allowedAlertResolutions
+	SuggestedRes string    `json:"suggested_res"` // accepts editable alert resolutions
 	SuggestedAct string    `json:"suggested_act"` // "investigating" | "resolved" | "ignored"
 	Steps        []string  `json:"steps,omitempty"`
 	AutoHandled  bool      `json:"auto_handled,omitempty"`
@@ -1054,7 +1054,7 @@ func canAutoDismissLowRisk(ev model.Event, tr AITriage) (AlertStatus, string, bo
 		return "", "", false
 	}
 	res := tr.SuggestedRes
-	if !validAlertResolution(res) || res == "" {
+	if !validEditableAlertResolution(res) || res == "" {
 		if status == AlertIgnored {
 			res = "false_positive"
 		} else {
@@ -1631,7 +1631,7 @@ func parseAITriage(raw string, provider AIProvider) (AITriage, error) {
 		return AITriage{}, errors.New("AI returned empty triage summary")
 	}
 	res := strings.TrimSpace(parsed.SuggestedResolution)
-	if !validAlertResolution(res) {
+	if !validEditableAlertResolution(res) {
 		res = "other"
 	}
 	act := strings.TrimSpace(parsed.SuggestedStatus)
