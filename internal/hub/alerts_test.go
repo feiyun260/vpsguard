@@ -481,3 +481,228 @@ func TestAlertStatusLifecycleP0GuardFilterAndPersistence(t *testing.T) {
 		t.Fatalf("missing security audit for P0 resolution: %+v", secAudit)
 	}
 }
+
+func TestAutoDispositionEngineAndTriageSettingsAPI(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	cfg.Hub.ReadToken = strings.Repeat("r", 32)
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+
+	// Reject spoofed deploy_verified evidence or impossible uniform_fallback evidence.
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, badEv := range []*model.EventEvidence{
+		{DeployVerified: true, FileOwner: "www", GitCommit: "40395d26"},
+		{DeployVerified: true, FileOwner: "root", GitCommit: ""},
+		{DeployVerified: true, FileOwner: "root", GitCommit: "not-hex!"},
+		{UniformFallback: true, Status: 404, Bytes: 96},
+		{UniformFallback: true, Status: 200, Bytes: 0},
+	} {
+		raw, _ := json.Marshal(model.EventBatch{
+			NodeID: "node-1",
+			Events: []model.Event{{At: now, Rule: "WEBSHELL_DROP", Severity: model.P2, Message: "spoof", Evidence: badEv}},
+		})
+		req := httptest.NewRequest("POST", "/api/v1/events", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("spoofed evidence %+v was not rejected: %d", badEv, w.Code)
+		}
+	}
+
+	// Post a mixed batch covering all deterministic auto-disposition rules.
+	liveBan := &model.Ban{IP: "198.51.100.70", Rule: "SSH_BRUTE", Backend: "firewalld", DryRun: false, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	dryBan := &model.Ban{IP: "198.51.100.71", Rule: "SSH_BRUTE", Backend: "noop", DryRun: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	p0Ban := &model.Ban{IP: "198.51.100.72", Rule: "SQLI", Backend: "firewalld", DryRun: false, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	sensBan := &model.Ban{IP: "198.51.100.74", Rule: "SENSITIVE_PROBE", Backend: "firewalld", DryRun: false, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	badIPBan := &model.Ban{IP: "198.51.100.99", Rule: "SSH_BRUTE", Backend: "firewalld", DryRun: false, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	batch := model.EventBatch{
+		NodeID: "node-1",
+		Events: []model.Event{
+			{At: now.Add(-9 * time.Second), Rule: "SENSITIVE_PROBE", Severity: model.P1, TargetIP: "198.51.100.60", Message: "410 blocked", Evidence: &model.EventEvidence{Method: "GET", Path: "/.env.preview", Status: 410, Bytes: 538}},
+			{At: now.Add(-8 * time.Second), Rule: "SENSITIVE_PROBE", Severity: model.P1, TargetIP: "198.51.100.61", Message: "stub fallback", Evidence: &model.EventEvidence{Method: "GET", Path: "/.env.development", Status: 200, Bytes: 96, UniformFallback: true}},
+			{At: now.Add(-7 * time.Second), Rule: "SENSITIVE_PROBE", Severity: model.P1, TargetIP: "198.51.100.74", Message: "unblocked env banned later", Ban: sensBan, Evidence: &model.EventEvidence{Method: "GET", Path: "/.env", Status: 200, Bytes: 512, Action: "banned"}},
+			{At: now.Add(-6 * time.Second), Rule: "SSH_BRUTE", Severity: model.P1, TargetIP: "198.51.100.75", Message: "mismatched ban ip", Ban: badIPBan, Evidence: &model.EventEvidence{Action: "banned"}},
+			{At: now.Add(-5 * time.Second), Rule: "WEBSHELL_DROP", Severity: model.P2, Message: "clean p2 deploy", Evidence: &model.EventEvidence{FileOwner: "root", DeployVerified: true, GitCommit: "40395d26"}},
+			{At: now.Add(-4 * time.Second), Rule: "WEBSHELL_DROP", Severity: model.P2, Message: "dirty p2 script", Evidence: &model.EventEvidence{FileOwner: "www", DeployVerified: false}},
+			{At: now.Add(-3 * time.Second), Rule: "MANUAL_BAN", Severity: model.P2, TargetIP: "198.51.100.62", Message: "manual ban"},
+			{At: now.Add(-2 * time.Second), Rule: "SSH_BRUTE", Severity: model.P1, TargetIP: "198.51.100.70", Message: "live banned ssh", Ban: liveBan, Evidence: &model.EventEvidence{Action: "banned"}},
+			{At: now.Add(-1 * time.Second), Rule: "SSH_BRUTE", Severity: model.P1, TargetIP: "198.51.100.71", Message: "dryrun ssh", Ban: dryBan, Evidence: &model.EventEvidence{Action: "dry_run"}},
+			{At: now, Rule: "WEBSHELL_DROP", Severity: model.P0, Message: "clean p0 deploy", Evidence: &model.EventEvidence{FileOwner: "root", DeployVerified: true, GitCommit: "40395d26"}},
+			{At: now.Add(time.Second), Rule: "WEBSHELL_DROP", Severity: model.P0, Message: "clean p0 deploy 2", Evidence: &model.EventEvidence{FileOwner: "root", DeployVerified: true, GitCommit: "40395d26"}},
+			{At: now.Add(2 * time.Second), Rule: "SQLI", Severity: model.P0, TargetIP: "198.51.100.72", Message: "live banned sqli", Ban: p0Ban, Evidence: &model.EventEvidence{Method: "GET", Path: "/report", Status: 200, Action: "banned"}},
+		},
+	}
+	rawBatch, _ := json.Marshal(batch)
+	evReq := httptest.NewRequest("POST", "/api/v1/events", bytes.NewReader(rawBatch))
+	evReq.Header.Set("Authorization", "Bearer "+cfg.Hub.WriteToken)
+	evW := httptest.NewRecorder()
+	handler.ServeHTTP(evW, evReq)
+	if evW.Code != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/events failed: %d %s", evW.Code, evW.Body.String())
+	}
+
+	// Verify default policy outcomes: 5 auto-resolved, 7 still open (including unblocked SENSITIVE_PROBE banned later & mismatched ban IP).
+	ov := h.snapshot(now.Add(3 * time.Second))
+	byMsg := map[string]OverviewEvent{}
+	for _, ev := range ov.Events {
+		byMsg[ev.Message] = ev
+	}
+	for msg, wantRes := range map[string]string{
+		"410 blocked":     "false_positive",
+		"stub fallback":   "false_positive",
+		"clean p2 deploy": "normal_deploy",
+		"manual ban":      "blocked_ip",
+		"live banned ssh": "blocked_ip",
+	} {
+		got := byMsg[msg]
+		if got.Status != AlertResolved || got.Resolution != wantRes || got.UpdatedBy != "system" {
+			t.Fatalf("event %q expected auto-resolved/%s, got %+v", msg, wantRes, got)
+		}
+	}
+	for _, openMsg := range []string{"unblocked env banned later", "mismatched ban ip", "dirty p2 script", "dryrun ssh", "clean p0 deploy", "clean p0 deploy 2", "live banned sqli"} {
+		if byMsg[openMsg].Status != AlertOpen {
+			t.Fatalf("event %q should remain open under default policy, got %+v", openMsg, byMsg[openMsg])
+		}
+	}
+
+	// Read-only token must be forbidden from PUT /api/v1/settings/triage (both WITH and WITHOUT UIUsers).
+	roPut := httptest.NewRequest("PUT", "/api/v1/settings/triage", strings.NewReader(`{"auto_archive_verified_deploy_p0":true}`))
+	roPut.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+	roPut.Header.Set("X-VPSGuard-Action", "1")
+	roW := httptest.NewRecorder()
+	handler.ServeHTTP(roW, roPut)
+	if roW.Code != http.StatusForbidden {
+		t.Fatalf("read token PUT triage expected 403, got %d", roW.Code)
+	}
+	cfgNoUsers := config.Defaults()
+	cfgNoUsers.StateDir = t.TempDir()
+	cfgNoUsers.Hub.WriteToken = strings.Repeat("w", 32)
+	cfgNoUsers.Hub.ReadToken = strings.Repeat("r", 32)
+	hNoUsers, err := Open(cfgNoUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roNoUsers := httptest.NewRequest("PUT", "/api/v1/settings/triage", strings.NewReader(`{"auto_archive_verified_deploy_p0":true}`))
+	roNoUsers.Header.Set("Authorization", "Bearer "+cfgNoUsers.Hub.ReadToken)
+	roNoUsers.Header.Set("X-VPSGuard-Action", "1")
+	roNoUsersW := httptest.NewRecorder()
+	hNoUsers.Handler().ServeHTTP(roNoUsersW, roNoUsers)
+	if roNoUsersW.Code != http.StatusForbidden {
+		t.Fatalf("read token PUT triage without UIUsers expected 403, got %d", roNoUsersW.Code)
+	}
+
+	// Sign in as admin and enable opt-in P0 toggles ->
+	// MUST retroactively close BOTH distinct verified-deploy P0s (both logged to security_events.jsonl!),
+	// while keeping live-banned P0 SQLI OPEN until a P0 notification actually delivers!
+	loginReq := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`))
+	loginW := httptest.NewRecorder()
+	handler.ServeHTTP(loginW, loginReq)
+	var cookie *http.Cookie
+	for _, c := range loginW.Result().Cookies() {
+		if c.Name == "vpsguard_session" {
+			cookie = c
+		}
+	}
+	putReq := httptest.NewRequest("PUT", "/api/v1/settings/triage", strings.NewReader(`{"auto_archive_scan_noise":true,"auto_archive_verified_deploy":true,"auto_archive_banned":true,"auto_archive_verified_deploy_p0":true,"auto_resolve_banned_p0":true}`))
+	putReq.AddCookie(cookie)
+	putReq.Header.Set("X-VPSGuard-Action", "1")
+	putW := httptest.NewRecorder()
+	handler.ServeHTTP(putW, putReq)
+	if putW.Code != http.StatusOK {
+		t.Fatalf("PUT triage failed: %d %s", putW.Code, putW.Body.String())
+	}
+	var putResp struct {
+		Policy     TriagePolicy `json:"policy"`
+		AutoClosed int          `json:"auto_closed"`
+	}
+	if err := json.Unmarshal(putW.Body.Bytes(), &putResp); err != nil || putResp.AutoClosed != 2 || !putResp.Policy.AutoArchiveVerifiedDeployP0 || !putResp.Policy.AutoResolveBannedP0 {
+		t.Fatalf("unexpected PUT triage response (want 2 verified-deploy P0s closed, live-banned P0 still open): %s", putW.Body.String())
+	}
+
+	// Live-banned P0 SQLI MUST STILL BE OPEN before confirmed P0 notification delivery.
+	sqliEv := byMsg["live banned sqli"].Event
+	if h.snapshot(now.Add(4 * time.Second)).Events[0].ID == "" {
+		t.Fatal("missing overview events")
+	}
+	for _, ev := range h.snapshot(now.Add(4 * time.Second)).Events {
+		if ev.ID == sqliEv.ID && ev.Status != AlertOpen {
+			t.Fatalf("live-banned P0 must stay open before notification delivery, got %+v", ev)
+		}
+	}
+
+	// Notification failure MUST keep live-banned P0 open; confirmed delivery closes it as blocked_ip.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer failSrv.Close()
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer okSrv.Close()
+	h.cfg.Hub.AllowLocalNotifyURLs = []string{failSrv.URL, okSrv.URL}
+
+	// 1) Failing channel -> P0 MUST remain open.
+	h.notifyMu.Lock()
+	h.channels = []config.Channel{{ID: "ch-fail", Name: "fail", Type: "webhook", Format: "generic", URL: failSrv.URL, Severities: []string{"P0"}}}
+	h.notifyMu.Unlock()
+	h.dispatchNotifications(context.Background(), []model.Event{sqliEv}, now.Add(5*time.Second), nil)
+	for _, ev := range h.snapshot(now.Add(6 * time.Second)).Events {
+		if ev.ID == sqliEv.ID && ev.Status != AlertOpen {
+			t.Fatalf("failed P0 notification must keep live-banned P0 open, got %+v", ev)
+		}
+	}
+
+	// 2) Succeeding channel -> P0 closes AFTER delivery succeeds!
+	h.notifyMu.Lock()
+	h.channels = []config.Channel{{ID: "ch-ok", Name: "ok", Type: "webhook", Format: "generic", URL: okSrv.URL, Severities: []string{"P0"}}}
+	h.notifyMu.Unlock()
+	h.dispatchNotifications(context.Background(), []model.Event{sqliEv}, now.Add(7*time.Second), nil)
+	foundResolvedSQLI := false
+	for _, ev := range h.snapshot(now.Add(8 * time.Second)).Events {
+		if ev.ID == sqliEv.ID {
+			if ev.Status != AlertResolved || ev.Resolution != "blocked_ip" {
+				t.Fatalf("delivered live-banned P0 expected resolved/blocked_ip, got %+v", ev)
+			}
+			foundResolvedSQLI = true
+		}
+	}
+	if !foundResolvedSQLI {
+		t.Fatal("live-banned P0 missing from overview")
+	}
+
+	// Prerequisite check: P0 NOT logged in security_events.jsonl MUST NEVER auto-close.
+	unloggedP0 := model.Event{ID: "ev-unlogged999", At: now.Add(9 * time.Second), Rule: "WEBSHELL_DROP", Severity: model.P0, Message: "unlogged p0", Evidence: &model.EventEvidence{FileOwner: "root", DeployVerified: true, GitCommit: "40395d26"}}
+	archived, suppressed := h.autoDisposeEvents([]model.Event{unloggedP0}, now.Add(10*time.Second))
+	if archived[unloggedP0.ID] || suppressed[unloggedP0.ID] {
+		t.Fatalf("P0 without confirmed security_events.jsonl record must NEVER auto-close: archived=%v suppressed=%v", archived, suppressed)
+	}
+
+	// Verify ALL closed P0 IDs are recorded in permanent security audit & security_events.jsonl is intact.
+	secAudit := readAudit(h.auditPath("security"))
+	hasPolicyAudit := false
+	auditText := ""
+	for _, row := range secAudit {
+		if row.Action == "TRIAGE_POLICY_UPDATED" {
+			hasPolicyAudit = true
+		}
+		if row.Action == "AUTO_TRIAGE_P0_CLOSED" {
+			auditText += " " + row.Detail
+		}
+	}
+	if !hasPolicyAudit || !strings.Contains(auditText, byMsg["clean p0 deploy"].ID) || !strings.Contains(auditText, byMsg["clean p0 deploy 2"].ID) || !strings.Contains(auditText, sqliEv.ID) {
+		t.Fatalf("missing complete P0 closure audit records (policy=%v auditText=%q)", hasPolicyAudit, auditText)
+	}
+	secEvBytes, err := os.ReadFile(filepath.Join(cfg.StateDir, "security_events.jsonl"))
+	if err != nil || !strings.Contains(string(secEvBytes), "clean p0 deploy") || !strings.Contains(string(secEvBytes), "clean p0 deploy 2") || !strings.Contains(string(secEvBytes), "live banned sqli") {
+		t.Fatalf("security_events.jsonl missing P0 forensic records: %v", err)
+	}
+}

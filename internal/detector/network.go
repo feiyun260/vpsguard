@@ -36,6 +36,20 @@ var (
 	fingerprint    = regexp.MustCompile(`\bSHA256:[A-Za-z0-9+/]{43}=?\b`)
 )
 
+type ProbeSample struct {
+	Path string `json:"p"`
+	At   int32  `json:"a"`
+}
+
+type ProbeTrack struct {
+	Start      time.Time     `json:"start"`
+	LastAt     int32         `json:"last"`
+	BaseStatus int           `json:"bs,omitempty"`
+	BaseBytes  int           `json:"bb,omitempty"`
+	Mixed      bool          `json:"mixed,omitempty"`
+	Samples    []ProbeSample `json:"samples,omitempty"`
+}
+
 type Counter struct {
 	Start time.Time `json:"start"`
 	Hits  []int32   `json:"hits"`
@@ -44,15 +58,85 @@ type Counter struct {
 type Network struct {
 	Config   config.Config
 	Counters map[string]Counter
+	Probes   map[string]ProbeTrack
 }
 
-func (n Network) Prune(now time.Time) {
+const maxProbeTracks = 512
+
+func (n *Network) Prune(now time.Time) {
 	window := config.Duration(n.Config.Window)
 	for key, value := range n.Counters {
 		if len(value.Hits) == 0 || !value.Start.Add(time.Duration(value.Hits[len(value.Hits)-1])*time.Second+window).After(now) {
 			delete(n.Counters, key)
 		}
 	}
+	for key, tr := range n.Probes {
+		if tr.Start.IsZero() || !tr.Start.Add(time.Duration(tr.LastAt)*time.Second+window).After(now) {
+			delete(n.Probes, key)
+		}
+	}
+}
+
+// recordProbeSample tracks distinct request paths and response (status, bytes) for an IP+rule
+// in an independent bounded map (never sharing quota with threshold Counters).
+// Any differing 2xx/3xx (status, bytes) anywhere in the window latches Mixed=true for the
+// remainder of the window so an earlier real leak cannot be evicted by subsequent stub probes.
+func (n *Network) recordProbeSample(rule, ip, samplePath string, status, respBytes int, now time.Time) bool {
+	if samplePath == "" {
+		return false
+	}
+	if n.Probes == nil {
+		n.Probes = make(map[string]ProbeTrack)
+	}
+	key := rule + "|" + ip
+	tr, exists := n.Probes[key]
+	if !exists && len(n.Probes) >= maxProbeTracks {
+		return false
+	}
+	window := config.Duration(n.Config.Window)
+	cutoff := now.Add(-window)
+	nowSec := now.Truncate(time.Second)
+	if !exists || tr.Start.IsZero() || !tr.Start.Add(time.Duration(tr.LastAt)*time.Second).After(cutoff) || nowSec.Before(tr.Start) {
+		tr = ProbeTrack{Start: nowSec}
+	}
+	// Prune individually expired path samples while preserving latched Mixed state for the active window.
+	live := tr.Samples[:0]
+	for _, s := range tr.Samples {
+		if tr.Start.Add(time.Duration(s.At) * time.Second).After(cutoff) {
+			live = append(live, s)
+		}
+	}
+	tr.Samples = live
+	offset := int32(nowSec.Sub(tr.Start) / time.Second)
+	tr.LastAt = offset
+	samplePath = sanitizeEvidencePath(samplePath)
+
+	if status >= 200 && status < 400 {
+		if tr.BaseStatus == 0 {
+			tr.BaseStatus = status
+			tr.BaseBytes = respBytes
+		} else if status != tr.BaseStatus || respBytes != tr.BaseBytes {
+			// Latch mixed-size evidence for the entire window (even on the same path or past sample cap).
+			tr.Mixed = true
+		}
+		found := false
+		for i := range tr.Samples {
+			if tr.Samples[i].Path == samplePath {
+				tr.Samples[i].At = offset
+				found = true
+				break
+			}
+		}
+		if !found && len(tr.Samples) < 8 {
+			tr.Samples = append(tr.Samples, ProbeSample{Path: samplePath, At: offset})
+		}
+	}
+	n.Probes[key] = tr
+
+	if tr.Mixed || status < 200 || status >= 400 || respBytes <= 0 {
+		return false
+	}
+	return status == tr.BaseStatus && respBytes == tr.BaseBytes && len(tr.Samples) >= 3
 }
 
 func (n Network) threshold(rule, ip string, limit int, now time.Time) bool {
@@ -140,7 +224,7 @@ func sanitizeEvidencePath(raw string) string {
 	return b.String()
 }
 
-func (n Network) Web(line string, now time.Time) []model.Event {
+func (n *Network) Web(line string, now time.Time) []model.Event {
 	m := nginx.FindStringSubmatch(line)
 	if m == nil {
 		return nil
@@ -172,6 +256,9 @@ func (n Network) Web(line string, now time.Time) []model.Event {
 	if rce.MatchString(target) {
 		ev := Event(at, RCE, model.P0, ip, "Code execution signature in HTTP request")
 		ev.Evidence = makeEv()
+		if n.recordProbeSample(RCE, ip, sanitizeEvidencePath(m[4]), status, respBytes, now) {
+			ev.Evidence.UniformFallback = true
+		}
 		events = append(events, ev)
 	}
 	clean := path.Clean(requestPath)
@@ -191,11 +278,14 @@ func (n Network) Web(line string, now time.Time) []model.Event {
 		events = append(events, ev)
 	}
 	lower := strings.ToLower(clean)
-	if (strings.HasPrefix(lower, "/.env") || lower == "/.git" || strings.HasPrefix(lower, "/.git/")) &&
-		n.threshold(SensitiveProbe, ip, n.Config.SensitiveThreshold, now) {
-		ev := Event(at, SensitiveProbe, model.P1, ip, "Repeated requests for sensitive files")
-		ev.Evidence = makeEv()
-		events = append(events, ev)
+	if strings.HasPrefix(lower, "/.env") || lower == "/.git" || strings.HasPrefix(lower, "/.git/") {
+		uniform := n.recordProbeSample(SensitiveProbe, ip, lower, status, respBytes, now)
+		if n.threshold(SensitiveProbe, ip, n.Config.SensitiveThreshold, now) {
+			ev := Event(at, SensitiveProbe, model.P1, ip, "Repeated requests for sensitive files")
+			ev.Evidence = makeEv()
+			ev.Evidence.UniformFallback = uniform
+			events = append(events, ev)
+		}
 	}
 	return events
 }

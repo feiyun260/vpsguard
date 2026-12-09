@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -92,17 +93,63 @@ func atomicAuditWrite(dir, path string, b []byte) error {
 	}
 	return e
 }
-func (h *Hub) appendSecurityEvent(event model.Event) {
+func (h *Hub) loadSecurityLoggedIDs() {
 	h.logMu.Lock()
 	defer h.logMu.Unlock()
+	if h.securityLoggedIDs == nil {
+		h.securityLoggedIDs = make(map[string]bool)
+	}
+	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var ev model.Event
+		if json.Unmarshal(line, &ev) == nil && ev.ID != "" {
+			h.securityLoggedIDs[ev.ID] = true
+		}
+	}
+}
+
+func (h *Hub) isSecurityEventLogged(id string) bool {
+	if id == "" {
+		return false
+	}
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	return h.securityLoggedIDs[id]
+}
+
+func (h *Hub) appendSecurityEvent(event model.Event) bool {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	if h.securityLoggedIDs == nil {
+		h.securityLoggedIDs = make(map[string]bool)
+	}
+	if event.ID != "" && h.securityLoggedIDs[event.ID] {
+		return true
+	}
 	lock, err := store.Lock(h.cfg.StateDir, "audit")
 	if err != nil {
 		logError(err)
-		return
+		return false
 	}
 	defer func() { lock.Close() }()
 	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
 	key := event.NodeID + "\x00" + event.Rule + "\x00" + event.TargetIP
+	if event.TargetIP == "" {
+		// Distinct IP-less security events (e.g. WEBSHELL_DROP, SSH_KEY_ADDED) must not collapse under a 1-minute dedup key.
+		if event.ID != "" {
+			key += "\x00" + event.ID
+		} else {
+			key += "\x00" + event.Message
+		}
+	}
 	now := time.Now()
 	h.policyMu.RLock()
 	capBytes := int64(h.policy.SecurityMaxTotalMB) * 1024 * 1024
@@ -110,14 +157,14 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 	b, e := json.Marshal(event)
 	if e != nil {
 		logError(e)
-		return
+		return false
 	}
 	if total, _, err := h.securityBytes(); err != nil {
 		logError(err)
-		return
+		return false
 	} else if total+int64(len(b))+1 > capBytes {
 		logError(fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached"))
-		return
+		return false
 	}
 	for k, t := range h.securityDedup {
 		if now.Sub(t) >= time.Minute {
@@ -125,12 +172,18 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 		}
 	}
 	if t, ok := h.securityDedup[key]; ok && now.Sub(t) < time.Minute {
-		return
+		return false
 	}
 	b = append(b, '\n')
 	if e := appendLineChecked(p, b); e != nil {
 		logError(e)
-		return
+		return false
+	}
+	if event.ID != "" {
+		if len(h.securityLoggedIDs) >= 8192 {
+			h.securityLoggedIDs = make(map[string]bool, 1024)
+		}
+		h.securityLoggedIDs[event.ID] = true
 	}
 	if len(h.securityDedup) >= 4096 {
 		var oldest string
@@ -144,6 +197,7 @@ func (h *Hub) appendSecurityEvent(event model.Event) {
 	}
 	h.securityDedup[key] = now
 	h.rotateSecurityLocked(p, "security_events")
+	return true
 }
 
 func (h *Hub) rotateSecurity(path, name string) {

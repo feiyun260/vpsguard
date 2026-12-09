@@ -103,24 +103,44 @@ func DefaultMaxPerHour(chType string) int {
 }
 
 type Hub struct {
-	Listen               string            `json:"listen"`
-	URL                  string            `json:"url,omitempty"`
-	PublicURL            string            `json:"public_url,omitempty"`
-	WriteToken           string            `json:"write_token,omitempty"`
-	NodeTokens           map[string]string `json:"node_tokens,omitempty"`
-	ReadToken            string            `json:"read_token,omitempty"`
-	OfflineAfter         string            `json:"offline_after"`
-	UIUsers              []UIUser          `json:"ui_users,omitempty"`
-	SessionTTL           string            `json:"session_ttl,omitempty"`
-	TrustProxy           bool              `json:"trust_proxy,omitempty"`
-	Retention            *RetentionPolicy  `json:"retention,omitempty"`
-	AllowLocalNotifyURLs []string          `json:"allow_local_notify_urls,omitempty"`
-	AllowLocalAIURLs     []string          `json:"allow_local_ai_urls,omitempty"`
-	AutoArchiveScanNoise *bool             `json:"auto_archive_scan_noise,omitempty"`
+	Listen                      string            `json:"listen"`
+	URL                         string            `json:"url,omitempty"`
+	PublicURL                   string            `json:"public_url,omitempty"`
+	WriteToken                  string            `json:"write_token,omitempty"`
+	NodeTokens                  map[string]string `json:"node_tokens,omitempty"`
+	ReadToken                   string            `json:"read_token,omitempty"`
+	OfflineAfter                string            `json:"offline_after"`
+	UIUsers                     []UIUser          `json:"ui_users,omitempty"`
+	SessionTTL                  string            `json:"session_ttl,omitempty"`
+	TrustProxy                  bool              `json:"trust_proxy,omitempty"`
+	Retention                   *RetentionPolicy  `json:"retention,omitempty"`
+	AllowLocalNotifyURLs        []string          `json:"allow_local_notify_urls,omitempty"`
+	AllowLocalAIURLs            []string          `json:"allow_local_ai_urls,omitempty"`
+	AutoArchiveScanNoise        *bool             `json:"auto_archive_scan_noise,omitempty"`
+	AutoArchiveVerifiedDeploy   *bool             `json:"auto_archive_verified_deploy,omitempty"`
+	AutoArchiveBanned           *bool             `json:"auto_archive_banned,omitempty"`
+	AutoArchiveVerifiedDeployP0 *bool             `json:"auto_archive_verified_deploy_p0,omitempty"`
+	AutoResolveBannedP0         *bool             `json:"auto_resolve_banned_p0,omitempty"`
 }
 
 func (h Hub) AutoArchiveScanNoiseEnabled() bool {
 	return h.AutoArchiveScanNoise == nil || *h.AutoArchiveScanNoise
+}
+
+func (h Hub) AutoArchiveVerifiedDeployEnabled() bool {
+	return h.AutoArchiveVerifiedDeploy == nil || *h.AutoArchiveVerifiedDeploy
+}
+
+func (h Hub) AutoArchiveBannedEnabled() bool {
+	return h.AutoArchiveBanned == nil || *h.AutoArchiveBanned
+}
+
+func (h Hub) AutoArchiveVerifiedDeployP0Enabled() bool {
+	return h.AutoArchiveVerifiedDeployP0 != nil && *h.AutoArchiveVerifiedDeployP0
+}
+
+func (h Hub) AutoResolveBannedP0Enabled() bool {
+	return h.AutoResolveBannedP0 != nil && *h.AutoResolveBannedP0
 }
 
 type UIUser struct {

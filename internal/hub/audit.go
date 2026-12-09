@@ -53,13 +53,18 @@ func sanitizeAudit(s string, max int) string {
 	return b.String()
 }
 func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
+	if err := h.appendAuditChecked(level, action, actor, ip, result, detail); err != nil {
+		logError(err)
+	}
+}
+
+func (h *Hub) appendAuditChecked(level, action, actor, ip, result, detail string) error {
 	e := auditEntry{time.Now().UTC(), level, sanitizeAudit(action, 64), sanitizeAudit(actor, 64), sanitizeAudit(ip, 64), sanitizeAudit(result, 64), sanitizeAudit(detail, 256)}
 	h.logMu.Lock()
 	defer h.logMu.Unlock()
 	lock, lockErr := store.Lock(h.cfg.StateDir, "audit")
 	if lockErr != nil {
-		logError(lockErr)
-		return
+		return lockErr
 	}
 	defer lock.Close()
 	dedupKey := ""
@@ -73,13 +78,12 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 			}
 		}
 		if t, ok := h.overviewDedup[dedupKey]; ok && dedupNow.Sub(t) < 10*time.Minute {
-			return
+			return nil
 		}
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
-		logError(fmt.Errorf("marshal audit: %w", err))
-		return
+		return fmt.Errorf("marshal audit: %w", err)
 	}
 	b = append(b, '\n')
 	p := h.auditPath(level)
@@ -88,16 +92,13 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 		cap := int64(h.policy.SecurityMaxTotalMB) * 1024 * 1024
 		h.policyMu.RUnlock()
 		if total, _, err := h.securityBytes(); err != nil {
-			logError(err)
-			return
+			return err
 		} else if total+int64(len(b)) > cap {
-			logError(fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached"))
-			return
+			return fmt.Errorf("SECURITY_LOG_CAP_REACHED: security log cap reached")
 		}
 	}
 	if err := appendLineChecked(p, b); err != nil {
-		logError(fmt.Errorf("write audit: %w", err))
-		return
+		return fmt.Errorf("write audit: %w", err)
 	}
 	if dedupKey != "" {
 		if len(h.overviewDedup) >= 1024 {
@@ -126,6 +127,7 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 			}
 		}
 	}
+	return nil
 }
 func readAudit(p string) []auditEntry {
 	f, e := os.Open(p)

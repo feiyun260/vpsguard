@@ -40,6 +40,43 @@ func isHubProtectedIP(raw string) bool {
 	return false
 }
 
+var hubWebWorkerOwners = map[string]bool{
+	"www": true, "www-data": true, "_www": true, "nginx": true,
+	"apache": true, "apache2": true, "httpd": true, "http": true,
+	"php": true, "php-fpm": true, "caddy": true, "lighttpd": true,
+	"nobody": true, "daemon": true,
+}
+
+func validFileOwner(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 64 {
+		return false
+	}
+	for _, r := range raw {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func validGitCommitHex(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) < 7 || len(raw) > 40 {
+		return false
+	}
+	for _, r := range raw {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func validEventEvidence(ev *model.EventEvidence) bool {
 	if ev == nil {
 		return true
@@ -47,7 +84,21 @@ func validEventEvidence(ev *model.EventEvidence) bool {
 	if len(ev.Method) > 16 || len(ev.Path) > 256 || ev.Status < 0 || ev.Status > 599 || ev.Bytes < 0 {
 		return false
 	}
-	return slices.Contains([]string{"", "banned", "dry_run", "protected", "alert_only"}, ev.Action)
+	if !slices.Contains([]string{"", "banned", "dry_run", "protected", "alert_only"}, ev.Action) {
+		return false
+	}
+	if !validFileOwner(ev.FileOwner) || !validGitCommitHex(ev.GitCommit) {
+		return false
+	}
+	if ev.DeployVerified {
+		if ev.FileOwner == "" || ev.GitCommit == "" || hubWebWorkerOwners[strings.ToLower(ev.FileOwner)] {
+			return false
+		}
+	}
+	if ev.UniformFallback && (ev.Status < 200 || ev.Status >= 400 || ev.Bytes <= 0) {
+		return false
+	}
+	return true
 }
 
 func newCommandID() (string, error) {

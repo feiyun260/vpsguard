@@ -19,22 +19,27 @@ import (
 )
 
 type state struct {
-	Offsets  map[string]detector.Offset   `json:"offsets"`
-	Counters map[string]detector.Counter  `json:"counters"`
-	Keys     map[string][]string          `json:"keys"`
-	Files    map[string]detector.FileMark `json:"files"`
-	Cooldown map[string]time.Time         `json:"cooldown"`
-	Events   []model.Event                `json:"events"`
+	Offsets  map[string]detector.Offset     `json:"offsets"`
+	Counters map[string]detector.Counter    `json:"counters"`
+	Probes   map[string]detector.ProbeTrack `json:"probes,omitempty"`
+	Keys     map[string][]string            `json:"keys"`
+	Files    map[string]detector.FileMark   `json:"files"`
+	Cooldown map[string]time.Time           `json:"cooldown"`
+	Events   []model.Event                  `json:"events"`
 }
 
 func readState(dir string) (state, error) {
 	s := state{
 		Offsets: make(map[string]detector.Offset), Counters: make(map[string]detector.Counter),
-		Keys: make(map[string][]string), Files: make(map[string]detector.FileMark), Cooldown: make(map[string]time.Time),
+		Probes: make(map[string]detector.ProbeTrack),
+		Keys:   make(map[string][]string), Files: make(map[string]detector.FileMark), Cooldown: make(map[string]time.Time),
 	}
 	err := store.Read(filepath.Join(dir, "agent.json"), &s)
 	if err == nil && (s.Offsets == nil || s.Counters == nil || s.Keys == nil || s.Files == nil || s.Cooldown == nil) {
 		err = errors.New("invalid agent state")
+	}
+	if s.Probes == nil {
+		s.Probes = make(map[string]detector.ProbeTrack)
 	}
 	return s, err
 }
@@ -120,7 +125,7 @@ func (f *findings) add(event model.Event) {
 
 func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]model.Event, error) {
 	f := findings{keys: make(map[string]bool)}
-	network := detector.Network{Config: cfg, Counters: s.Counters}
+	network := detector.Network{Config: cfg, Counters: s.Counters, Probes: s.Probes}
 	network.Prune(now)
 	var result error
 	sources, err := logSources(cfg)

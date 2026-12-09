@@ -167,6 +167,25 @@ const copy = {
   evBlockedDoor: ["HTTP {0}（已拦在门外）", "HTTP {0} (blocked)"],
   evHttpStatus: ["HTTP {0}", "HTTP {0}"],
   evActBanned: ["探针已实封", "Auto-banned"], evActDryRun: ["演练未实封", "Dry-run"], evActProtected: ["白名单豁免", "Protected"],
+  evDeployVerified: ["已验 git 干净发版 · {0} · {1}", "Verified git deploy · {0} · {1}"],
+  evFileOwner: ["属主：{0}", "Owner: {0}"],
+  evUniformFallback: ["统一回退响应", "Uniform fallback"],
+  triagePolicyTitle: ["告警自动处置策略", "Automatic alert disposition"],
+  triagePolicyIntro: ["探针采集宿主真相（git 干净发版、文件属主、统一回退响应、自动实封），Hub 按下方规则零 Token 自动结单并留痕；底层安全取证日志永远只增不删。", "Agents attach host-truth evidence (git-clean deploy, owner, uniform fallback, live ban) and Hub auto-disposes matching noise with zero LLM tokens while preserving immutable security logs."],
+  tpScanNoiseTitle: ["自动归档已拦截扫描与统一回退探测（P1/P2）", "Auto-archive blocked scans & uniform fallback probes (P1/P2)"],
+  tpScanNoiseDesc: ["HTTP 400/403/404/405/410/429/444/451 目录扫描与敏感路径探测，及 ≥3 个不同路径返回同长度占位响应的 P1 探测自动标为误报。", "Automatically marks blocked scans (400/403/404/405/410/429/444/451) and P1 sensitive probes hitting identical stub responses across >=3 paths as false positives."],
+  tpVerifiedDeployTitle: ["自动归档已验 git 干净发版（P2）", "Auto-archive verified git-clean deploys (P2)"],
+  tpVerifiedDeployDesc: ["非 Web 进程属主且内容与 git HEAD 密码学一致的普通脚本变更自动标为正常发版；未入库/被改脏/www 属主脚本绝不豁免。", "Marks non-web-owned P2 script changes cryptographically matching git HEAD as normal_deploy; untracked, modified, or web-owned scripts are never exempted."],
+  tpBannedTitle: ["自动结单已实封低危与手动封禁留痕（P1/P2）", "Auto-resolve live-banned P1/P2 & manual ban records"],
+  tpBannedDesc: ["探针已真实写入防火墙封禁的 P1 暴力/探测事件及手动封禁留痕自动标为已封禁 IP。", "Marks P1 alerts already live-banned by an agent and P2 manual ban audit entries as blocked_ip."],
+  tpVerifiedDeployP0Title: ["可选：自动归档已验 git 干净发版的 P0 危险函数变更", "Opt-in: auto-archive verified git-clean P0 script changes"],
+  tpVerifiedDeployP0Desc: ["默认关闭（仅打「已验 git 干净发版」徽标）。开启后对非 Web 属主且与 git HEAD 完全一致的 P0 发版变更自动标为正常发版，仍永久写入安全日志与安全审计。", "Off by default (badges only). When enabled, non-web-owned P0 script changes matching git HEAD are auto-archived as normal_deploy while still logged permanently to security_events and security audit."],
+  tpBannedP0Title: ["可选：探针已实封的 P0 攻击在推送告警后自动结单", "Opt-in: auto-resolve live-banned P0 attacks after alert delivery"],
+  tpBannedP0Desc: ["默认关闭。开启后，实封模式探针已真实封禁的 SQL 注入/RCE 仍会照常推送飞书/短信并写永久安全日志，但看板自动标为「已封禁来源 IP」。", "Off by default. When enabled, live-banned SQLI/RCE events still deliver P0 notifications and write permanent security logs, then mark the dashboard status as blocked_ip."],
+  saveTriagePolicy: ["保存自动处置策略并立即扫描待处理", "Save auto-disposition policy & sweep open alerts"],
+  triageSaved: ["自动处置策略已保存。", "Auto-disposition policy saved."],
+  triageSavedClosed: ["自动处置策略已保存，同步自动结单 {0} 条待处理告警。", "Auto-disposition policy saved and auto-closed {0} open alert(s)."],
+  triageSaveErr: ["保存自动处置策略失败：{0}", "Could not save auto-disposition policy: {0}"],
   modeLive: ["实封中", "Live ban"], modeDryRun: ["演练", "Dry-run"],
   verdictRoutine: ["常规扫描 · 无需紧张", "Routine scan · harmless"],
   aiHowItWorksTitle: ["配置后如何使用与安全边界", "How it works & safety guardrails"],
@@ -270,7 +289,7 @@ const copy = {
   loading: ["正在加载…", "Loading…"], unavailable: ["数据暂不可用。", "Data unavailable."],
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
-const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],REMOTE_BAN_REQUESTED:["看台下发远程封禁","Remote ban queued"],REMOTE_UNBAN_REQUESTED:["看台下发远程解封","Remote unban queued"],REMOTE_ACTION_ACK:["节点回执远程指令","Remote action ack"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
+const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],TRIAGE_POLICY_UPDATED:["修改告警自动处置策略","Update auto-disposition policy"],AUTO_TRIAGE_P0_CLOSED:["自动策略结单 P0 告警","Auto-disposition closed P0 alert"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],REMOTE_BAN_REQUESTED:["看台下发远程封禁","Remote ban queued"],REMOTE_UNBAN_REQUESTED:["看台下发远程解封","Remote unban queued"],REMOTE_ACTION_ACK:["节点回执远程指令","Remote action ack"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
 const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
 const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
@@ -296,6 +315,7 @@ const api = {
   session:"/api/v1/session", login:"/api/v1/login", logout:"/api/v1/logout",
   overview:"/api/v1/overview", audit:"/api/v1/audit",
   retention:"/api/v1/settings/retention", cleanup:"/api/v1/settings/retention/cleanup",
+  triageSettings:"/api/v1/settings/triage",
   notifications:"/api/v1/settings/notifications",
   groups:"/api/v1/settings/groups", groupAssign:"/api/v1/settings/groups/assign",
   allowlist:"/api/v1/settings/allowlist",
@@ -352,7 +372,7 @@ async function request(path,{method="GET",body,signal}={}) {
 }
 
 let session, overview, audit, retention, notificationsData, aiData, updated, refreshRequest, panelRequest;
-let activeTab="nodes", retentionDirty=false, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
+let activeTab="nodes", retentionDirty=false, triageDirty=false, triageData=null, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
 let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEndpointExpanded=false, aiFetchedModels=[], aiModelsStatus=null, aiBatchProgressText="";
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
@@ -1035,10 +1055,10 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
     tdIP.append(ipCell(e.target_ip));
     const detailCell=element("div");
     detailCell.append(element("div",e.message||"—"));
-    if(e.evidence&&(e.evidence.path||e.evidence.status||e.evidence.action)){
+    if(e.evidence&&(e.evidence.path||e.evidence.status||e.evidence.action||e.evidence.deploy_verified||e.evidence.file_owner||e.evidence.uniform_fallback)){
       const evRow=element("div",undefined,"ev-evidence");
       if(e.evidence.status){
-        const blocked=[400,403,404,405,444].includes(e.evidence.status);
+        const blocked=[400,403,404,405,410,429,444,451].includes(e.evidence.status);
         const stText=blocked?t("evBlockedDoor",e.evidence.status):t("evHttpStatus",e.evidence.status);
         const fullText=e.evidence.bytes?`${stText} · ${bytes(e.evidence.bytes)}`:stText;
         evRow.append(pill(fullText,blocked?"ok":e.evidence.status>=200&&e.evidence.status<300?"warn":"neutral"));
@@ -1046,6 +1066,13 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
       if(e.evidence.action==="banned")evRow.append(pill(t("evActBanned"),"ok"));
       else if(e.evidence.action==="dry_run")evRow.append(pill(t("evActDryRun"),"neutral"));
       else if(e.evidence.action==="protected")evRow.append(pill(t("evActProtected"),"info"));
+      if(e.evidence.deploy_verified){
+        evRow.append(pill(t("evDeployVerified",e.evidence.git_commit||"HEAD",e.evidence.file_owner||"root"),"ok"));
+      }else if(e.evidence.file_owner){
+        const webOwners=["www","www-data","_www","nginx","apache","apache2","httpd","http","php","php-fpm","caddy","lighttpd","nobody","daemon"];
+        evRow.append(pill(t("evFileOwner",e.evidence.file_owner),webOwners.includes(String(e.evidence.file_owner).toLowerCase())?"danger":"neutral"));
+      }
+      if(e.evidence.uniform_fallback)evRow.append(pill(t("evUniformFallback"),"info"));
       if(e.evidence.path){
         const pText=e.evidence.method?`${e.evidence.method} ${e.evidence.path}`:e.evidence.path;
         evRow.append(element("span",pText,"ev-path"));
@@ -1459,7 +1486,30 @@ async function assignNodes(nodeIDs, groupID, control){
 }
 
 function renderAudit(){if(!audit)return;const e=$("audit-level").value,stats=audit.stats??{},archiveBytes=stats.archives_bytes??0;$("audit-stats").hidden=false;$("audit-stats").replaceChildren(...[["securityLogs",stats.security_count??0,stats.security_bytes??0], ["normalLogs",stats.normal_count??0,stats.normal_bytes??0]].map(([label,count,size])=>{const cell=element("div");cell.append(element("span",t(label)),element("strong",t("logStats",number(count),bytes(size))));return cell;}),(()=>{const cell=element("div");cell.append(element("span",t("archives")),element("strong",t("archiveStats",number(stats.archives_count??0),bytes(archiveBytes))));return cell;})());const rows=(audit.entries??[]).filter(row=>e==="all"||row.level===e).map(row=>[timestamp(row.at),pill(t(row.level==="security"?"security":"normal"),row.level==="security"?"danger":"neutral"),named(actions,row.action),row.actor,mono(row.source_ip),pill(t(({success:"success",failure:"failure",locked:"rateLimited"})[row.result]??"normal"),row.result==="success"?"ok":row.result==="failure"||row.result==="locked"?"danger":"neutral"),row.detail]);table("audit-table","audit",["time","severity","action","actor","source","result","details"],rows,"noAudit");}
-function renderRetention(){if(!retention)return;const p=retention.policy,s=retention.stats??{},archives=s.archives_count??0;$("security-title").textContent=t("protection");$("security-stats").textContent=t("securityLimits",p.security_rotate_mb,p.security_max_total_mb,`${number(archives)} · ${bytes(s.archives_bytes??0)}`);$("last-cleanup").textContent=retention.last_cleanup_at? t("cleanupSummary",date(retention.last_cleanup_at),number(retention.last_cleanup_removed??0),bytes(retention.last_cleanup_freed_bytes??0)):t("noCleanup");if(!retentionDirty){$("normal-days").value=p.normal_days;$("normal-max").value=p.normal_max_mb;$("interval").value=p.cleanup_interval;}}
+function renderRetention(){
+  if(retention){
+    const p=retention.policy,s=retention.stats??{},archives=s.archives_count??0;
+    $("security-title").textContent=t("protection");
+    $("security-stats").textContent=t("securityLimits",p.security_rotate_mb,p.security_max_total_mb,`${number(archives)} · ${bytes(s.archives_bytes??0)}`);
+    $("last-cleanup").textContent=retention.last_cleanup_at? t("cleanupSummary",date(retention.last_cleanup_at),number(retention.last_cleanup_removed??0),bytes(retention.last_cleanup_freed_bytes??0)):t("noCleanup");
+    if(!retentionDirty){$("normal-days").value=p.normal_days;$("normal-max").value=p.normal_max_mb;$("interval").value=p.cleanup_interval;}
+  }
+  const tpForm=$("triage-policy-form");
+  if(tpForm&&triageData?.policy){
+    tpForm.hidden=false;
+    const tp=triageData.policy;
+    if(!triageDirty){
+      $("tp-scan-noise").checked=Boolean(tp.auto_archive_scan_noise);
+      $("tp-verified-deploy").checked=Boolean(tp.auto_archive_verified_deploy);
+      $("tp-banned").checked=Boolean(tp.auto_archive_banned);
+      $("tp-verified-deploy-p0").checked=Boolean(tp.auto_archive_verified_deploy_p0);
+      $("tp-banned-p0").checked=Boolean(tp.auto_resolve_banned_p0);
+    }
+    const editable=Boolean(session?.password_login_enabled&&session?.auth_method==="password");
+    for(const inp of tpForm.querySelectorAll('input[type="checkbox"]'))inp.disabled=!editable;
+    $("tp-submit").hidden=!editable;
+  }
+}
 function channelKind(ch){if(ch.type==="feishu"&&ch.format==="app")return "feishu_app";if(ch.type==="webhook"&&["dingtalk","wecom","slack"].includes(ch.format))return ch.format;return ch.type;}
 function channelKindLabel(kind){const map={feishu:"kindFeishu",feishu_app:"kindFeishuApp",dingtalk:"kindDingtalk",wecom:"kindWecom",sms:"kindSms",telegram:"kindTelegram",slack:"kindSlack",webhook:"kindWebhook"};return t(map[kind]??"kindWebhook");}
 function canWriteNotifications(){return canWriteAdmin();}
@@ -2083,17 +2133,17 @@ async function queueRemoteUnban(node, ip, btn){
   finally{writing=false;btn.disabled=false;}
 }
 
-function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","bans-message","notify-message","ai-message","retention-message"])renderNotice(id);}
+function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","bans-message","notify-message","ai-message","retention-message","triage-message"])renderNotice(id);}
 function setLoginDisabled(disabled){for(const btn of document.querySelectorAll('#password-form [type="submit"], #token-form [type="submit"]'))btn.disabled=disabled;}
 function lockout(seconds){lockUntil=Date.now()+seconds*1000;setLoginDisabled(true);const update=()=>{const remaining=Math.max(0,Math.ceil((lockUntil-Date.now())/1000));if(remaining){notice("login-message","locked","danger",()=>number(remaining));setTimeout(update,Math.min(1000,remaining*1000));}else{loginBusy=false;setLoginDisabled(false);notice("login-message","lockEnded","info");}};update();}
 function renderLogin(){const enabled=session?.password_login_enabled===true;$("password-form").hidden=!enabled;$("token-details").hidden=false;$("token-details").open=!enabled;$("token-form").hidden=false;$("login").hidden=false;$("startup").hidden=true;$("dashboard").hidden=true;}
-function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;notificationsData=null;aiData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
+function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;triageData=null;triageDirty=false;notificationsData=null;aiData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
 async function checkSession(){try{session=await request(api.session);$("version").textContent=session.version?`v${session.version}`:"";$("retention-form").hidden=false;$("version").hidden=!session.version;if(session.authenticated){$("startup").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;$("account").hidden=false;$("username-badge").textContent=session.username||t("tokenUser");requestAnimationFrame(scrollActiveTabIntoView);if(!overview)await refreshAll();else render();}else{$("account").hidden=true;renderLogin();}}catch{session=null;$("startup-message").textContent=t("sessionError");$("retry").hidden=false;}}
 async function refreshOverview(){overview=await request(api.overview);updated=new Date().toISOString();render();}
-async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="ai")aiData=await request(api.aiSettings,{signal:panelRequest.signal});else if(activeTab==="retention")retention=await request(api.retention,{signal:panelRequest.signal});render();}
+async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="ai")aiData=await request(api.aiSettings,{signal:panelRequest.signal});else if(activeTab==="retention"){const [r,tp]=await Promise.all([request(api.retention,{signal:panelRequest.signal}),request(api.triageSettings,{signal:panelRequest.signal})]);retention=r;triageData=tp;}render();}
 async function refreshAll(){if(refreshRequest)return;refreshRequest=true;notice("dashboard-message");if(!overview)render();try{await refreshOverview();if(["audit","notifications","ai","retention"].includes(activeTab))await refreshPanel();}catch(e){if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");}finally{refreshRequest=false;render();}}
 function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const nav=$("tabs-nav");const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}tab.scrollIntoView({behavior:"instant",block:"nearest",inline:"center"});requestAnimationFrame(syncTabsScroll);render();if(["audit","notifications","ai","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;if(nav)nav.addEventListener("scroll",syncTabsScroll,{passive:true});window.addEventListener("resize",syncTabsScroll);for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
-function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message"])renderNotice(id);render();}
+function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message","triage-message"])renderNotice(id);render();}
 
 document.documentElement.dataset.theme=preference("vpsguard_theme",["system","light","dark"],"system");$("theme").value=document.documentElement.dataset.theme;$("theme").addEventListener("change",()=>{document.documentElement.dataset.theme=$("theme").value;persist("vpsguard_theme",$("theme").value);});
 $("language").addEventListener("click",()=>{lang=lang==="zh-CN"?"en":"zh-CN";persist("vpsguard_lang",lang);paintLanguage();});
@@ -2101,7 +2151,7 @@ $("retry").addEventListener("click",checkSession);
 $("password-toggle").addEventListener("click",()=>{$("password").type=$("password").type==="password"?"text":"password";$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");});
 function bindLogin(form,kind){form.addEventListener("submit",async event=>{event.preventDefault();if(loginBusy||Date.now()<lockUntil)return;loginBusy=true;const button=form.querySelector('[type="submit"]');button.disabled=true;notice("login-message");const body=kind==="password"?{username:$("login-user").value,password:$("password").value,remember:$("password-remember").checked}:{token:$("token").value,remember:$("token-remember").checked};try{await request(api.login,{method:"POST",body});$("password").value="";$("token").value="";loginBusy=false;await checkSession();}catch(e){loginBusy=false;if(e.status===429){lockout(e.seconds||900);}else notice("login-message",e.status===401?(kind==="password"?"badPassword":"badToken"):"loginError");}finally{button.disabled=Date.now()<lockUntil;}});}
 bindLogin($("password-form"),"password");bindLogin($("token-form"),"token");
-$("logout").addEventListener("click",async()=>{if(signingOut)return;signingOut=true;$("logout").disabled=true;try{await request(api.logout,{method:"POST",body:{}});session=null;overview=null;audit=null;retention=null;notificationsData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;await checkSession();}catch(e){if(e.status===401){expireSession();}else notice("dashboard-message","logoutError");}finally{signingOut=false;$("logout").disabled=false;}});
+$("logout").addEventListener("click",async()=>{if(signingOut)return;signingOut=true;$("logout").disabled=true;try{await request(api.logout,{method:"POST",body:{}});session=null;overview=null;audit=null;retention=null;triageData=null;triageDirty=false;notificationsData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;await checkSession();}catch(e){if(e.status===401){expireSession();}else notice("dashboard-message","logoutError");}finally{signingOut=false;$("logout").disabled=false;}});
 
 $("toggle-group-mgr").addEventListener("click",()=>{groupMgrOpen=!groupMgrOpen;if(!groupMgrOpen){renamingGroupId=null;notice("group-message");}renderOverview();});
 $("close-group-mgr").addEventListener("click",()=>{groupMgrOpen=false;renamingGroupId=null;notice("group-message");renderOverview();});
@@ -2297,4 +2347,32 @@ $("all-alerts").addEventListener("click",event=>{event.preventDefault();$("tab-a
 $("retention-form").addEventListener("input",()=>{retentionDirty=true;notice("retention-message");});
 $("retention-form").addEventListener("submit",async event=>{event.preventDefault();if(writing)return;const interval=$("interval").value.trim(),duration=/^(\d+)(m|h)$/.exec(interval),amount=duration?Number(duration[1])*(duration[2]==="h"?60:1):0,days=Number($("normal-days").value),max=Number($("normal-max").value);if(!Number.isInteger(days)||days<1||days>3650||!Number.isInteger(max)||max<1||max>500||amount<5||amount>10080){notice("retention-message","invalidPolicy");return;}writing=true;try{retention=await request(api.retention,{method:"PUT",body:{normal_days:days,normal_max_mb:max,cleanup_interval:interval}});retentionDirty=false;notice("retention-message","saved","ok");render();}catch(e){notice("retention-message",e.status===400?"invalidPolicy":"saveError");}finally{writing=false;}});
 $("cleanup").addEventListener("click",async()=>{if(writing)return;writing=true;$("cleanup").disabled=true;try{const result=await request(api.cleanup,{method:"POST",body:{}});notice("retention-message","cleaned","ok",number(result.removed),bytes(result.freed_bytes));retention=await request(api.retention);retentionDirty=false;render();}catch{notice("retention-message","cleanupError");}finally{writing=false;$("cleanup").disabled=false;}});
+$("triage-policy-form").addEventListener("input",()=>{triageDirty=true;notice("triage-message");});
+$("triage-policy-form").addEventListener("submit",async event=>{
+  event.preventDefault();
+  if(writing||!(session?.password_login_enabled&&session?.auth_method==="password"))return;
+  writing=true;
+  $("tp-submit").disabled=true;
+  notice("triage-message");
+  const body={
+    auto_archive_scan_noise:$("tp-scan-noise").checked,
+    auto_archive_verified_deploy:$("tp-verified-deploy").checked,
+    auto_archive_banned:$("tp-banned").checked,
+    auto_archive_verified_deploy_p0:$("tp-verified-deploy-p0").checked,
+    auto_resolve_banned_p0:$("tp-banned-p0").checked,
+  };
+  try{
+    const res=await request(api.triageSettings,{method:"PUT",body});
+    triageData={policy:res.policy};
+    triageDirty=false;
+    if((res.auto_closed??0)>0)notice("triage-message","triageSavedClosed","ok",number(res.auto_closed));
+    else notice("triage-message","triageSaved","ok");
+    await refreshOverview();
+  }catch(e){
+    notice("triage-message","triageSaveErr","danger",e.detail||e.message);
+  }finally{
+    writing=false;
+    $("tp-submit").disabled=false;
+  }
+});
 initTabs();paintLanguage();checkSession();setInterval(()=>{if(session?.authenticated&&$("auto").checked&&!document.hidden)refreshAll();},15000);

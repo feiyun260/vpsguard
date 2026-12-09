@@ -432,6 +432,52 @@
           <p id="interval-note" class="footnote" data-t="intervalNote">支持 5m 至 168h，例如 30m 或 1h。</p>
           <div class="toolbar"><button type="submit" class="primary" data-t="save">保存策略</button><button type="button" id="cleanup" data-t="cleanup">立即清理普通日志</button></div>
         </form>
+        <hr class="section-divider">
+        <div class="triage-section">
+          <h2 data-t="triagePolicyTitle">告警自动处置策略</h2>
+          <p class="footnote" data-t="triagePolicyIntro">探针采集宿主真相（git 干净发版、文件属主、统一回退响应、自动实封），Hub 按下方规则零 Token 自动结单并留痕；底层安全取证日志永远只增不删。</p>
+          <p id="triage-message" class="notice" role="status" hidden></p>
+          <form id="triage-policy-form" method="post" action="/api/v1/settings/triage" hidden>
+            <div class="trigger-cards">
+              <label class="trigger-card">
+                <input type="checkbox" id="tp-scan-noise" checked>
+                <span class="trigger-card-body">
+                  <strong data-t="tpScanNoiseTitle">自动归档已拦截扫描与统一回退探测（P1/P2）</strong>
+                  <small data-t="tpScanNoiseDesc">HTTP 400/403/404/405/410/429/444/451 目录扫描与敏感路径探测，及 ≥3 个不同路径返回同长度占位响应的 P1 探测自动标为误报。</small>
+                </span>
+              </label>
+              <label class="trigger-card">
+                <input type="checkbox" id="tp-verified-deploy" checked>
+                <span class="trigger-card-body">
+                  <strong data-t="tpVerifiedDeployTitle">自动归档已验 git 干净发版（P2）</strong>
+                  <small data-t="tpVerifiedDeployDesc">非 Web 进程属主且内容与 git HEAD 密码学一致的普通脚本变更自动标为正常发版；未入库/被改脏/www 属主脚本绝不豁免。</small>
+                </span>
+              </label>
+              <label class="trigger-card">
+                <input type="checkbox" id="tp-banned" checked>
+                <span class="trigger-card-body">
+                  <strong data-t="tpBannedTitle">自动结单已实封低危与手动封禁留痕（P1/P2）</strong>
+                  <small data-t="tpBannedDesc">探针已真实写入防火墙封禁的 P1 暴力/探测事件及手动封禁留痕自动标为已封禁 IP。</small>
+                </span>
+              </label>
+              <label class="trigger-card">
+                <input type="checkbox" id="tp-verified-deploy-p0">
+                <span class="trigger-card-body">
+                  <strong data-t="tpVerifiedDeployP0Title">可选：自动归档已验 git 干净发版的 P0 危险函数变更</strong>
+                  <small data-t="tpVerifiedDeployP0Desc">默认关闭（仅打「已验 git 干净发版」徽标）。开启后对非 Web 属主且与 git HEAD 完全一致的 P0 发版变更自动标为正常发版，仍永久写入安全日志与安全审计。</small>
+                </span>
+              </label>
+              <label class="trigger-card">
+                <input type="checkbox" id="tp-banned-p0">
+                <span class="trigger-card-body">
+                  <strong data-t="tpBannedP0Title">可选：探针已实封的 P0 攻击在推送告警后自动结单</strong>
+                  <small data-t="tpBannedP0Desc">默认关闭。开启后，实封模式探针已真实封禁的 SQL 注入/RCE 仍会照常推送飞书/短信并写永久安全日志，但看板自动标为「已封禁来源 IP」。</small>
+                </span>
+              </label>
+            </div>
+            <div class="toolbar"><button type="submit" id="tp-submit" class="primary" data-t="saveTriagePolicy">保存自动处置策略并立即扫描待处理</button></div>
+          </form>
+        </div>
       </section>
     </div>
   </main>

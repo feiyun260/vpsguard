@@ -863,6 +863,14 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 			if path := feishuSanitizePath(ev.Evidence.Path, 96); path != "" {
 				metaParts = append(metaParts, fmt.Sprintf("路径：`%s`", path))
 			}
+			if ev.Evidence.DeployVerified && ev.Evidence.GitCommit != "" {
+				metaParts = append(metaParts, fmt.Sprintf("发版：`已验 git 干净 (%s · %s)`", feishuCleanInline(ev.Evidence.GitCommit, 16), feishuCleanInline(ev.Evidence.FileOwner, 24)))
+			} else if owner := feishuCleanInline(ev.Evidence.FileOwner, 24); owner != "" {
+				metaParts = append(metaParts, fmt.Sprintf("属主：`%s`", owner))
+			}
+			if ev.Evidence.UniformFallback {
+				metaParts = append(metaParts, "特征：`统一回退响应`")
+			}
 		}
 		if len(metaParts) > 0 {
 			b.WriteByte('\n')

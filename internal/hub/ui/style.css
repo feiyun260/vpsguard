@@ -969,6 +969,9 @@ td:last-child { white-space: pre-wrap; }
 .ai-inline-steps { margin: 0; padding-inline-start: 1.15rem; display: grid; gap: .15rem; font-size: .78rem; color: var(--muted); }
 .ai-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .1rem; }
 .ai-inline-actions button { min-height: 28px; padding: .15rem .55rem; font-size: .78rem; }
+.section-divider { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }
+.triage-section { display: grid; gap: .75rem; }
+.triage-section .toolbar { margin-top: .75rem; }
 
 .empty { text-align: center; padding: 1.5rem 1rem; color: var(--muted); }
 .pill { display: inline-block; border-radius: 1rem; font-size: .75rem; line-height: 1.4; font-weight: 650; padding: .15rem .5rem; white-space: nowrap; }

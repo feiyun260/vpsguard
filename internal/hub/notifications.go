@@ -281,6 +281,28 @@ func (h *Hub) channelViewsLocked(now time.Time) []channelView {
 	return out
 }
 
+func (h *Hub) passwordAdminWrite(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !actionAllowed(w, r) {
+			return
+		}
+		if len(h.cfg.Hub.UIUsers) == 0 || len(r.Header.Values("Authorization")) > 0 {
+			http.Error(w, "admin password session required", http.StatusForbidden)
+			return
+		}
+		_, method, ok := h.session(r)
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		if method != "password" {
+			http.Error(w, "admin password session required", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (h *Hub) adminWrite(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !actionAllowed(w, r) {
@@ -784,6 +806,8 @@ func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, n
 	}
 	h.notifyMu.Unlock()
 
+	var deliveredP0 []model.Event
+	deliveredP0Seen := make(map[string]bool)
 	for _, t := range tasks {
 		if ctx.Err() != nil {
 			return
@@ -819,8 +843,15 @@ func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, n
 					delete(h.notifyCooldown, oldest)
 				}
 				h.notifyCooldown[t.ch.ID+"\x00"+ev.NodeID+"\x00"+notify.Key(ev)] = now
+				if ev.Severity == model.P0 && ev.ID != "" && !deliveredP0Seen[ev.ID] {
+					deliveredP0Seen[ev.ID] = true
+					deliveredP0 = append(deliveredP0, ev)
+				}
 			}
 		}
 		h.notifyMu.Unlock()
+	}
+	if len(deliveredP0) > 0 {
+		h.autoResolveDeliveredBannedP0(deliveredP0, now)
 	}
 }

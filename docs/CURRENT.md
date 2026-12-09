@@ -1,4 +1,4 @@
-# VPSGuard v0.5.3 现行规格
+# VPSGuard v0.6.0 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -84,6 +84,8 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | GET `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer | 返回 `{policy,stats,last_cleanup_at,last_cleanup_removed,last_cleanup_freed_bytes}` |
 | PUT `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |
 | POST `/api/v1/settings/retention/cleanup` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 立即只清理普通审计日志与过期普通事件；返回 `{removed,freed_bytes}` |
+| GET `/api/v1/settings/triage` | Cookie 会话或读令牌 Bearer | 返回当前确定性告警自动处置策略 `{policy}`（持久化于 `StateDir/triage_policy.json`，0600，未配置时回退 `hub.json`） |
+| PUT `/api/v1/settings/triage` | 管理员密码会话 + `X-VPSGuard-Action: 1`（严禁读令牌，无 `ui_users` 时亦拒绝） | 更新自动处置策略（`auto_archive_scan_noise`、`auto_archive_verified_deploy`、`auto_archive_banned` 及可选 P0 开关 `auto_archive_verified_deploy_p0`、`auto_resolve_banned_p0`），`fsync` 目录落盘、记入永久 `security` 审计 `TRIAGE_POLICY_UPDATED` 并用同一策略快照回扫待处理告警返回 `{policy,auto_closed}` |
 | GET `/api/v1/settings/notifications` | Cookie 会话或读令牌 Bearer | 返回脱敏后的动态通知渠道列表、本地白名单前缀与冷却时长（绝不回显密钥/Token 明文） |
 | POST `/api/v1/settings/notifications` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增通知渠道（飞书机器人/飞书自建应用 `feishu:app` 均发送 Card JSON 2.0 语义色结构化卡片，按严重级别优先展示并剥离请求路径中的查询参数与凭据段，配置 `hub.public_url` 后在 Hub/探针/`test-notify` 均渲染看台按钮，自定义机器人关键词校验需匹配 `VPSGuard` 等卡片词；钉钉/企微/短信/Telegram/Slack/Webhook），持久化到 `StateDir/notifications.json`（0600），记入安全审计 |
 | PUT `/api/v1/settings/notifications/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 更新通知渠道；留空敏感字段（URL/密钥/Token/已脱敏请求头）自动沿用原值，记入安全审计 |
@@ -98,9 +100,21 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 默认安全日志策略为只读 `keep_security_forever: true`；后台 PUT 不能变更 `security_days`、`security_rotate_mb`、`security_max_total_mb` 或关闭永久保护。超过单文件阈值后先原子改名暂存，再无损 gzip 压缩到 `archives/*.jsonl.gz`，确认归档落盘后才删除暂存文件。归档不会被普通清理删除。所有安全文件及归档计入总量上限；达到上限后保留既有记录并拒绝新安全日志写入，不会为了腾空间删旧文件。普通审计支持按 `normal_days` 与 `normal_max_mb` 清理，`cleanup_interval` 有效范围为 5 分钟至 168 小时。安全日志防护说明在看板始终可见。
 
-### Hub 统一通知代发与安全护栏
+### Hub 统一通知代发与自动处置护栏
 
-`hub.auto_archive_scan_noise` 默认为 `true`，仅对新收到的非 P0 告警生效。`SCAN_404` 无证据或 HTTP 状态码为 `400`、`403`、`404`、`405`、`444` 时可归档；`SENSITIVE_PROBE`仅在证据明确为上述状态码时可归档（`499` 不视为拦截）。仅在归档成功写入后跳过 Hub 通知和自动 AI研判；写入失败或已有处置状态时按原设置分发。归档状态沿用 v0.5.0 可读的 `resolved` / `false_positive`，由 `system` 写入备注，保留事件证据和 GeoIP 流程；管理员可改备注、重新打开或转入调查。所有 P0、缺少拦截证据的 `SENSITIVE_PROBE` 和 SSH/后台暴力尝试均不归档，继续按原设置分发。AI 可以研判但不能自动关闭这些告警；探针将未明确拦截的敏感路径探测与已拦截的探测分开去重和冷却。设为 `false` 可关闭自动归档，不回退既有归档状态。
+v0.6.0 将探针宿主真相与 Hub 确定性自动处置引擎联动，零外部依赖、零 LLM Token 消耗即可自动消噪（策略持久化于 `StateDir/triage_policy.json`，0600，可通过 `/api/v1/settings/triage` 与看板「日志清理策略」页签实时切换，更新后立即回扫待处理队列）：
+
+- **探针侧宿主真相取证（由各节点 `node_tokens` 鉴权声明）**：
+  - `ScanWeb`（`WEBSHELL_DROP`）在全文件（≤2 MiB）SHA-256 摘要与文件大小均未变时跳过纯 mtime 重复上报（超大文件不做部分摘要去重，防止 64 KiB 后部篡改漏报）；并执行 fail-closed 的 `git-clean` 发版验真（校验脚本文件本身、仓库到文件整条目录链、`.git`、`.git/HEAD`、符号引用目标 ref/`packed-refs`、`.git/objects`、`.git/refs`、`.git/config` 均非符号链接、非世界/组可写、非未知 UID 与非 Web 进程属主，剥离外部 `GIT_*` 环境、单次解析 40 位 `HEAD` SHA 后流式有界读取 `ls-tree` ≤4 MiB / 全扫描 ≤10 万条目，并在 git 验真前后双重校验文件 inode 防目录替换 TOCTOU），在 `evidence` 中附带 `deploy_verified`、`file_owner`、`git_commit`。
+  - `Network` 使用独立于主阈值计数（2048 槽位）的 `Probes` 表（独立上限 512）追踪同 IP 窗口内不同敏感探测/RCE 路径：窗口内任一异尺寸/异状态 `2xx/3xx` 响应立即锁存 `Mixed=true`（整窗不可被后续样本冲掉），仅在无混合尺寸且 ≥3 个未过期不同路径返回完全一致的非零 `2xx/3xx` `(status, bytes)` 时标记 `evidence.uniform_fallback=true`。
+  - `model.IsBlockedHTTPStatus` 扩展覆盖 `400`、`403`、`404`、`405`、`410`、`429`、`444`、`451`（`499` 仍不视为拦截）。
+- **Hub 确定性自动处置规则（默认策略与安全底线）**：
+  - `auto_archive_scan_noise`（默认 `true`）：非 P0 `SCAN_404`（无证据或拦阻状态码）与非 P0 `SENSITIVE_PROBE`（拦阻状态码或 `uniform_fallback=true`）自动归档 `resolved / false_positive`，跳过通知与自动 AI。
+  - `auto_archive_verified_deploy`（默认 `true`）：`P2 WEBSHELL_DROP` 且 `deploy_verified=true`（非 Web 属主 + git HEAD 一致）自动归档 `resolved / normal_deploy`，跳过通知与自动 AI；未入库/改脏/Web 属主脚本绝不豁免。
+  - `auto_archive_banned`（默认 `true`）：`P2 MANUAL_BAN` 及探针已真实执行防火墙封禁（严格核对 `ban.ip == target_ip`、`ban.rule == rule`、`!dry_run`、`backend != noop` 且未过期）的 `SSH_BRUTE`/`ADMIN_BRUTE`/`SCAN_404` 自动归档 `resolved / blocked_ip`；绝不因事后封禁关闭未拦截的 `SENSITIVE_PROBE`。
+  - `auto_archive_verified_deploy_p0`（**默认 `false`，可选开关**）：关闭时保留 P0 待处理并展示「已验 git 干净发版」徽标及传入 AI 研判；管理员密码登录显式开启后，**仅在对应事件已确认落盘 `security_events.jsonl` 且 `AUTO_TRIAGE_P0_CLOSED` 完整事件 ID 安全审计先写入成功的前提下**，才自动标为 `resolved / normal_deploy`（无 IP 的多条脚本事件在安全日志去重键中纳入事件 ID，绝不互吞）。
+  - `auto_resolve_banned_p0`（**默认 `false`，可选开关**）：开启后，对探针已真实实封的 `P0 SQLI`/`RCE`，入库时保持待处理并正常入队推送飞书/短信，**仅当至少 1 条匹配 P0 通知渠道真实投递成功，且永久取证与完整 `AUTO_TRIAGE_P0_CLOSED` 审计均确认落盘后**，才自动标为 `resolved / blocked_ip`；队列满、发送失败或未配置 P0 渠道时保持待处理。
+- 仅在 `alert_states.json` 持久化成功后才跳过对应通知或自动 AI；写入失败、并发策略代数变更或已有处置状态时按 fail-closed 保留原流程。所有新证据字段均以节点声明口径注入 AI 研判提示词与飞书 Card JSON 2.0 元信息栏。
 
 Hub 收到节点上报事件与离线事件后，通过有界异步队列统一按渠道勾选的严重级别（`P0`/`P1`/`P2`，短信默认 `P0`，其余默认 `P0`+`P1`）分流代发，内置 5 分钟「渠道+节点+规则+目标 IP」冷却去重与单渠道每小时发送上限熔断（短信默认 20/h，其余默认 60/h）。对于不含危险函数的普通脚本变动（`WEBSHELL_DROP` 非 `P0`），探针与 Hub 均按 `P2` 归档展示（兼容旧版探针上报的 `P1 WEBSHELL_DROP` 亦自动降级为 `P2`），仅含危险函数的疑似木马（`P0`）触发高危告警与永久安全留痕，避免正常发版刷屏。动态渠道持久化于 `StateDir/notifications.json`（0600，跨进程 `notifications` 锁），若文件不存在则回退读取只读配置中的 `notifications`。安全护栏：默认仅允许公网 `https://` 目标并在拨号阶段复验解析 IP（严格按 IANA 排除回环、私网、CGNAT、广播/组播、保留与 `169.254.0.0/16` 云元数据 SSRF），仅当只读配置 `hub.allow_local_notify_urls` 显式放行字面回环或私网 IP 前缀时才允许对应本地目标（如本地短信中转服务）；启用管理员密码登录后，通知渠道增删改测仅允许密码会话操作（拒绝携带 `Authorization` 读令牌）且所有变更记入永久 `security` 审计日志。
 

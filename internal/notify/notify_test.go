@@ -289,7 +289,7 @@ func TestFeishuCardSchemaSemanticsAndAppDelivery(t *testing.T) {
 	at := time.Unix(1800000000, 0).UTC()
 
 	// 1. Header semantic color mapping
-	p0Card := buildFeishuCard([]model.Event{{Severity: model.P0, Rule: "SQLI", NodeID: "node-1", TargetIP: "198.51.100.1", Message: "bad `sql` *drop*", Evidence: &model.EventEvidence{Method: "POST", Status: 200, Path: "/manage/report/goods"}}}, at, "https://hub.example.com")
+	p0Card := buildFeishuCard([]model.Event{{Severity: model.P0, Rule: "SQLI", NodeID: "node-1", TargetIP: "198.51.100.1", Message: "bad `sql` *drop*", Evidence: &model.EventEvidence{Method: "POST", Status: 200, Path: "/manage/report/goods", UniformFallback: true}}}, at, "https://hub.example.com")
 	if p0Card["schema"] != "2.0" {
 		t.Fatalf("expected schema 2.0, got %#v", p0Card["schema"])
 	}
@@ -304,8 +304,14 @@ func TestFeishuCardSchemaSemanticsAndAppDelivery(t *testing.T) {
 		t.Fatalf("expected 5 elements ending with column_set button, got %d (%#v)", len(elems), elems)
 	}
 	eventMD := elems[2]["content"].(string)
-	if strings.Contains(eventMD, "`sql`") || !strings.Contains(eventMD, "SQL 注入") || !strings.Contains(eventMD, "/manage/report/goods") {
+	if strings.Contains(eventMD, "`sql`") || !strings.Contains(eventMD, "SQL 注入") || !strings.Contains(eventMD, "/manage/report/goods") || !strings.Contains(eventMD, "统一回退响应") {
 		t.Fatalf("unexpected event markdown: %q", eventMD)
+	}
+
+	depCard := buildFeishuCard([]model.Event{{Severity: model.P0, Rule: "WEBSHELL_DROP", NodeID: "node-3", Message: "changed", Evidence: &model.EventEvidence{Path: "app/pay.php", FileOwner: "root", DeployVerified: true, GitCommit: "40395d26"}}}, at, "")
+	depMD := depCard["body"].(map[string]any)["elements"].([]map[string]any)[2]["content"].(string)
+	if !strings.Contains(depMD, "已验 git 干净 (40395d26 · root)") {
+		t.Fatalf("expected verified git deploy metadata in card: %q", depMD)
 	}
 
 	p1Card := buildFeishuCard([]model.Event{{Severity: model.P1, Rule: "ADMIN_BRUTE", NodeID: "node-2"}}, at, "http://insecure.example.com")

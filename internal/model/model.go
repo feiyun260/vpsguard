@@ -3,7 +3,7 @@ package model
 import "time"
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.5.3"
+const Version = "0.6.0"
 
 type LogLevel string
 
@@ -23,7 +23,7 @@ const (
 // IsBlockedHTTPStatus reports whether an HTTP status counts as blocked scan evidence.
 func IsBlockedHTTPStatus(status int) bool {
 	switch status {
-	case 400, 403, 404, 405, 444:
+	case 400, 403, 404, 405, 410, 429, 444, 451:
 		return true
 	default:
 		return false
@@ -31,11 +31,15 @@ func IsBlockedHTTPStatus(status int) bool {
 }
 
 type EventEvidence struct {
-	Method string `json:"method,omitempty"`
-	Path   string `json:"path,omitempty"`
-	Status int    `json:"status,omitempty"`
-	Bytes  int    `json:"bytes,omitempty"`
-	Action string `json:"action,omitempty"` // "banned" | "dry_run" | "protected" | "alert_only"
+	Method          string `json:"method,omitempty"`
+	Path            string `json:"path,omitempty"`
+	Status          int    `json:"status,omitempty"`
+	Bytes           int    `json:"bytes,omitempty"`
+	Action          string `json:"action,omitempty"`           // "banned" | "dry_run" | "protected" | "alert_only"
+	DeployVerified  bool   `json:"deploy_verified,omitempty"`  // file is git-tracked, HEAD-clean, and non-web-owned
+	FileOwner       string `json:"file_owner,omitempty"`       // OS owner username or numeric UID
+	GitCommit       string `json:"git_commit,omitempty"`       // short HEAD commit hash when DeployVerified
+	UniformFallback bool   `json:"uniform_fallback,omitempty"` // >=3 distinct probed paths returned identical 2xx/3xx (status, bytes)
 }
 
 type Event struct {

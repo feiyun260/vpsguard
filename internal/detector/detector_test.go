@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -317,5 +318,249 @@ func TestReadLogDrainsMatchingRotatedTailWithinBudget(t *testing.T) {
 	write(t, path+".1", "wrong history\n")
 	if _, _, err := ReadLog(path, previous, 100, false, collect); err != nil || !reflect.DeepEqual(lines, []string{"new-entry"}) {
 		t.Fatalf("unrelated rotated file was consumed: %v %v", lines, err)
+	}
+}
+
+func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+	webRoot := t.TempDir()
+	repo := filepath.Join(webRoot, "site-mono")
+	if err := os.MkdirAll(filepath.Join(repo, "app"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitBin, append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "deploy-test")
+	normalFile := filepath.Join(repo, "app", "normal.php")
+	dangerFile := filepath.Join(repo, "app", "pay.php")
+	write(t, normalFile, "<?php echo 'ok';\n")
+	write(t, dangerFile, "<?php $x = base64_decode($in);\n")
+	runGit("add", "app/normal.php", "app/pay.php")
+	runGit("commit", "-m", "initial deploy")
+
+	now := time.Now().Add(time.Second)
+	marks := make(map[string]FileMark)
+	var events []model.Event
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now, marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 initial deploy events, got %d (%+v)", len(events), events)
+	}
+	for _, ev := range events {
+		if ev.Evidence == nil || !ev.Evidence.DeployVerified || ev.Evidence.GitCommit == "" || ev.Evidence.FileOwner == "" {
+			t.Fatalf("expected git-clean verified deploy evidence, got %+v", ev)
+		}
+	}
+
+	// Touch mtime without changing content/size -> content-hash dedup must emit 0 events.
+	touchAt := now.Add(2 * time.Second)
+	if err := os.Chtimes(normalFile, touchAt, touchAt); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, touchAt.Add(time.Second), marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("mtime-only touch emitted duplicate events: %+v", events)
+	}
+
+	// Modify tracked file in working tree + drop untracked webshell -> BOTH must have DeployVerified == false.
+	write(t, normalFile, "<?php echo 'tampered';\n")
+	untracked := filepath.Join(repo, "app", "shell.php")
+	write(t, untracked, "<?php eval($_POST['x']);\n")
+	now2 := touchAt.Add(3 * time.Second)
+	if err := os.Chtimes(normalFile, now2, now2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(untracked, now2, now2); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now2.Add(time.Second), marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 tampered/untracked events, got %d (%+v)", len(events), events)
+	}
+	for _, ev := range events {
+		if ev.Evidence == nil || ev.Evidence.DeployVerified || ev.Evidence.GitCommit != "" {
+			t.Fatalf("tampered or untracked file must fail closed (DeployVerified=false): %+v", ev)
+		}
+	}
+
+	// Tail change past 64 KiB with IDENTICAL file size MUST NOT be skipped by content-hash dedup.
+	bigFile := filepath.Join(repo, "app", "big.php")
+	pad := strings.Repeat("a", 70*1024)
+	write(t, bigFile, "<?php // "+pad+"X\n")
+	tBig1 := now2.Add(3 * time.Second)
+	if err := os.Chtimes(bigFile, tBig1, tBig1); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, tBig1.Add(time.Second), marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event for initial big.php, got %d", len(events))
+	}
+	write(t, bigFile, "<?php // "+pad+"Y\n") // exact same length, changed only past 64 KiB
+	tBig2 := tBig1.Add(2 * time.Second)
+	if err := os.Chtimes(bigFile, tBig2, tBig2); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, tBig2.Add(time.Second), marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("tail modification past 64 KiB with identical size was swallowed: got %d events", len(events))
+	}
+
+	// Group-writable script file must fail closed (DeployVerified == false).
+	if err := os.Chmod(dangerFile, 0664); err != nil {
+		t.Fatal(err)
+	}
+	tPerm := tBig2.Add(2 * time.Second)
+	if err := os.Chtimes(dangerFile, tPerm, tPerm); err != nil {
+		t.Fatal(err)
+	}
+	marksPerm := make(map[string]FileMark)
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, tPerm.Add(time.Second), marksPerm, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if strings.Contains(ev.Message, "pay.php") && ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("group-writable script must fail closed: %+v", ev)
+		}
+	}
+	if err := os.Chmod(dangerFile, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// .git/objects/info/alternates or symlinked objects subdirectory must fail closed.
+	altPath := filepath.Join(repo, ".git", "objects", "info", "alternates")
+	write(t, altPath, "/tmp/untrusted-objects\n")
+	marksAlt := make(map[string]FileMark)
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, tPerm.Add(time.Second), marksAlt, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf(".git/objects/info/alternates must fail closed: %+v", ev)
+		}
+	}
+	if err := os.Remove(altPath); err != nil {
+		t.Fatal(err)
+	}
+	symObj := filepath.Join(repo, ".git", "objects", "ff")
+	if err := os.Symlink(t.TempDir(), symObj); err != nil {
+		t.Fatal(err)
+	}
+	marksSym := make(map[string]FileMark)
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, tPerm.Add(time.Second), marksSym, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("symlink inside .git/objects must fail closed: %+v", ev)
+		}
+	}
+	if err := os.Remove(symObj); err != nil {
+		t.Fatal(err)
+	}
+
+	// World-writable .git directory must fail closed even for clean tracked files.
+	if err := os.Chmod(filepath.Join(repo, ".git"), 0777); err != nil {
+		t.Fatal(err)
+	}
+	marks2 := make(map[string]FileMark)
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, tPerm.Add(2*time.Second), marks2, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("world-writable .git must fail closed: %+v", ev)
+		}
+	}
+}
+
+func TestUniformFallbackFingerprinting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cfg := config.Defaults()
+	cfg.SensitiveThreshold = 4
+	net := Network{Config: cfg, Counters: make(map[string]Counter)}
+
+	// 4 distinct .env.* probes all returning identical HTTP 200 + 96B -> UniformFallback=true.
+	var fired []model.Event
+	for i, p := range []string{"/.env", "/.env.development", "/.env.staging", "/.env.bak"} {
+		line := fmt.Sprintf(`198.51.100.55 - - [%s] "GET %s HTTP/1.1" 200 96`, now.Add(time.Duration(i)*time.Second).Format("02/Jan/2006:15:04:05 -0700"), p)
+		fired = append(fired, net.Web(line, now.Add(time.Duration(i)*time.Second))...)
+	}
+	if len(fired) != 1 || fired[0].Rule != SensitiveProbe || fired[0].Evidence == nil || !fired[0].Evidence.UniformFallback {
+		t.Fatalf("expected SENSITIVE_PROBE with UniformFallback=true, got %+v", fired)
+	}
+
+	// Mixed 200 byte sizes (one real 512B .env followed by 12 distinct 96B stubs) ->
+	// latched Mixed=true must NEVER be evicted even past the 8-path sample cap.
+	net2 := Network{Config: cfg, Counters: make(map[string]Counter)}
+	fired = nil
+	line0 := fmt.Sprintf(`198.51.100.56 - - [%s] "GET /.env HTTP/1.1" 200 512`, now.Format("02/Jan/2006:15:04:05 -0700"))
+	fired = append(fired, net2.Web(line0, now)...)
+	for i := 1; i <= 12; i++ {
+		p := fmt.Sprintf("/.env.stub%d", i)
+		line := fmt.Sprintf(`198.51.100.56 - - [%s] "GET %s HTTP/1.1" 200 96`, now.Add(time.Duration(i)*time.Second).Format("02/Jan/2006:15:04:05 -0700"), p)
+		fired = append(fired, net2.Web(line, now.Add(time.Duration(i)*time.Second))...)
+	}
+	if len(fired) == 0 {
+		t.Fatalf("expected SENSITIVE_PROBE events")
+	}
+	for _, ev := range fired {
+		if ev.Evidence != nil && ev.Evidence.UniformFallback {
+			t.Fatalf("mixed 200 response sizes must remain latched FALSE across all %d probes: %+v", len(fired), ev)
+		}
+	}
+
+	// Probe tracking must stay in its own map and NEVER consume main threshold Counter slots.
+	for k := range net2.Counters {
+		if strings.HasPrefix(k, "PROBE|") {
+			t.Fatalf("probe track leaked into main threshold Counters map: %s", k)
+		}
+	}
+
+	// 3 distinct RCE probe URLs returning identical static homepage 200 7103B -> 3rd sets UniformFallback=true.
+	rceTargets := []string{
+		"/?s=..%2F%5Cthink%5Capp/invokefunction&function=call_user_func_array&vars%5B0%5D=md5",
+		"/?s=%2Findex%2F%5Cthink%5CContainer/invokefunction&function=call_user_func_array&vars%5B0%5D=md5",
+		"/?s=%2FHome%2F%5Cthink%5Capp/invokefunction&function=call_user_func_array&vars%5B0%5D=md5",
+	}
+	var rceEvs []model.Event
+	for i, target := range rceTargets {
+		line := fmt.Sprintf(`198.51.100.57 - - [%s] "GET %s HTTP/1.1" 200 7103`, now.Add(time.Duration(i)*time.Second).Format("02/Jan/2006:15:04:05 -0700"), target)
+		rceEvs = append(rceEvs, net2.Web(line, now.Add(time.Duration(i)*time.Second))...)
+	}
+	if len(rceEvs) != 3 || rceEvs[0].Evidence.UniformFallback || rceEvs[1].Evidence.UniformFallback || !rceEvs[2].Evidence.UniformFallback {
+		t.Fatalf("expected 3rd distinct static-page RCE probe to set UniformFallback=true, got %+v", rceEvs)
 	}
 }

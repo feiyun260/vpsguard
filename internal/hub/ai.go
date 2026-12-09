@@ -1043,7 +1043,7 @@ func canAutoDismissLowRisk(ev model.Event, tr AITriage) (AlertStatus, string, bo
 	case "SSH_BRUTE", "ADMIN_BRUTE":
 		return "", "", false
 	case "SENSITIVE_PROBE":
-		if !hasBlockedHTTPEvidence(ev) {
+		if !hasBlockedHTTPEvidence(ev) && !hasUniformFallbackEvidence(ev) {
 			return "", "", false
 		}
 	}
@@ -1516,7 +1516,7 @@ func buildTriagePrompts(ev model.Event, nodeAlias, lang string, ipGeo *IPGeo) (s
 		"Domain context: P1 alerts like SCAN_404 (403/404 scans), SENSITIVE_PROBE (probing .env/admin files), SSH_BRUTE, and ADMIN_BRUTE are routine automated bots hitting every public server daily — unless there is evidence of breach, classify them as verdict=\"routine_noise\", confidence=\"high\", suggested_status=\"resolved\", suggested_resolution=\"verified_safe\". " +
 		"P2 ordinary script changes during updates are usually verdict=\"likely_false_positive\" or \"routine_noise\". " +
 		"P0 alerts (SQLI, RCE, WEBSHELL_DROP with dangerous functions, SSH_UNKNOWN_KEY, SSH_PASSWORD_LOGIN, SSH_KEY_ADDED, BAN_FUSE) are high risk and MUST always use suggested_status=\"investigating\" with verdict=\"true_positive\" or \"suspicious\". " +
-		"Evidence guidance: if `evidence` is present, use `evidence.status` (HTTP status code), `evidence.bytes`, `evidence.path`, and `evidence.action` (banned/dry_run/protected) to give a much sharper judgment: HTTP 400/403/404 means the web server blocked it at the door (not breached); HTTP 200 on SQLI/RCE needs checking whether data leaked; if action is \"dry_run\", note that the node only alerted without real firewall blocking. " +
+		"Evidence guidance: if `evidence` is present, treat its fields as agent-attested context: HTTP 400/403/404/405/410/429/444/451 means the web server blocked it at the door (not breached); `uniform_fallback=true` means the agent observed identical HTTP status and non-zero byte length across >=3 distinct probed paths (likely a static/stub fallback, though response body content is not inspected); `deploy_verified=true` with a non-web `file_owner` (like root) means the agent reported the script matched the host git HEAD blob (helpful signal for normal deploy, not an independent remote check — for P0 WEBSHELL_DROP keep suggested_status=\"investigating\" and suggested_resolution=\"normal_deploy\"); HTTP 200 on SQLI/RCE without `uniform_fallback` needs checking whether data leaked; if action is \"dry_run\", note that the node only alerted without real firewall blocking. " +
 		"Return STRICT valid JSON only (no markdown outside JSON): " +
 		`{"verdict":"true_positive|routine_noise|likely_false_positive|suspicious|needs_review","confidence":"high|medium|low","summary":"1-2 very short plain sentences (under 55 Chinese chars / 24 English words): what happened + whether it got blocked or is dangerous","suggested_resolution":"blocked_ip|verified_safe|normal_deploy|false_positive|other","suggested_status":"investigating|resolved|ignored","steps":["1 short plain action (or say no action needed)"]}. ` +
 		"Provide 1 to 2 super concise steps. " + langInstr

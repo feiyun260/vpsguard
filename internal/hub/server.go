@@ -58,53 +58,58 @@ type Overview struct {
 }
 
 type Hub struct {
-	cfg            config.Config
-	path           string
-	mu             sync.Mutex
-	state          data
-	authMu         sync.Mutex
-	ipRate         map[string]*rateEntry
-	userRate       map[string]*rateEntry
-	sessionMu      sync.Mutex
-	logMu          sync.Mutex
-	overviewDedup  map[string]time.Time
-	securityDedup  map[string]time.Time
-	policyMu       sync.RWMutex
-	policy         config.RetentionPolicy
-	lastCleanup    time.Time
-	cleanupRemoved int
-	cleanupFreed   int64
-	cleanupReset   chan struct{}
-	notifyMu       sync.Mutex
-	channels       []config.Channel
-	notifySource   string
-	channelState   map[string]*channelRuntime
-	notifyCooldown map[string]time.Time
-	notifyCh       chan []model.Event
-	groupsMu       sync.Mutex
-	groups         []NodeGroup
-	nodeGroups     map[string]string
-	alertMu        sync.Mutex
-	alertStates    map[string]AlertResolution
-	aiMu           sync.Mutex
-	aiCfg          AIConfig
-	aiTriages      map[string]AITriage
-	aiCallTimes    []time.Time
-	aiInFlight     map[string]bool
-	aiLastTest     map[string]time.Time
-	aiLastModels   time.Time
-	aiCh           chan []model.Event
-	cmdMu          sync.Mutex
-	commands       []model.NodeCommand
-	allowMu        sync.Mutex
-	allowlist      []AllowlistEntry
-	allowPrefixes  []netip.Prefix
-	allowVer       string
-	geoMu          sync.Mutex
-	ipGeo          map[string]IPGeo
-	ipGeoQueued    map[string]bool
-	ipGeoCh        chan string
-	ipGeoLookupFn  func(context.Context, string) (IPGeo, error)
+	cfg               config.Config
+	path              string
+	mu                sync.Mutex
+	state             data
+	authMu            sync.Mutex
+	ipRate            map[string]*rateEntry
+	userRate          map[string]*rateEntry
+	sessionMu         sync.Mutex
+	logMu             sync.Mutex
+	overviewDedup     map[string]time.Time
+	securityDedup     map[string]time.Time
+	securityLoggedIDs map[string]bool
+	policyMu          sync.RWMutex
+	policy            config.RetentionPolicy
+	lastCleanup       time.Time
+	cleanupRemoved    int
+	cleanupFreed      int64
+	cleanupReset      chan struct{}
+	notifyMu          sync.Mutex
+	channels          []config.Channel
+	notifySource      string
+	channelState      map[string]*channelRuntime
+	notifyCooldown    map[string]time.Time
+	notifyCh          chan []model.Event
+	groupsMu          sync.Mutex
+	groups            []NodeGroup
+	nodeGroups        map[string]string
+	alertMu           sync.Mutex
+	alertStates       map[string]AlertResolution
+	aiMu              sync.Mutex
+	aiCfg             AIConfig
+	aiTriages         map[string]AITriage
+	aiCallTimes       []time.Time
+	aiInFlight        map[string]bool
+	aiLastTest        map[string]time.Time
+	aiLastModels      time.Time
+	aiCh              chan []model.Event
+	cmdMu             sync.Mutex
+	commands          []model.NodeCommand
+	allowMu           sync.Mutex
+	allowlist         []AllowlistEntry
+	allowPrefixes     []netip.Prefix
+	allowVer          string
+	geoMu             sync.Mutex
+	ipGeo             map[string]IPGeo
+	ipGeoQueued       map[string]bool
+	ipGeoCh           chan string
+	ipGeoLookupFn     func(context.Context, string) (IPGeo, error)
+	triageMu          sync.Mutex
+	triagePolicy      TriagePolicy
+	triageFromDisk    bool
+	triageGen         uint64
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -132,6 +137,8 @@ func Open(cfg config.Config) (*Hub, error) {
 	h.userRate = make(map[string]*rateEntry)
 	h.overviewDedup = make(map[string]time.Time)
 	h.securityDedup = make(map[string]time.Time)
+	h.securityLoggedIDs = make(map[string]bool)
+	h.loadSecurityLoggedIDs()
 	h.policy = defaultRetention()
 	if b, err := os.ReadFile(filepath.Join(cfg.StateDir, "retention.json")); err == nil {
 		if json.Unmarshal(b, &h.policy) != nil || validatePolicy(h.policy) != nil {
@@ -149,6 +156,9 @@ func Open(cfg config.Config) (*Hub, error) {
 		return nil, err
 	}
 	if err := h.loadAlertStates(); err != nil {
+		return nil, err
+	}
+	if err := h.loadTriagePolicy(); err != nil {
 		return nil, err
 	}
 	if err := h.loadAI(); err != nil {
@@ -191,6 +201,8 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/settings/retention", h.protected(h.getRetention))
 	mux.HandleFunc("PUT /api/v1/settings/retention", h.protected(h.putRetention))
 	mux.HandleFunc("POST /api/v1/settings/retention/cleanup", h.protected(h.manualCleanup))
+	mux.HandleFunc("GET /api/v1/settings/triage", h.protected(h.getTriageSettings))
+	mux.HandleFunc("PUT /api/v1/settings/triage", h.passwordAdminWrite(h.putTriageSettings))
 	mux.HandleFunc("GET /api/v1/settings/notifications", h.protected(h.getNotifications))
 	mux.HandleFunc("POST /api/v1/settings/notifications", h.adminWrite(h.createNotification))
 	mux.HandleFunc("PUT /api/v1/settings/notifications/{id}", h.adminWrite(h.updateNotification))
@@ -435,21 +447,30 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			h.enqueueIPGeo(event.TargetIP)
 		}
 	}
-	actionable := persisted
-	if h.cfg.Hub.AutoArchiveScanNoiseEnabled() {
-		archivedIDs := h.autoArchiveNoiseEvents(persisted, time.Now().UTC())
-		if len(archivedIDs) > 0 {
-			actionable = make([]model.Event, 0, len(persisted)-len(archivedIDs))
-			for _, event := range persisted {
-				if !archivedIDs[event.ID] {
-					actionable = append(actionable, event)
-				}
+	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, time.Now().UTC())
+	notifyBatch := persisted
+	if len(suppressNotifyIDs) > 0 {
+		notifyBatch = make([]model.Event, 0, len(persisted))
+		for _, event := range persisted {
+			if !suppressNotifyIDs[event.ID] {
+				notifyBatch = append(notifyBatch, event)
 			}
 		}
 	}
-	if len(actionable) > 0 {
-		h.enqueueNotify(actionable)
-		h.enqueueAutoAI(actionable)
+	aiBatch := persisted
+	if len(archivedIDs) > 0 {
+		aiBatch = make([]model.Event, 0, len(persisted))
+		for _, event := range persisted {
+			if !archivedIDs[event.ID] {
+				aiBatch = append(aiBatch, event)
+			}
+		}
+	}
+	if len(notifyBatch) > 0 {
+		h.enqueueNotify(notifyBatch)
+	}
+	if len(aiBatch) > 0 {
+		h.enqueueAutoAI(aiBatch)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
