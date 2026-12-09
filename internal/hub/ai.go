@@ -30,7 +30,6 @@ import (
 const (
 	maxAIProviders    = 16
 	maxAITriageItems  = 1024
-	aiRequestTimeout  = 30 * time.Second
 	aiModelsTimeout   = 15 * time.Second
 	aiTestGap         = 10 * time.Second
 	aiModelsGap       = 2 * time.Second
@@ -40,6 +39,8 @@ const (
 )
 
 var (
+	aiRequestTimeout     = 30 * time.Second
+	aiAutoRequestTimeout = 90 * time.Second
 	// Keep each synchronous analyze-batch HTTP request safely below common 60s
 	// reverse-proxy timeouts (e.g. nginx proxy_read_timeout 60s).
 	aiBatchSoftBudget  = 35 * time.Second
@@ -1012,7 +1013,7 @@ func (h *Hub) analyzeAlert(w http.ResponseWriter, r *http.Request) {
 	allowAuto := h.aiCfg.AutoResolveLowRisk
 	h.aiMu.Unlock()
 
-	triage, err := h.runAlertTriage(r.Context(), target, nodeAlias, strings.TrimSpace(req.ProviderID), req.Force, allowAuto)
+	triage, err := h.runAlertTriage(r.Context(), target, nodeAlias, strings.TrimSpace(req.ProviderID), req.Force, allowAuto, aiRequestTimeout)
 	if err != nil {
 		code := http.StatusBadGateway
 		msg := sanitizeAudit(err.Error(), 220)
@@ -1324,7 +1325,7 @@ func (h *Hub) analyzeAlertsBatch(w http.ResponseWriter, r *http.Request) {
 		go func(ev model.Event) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			tr, err := h.runAlertTriage(batchCtx, ev, aliases[ev.NodeID], "", req.Force, autoResolve)
+			tr, err := h.runAlertTriage(batchCtx, ev, aliases[ev.NodeID], "", req.Force, autoResolve, aiRequestTimeout)
 			resMu.Lock()
 			defer resMu.Unlock()
 			if err != nil {
@@ -1395,7 +1396,7 @@ var (
 	errAIInFlight      = errors.New("AI analysis already in progress for this alert")
 )
 
-func (h *Hub) runAlertTriage(ctx context.Context, ev model.Event, nodeAlias, providerID string, force, allowAutoDismiss bool) (AITriage, error) {
+func (h *Hub) runAlertTriage(ctx context.Context, ev model.Event, nodeAlias, providerID string, force, allowAutoDismiss bool, timeout time.Duration) (AITriage, error) {
 	h.aiMu.Lock()
 	if !force {
 		if existing, ok := h.aiTriages[ev.ID]; ok {
@@ -1429,7 +1430,7 @@ func (h *Hub) runAlertTriage(ctx context.Context, ev model.Event, nodeAlias, pro
 		h.aiMu.Unlock()
 	}()
 
-	callCtx, cancel := context.WithTimeout(ctx, aiRequestTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var ipGeo *IPGeo
 	if ev.TargetIP != "" {
@@ -1740,7 +1741,7 @@ func (h *Hub) invokeAI(ctx context.Context, p AIProvider, sysPrompt, userPrompt 
 		return "", err
 	}
 
-	client, err := notify.SafeHTTPClient(endpoint, h.cfg.Hub.AllowLocalAIURLs, aiRequestTimeout)
+	client, err := notify.SafeHTTPClient(endpoint, h.cfg.Hub.AllowLocalAIURLs, aiAutoRequestTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -1853,7 +1854,7 @@ func (h *Hub) aiWorker(ctx context.Context, logErr func(error)) {
 				h.aiMu.Lock()
 				allowAuto := h.aiCfg.AutoResolveLowRisk
 				h.aiMu.Unlock()
-				if _, err := h.runAlertTriage(ctx, ev, alias, "", false, allowAuto); err != nil {
+				if _, err := h.runAlertTriage(ctx, ev, alias, "", false, allowAuto, aiAutoRequestTimeout); err != nil {
 					if !errors.Is(err, errAIRateLimited) && !errors.Is(err, errAIInFlight) && !errors.Is(err, errAINotConfigured) && logErr != nil {
 						logErr(fmt.Errorf("auto AI triage %s: %w", ev.ID, err))
 					}

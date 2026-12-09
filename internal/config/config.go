@@ -381,9 +381,20 @@ func (ch Channel) Validate() error {
 	}
 	switch ch.Type + ":" + ch.Format {
 	case "webhook:", "webhook:generic", "webhook:dingtalk", "webhook:wecom", "webhook:slack",
-		"sms:", "sms:json", "sms:form", "sms:raw", "telegram:", "feishu:", "feishu:app":
+		"sms:", "sms:json", "sms:form", "sms:raw", "sms:hmac-json", "telegram:", "feishu:", "feishu:app":
 	default:
 		return errors.New("unsupported channel format")
+	}
+	if ch.Type == "sms" && ch.Format == "hmac-json" {
+		if strings.TrimSpace(ch.Secret) == "" || strings.TrimSpace(ch.Body) == "" {
+			return errors.New("hmac-json requires secret and JSON object body")
+		}
+		if strings.Contains(ch.URL, "{{") || strings.Contains(ch.URL, "}}") {
+			return errors.New("hmac-json URL cannot contain placeholders")
+		}
+		if _, err := ParseSMSJSONObject(ch.Body); err != nil {
+			return errors.New("hmac-json body must be a valid JSON object without duplicate keys")
+		}
 	}
 	for name, value := range ch.Headers {
 		if name == "" || strings.ContainsAny(name, " \t\r\n:") || strings.ContainsAny(value, "\r\n") {
@@ -391,6 +402,77 @@ func (ch Channel) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ParseSMSJSONObject parses a template losslessly and rejects duplicate keys at every depth.
+func ParseSMSJSONObject(raw string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	value, err := parseSMSJSONValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, errors.New("expected object")
+	}
+	if _, err = dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing JSON content")
+	}
+	return object, nil
+}
+
+func parseSMSJSONValue(dec *json.Decoder) (any, error) {
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		result := map[string]any{}
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return nil, errors.New("invalid object key")
+			}
+			if _, exists := result[key]; exists {
+				return nil, errors.New("duplicate JSON key")
+			}
+			value, err := parseSMSJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			result[key] = value
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return nil, errors.New("invalid object")
+		}
+		return result, nil
+	case '[':
+		result := []any{}
+		for dec.More() {
+			value, err := parseSMSJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, value)
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return nil, errors.New("invalid array")
+		}
+		return result, nil
+	}
+	return nil, errors.New("invalid JSON value")
 }
 
 func ValidToken(value string) bool {

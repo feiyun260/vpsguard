@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -169,6 +171,113 @@ func TestSMSEmptyBodyUsesDefaultForFormAndRaw(t *testing.T) {
 			channel := config.Channel{Type: "sms", Format: tc.format, URL: server.URL}
 			if err := Send(t.Context(), []config.Channel{channel}, events, time.Now()); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestHMACSMSCanonicalAndDelivery(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	var mu sync.Mutex
+	var received []map[string]any
+	reply := `{"success":false,"huge":1e9999}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dec := json.NewDecoder(r.Body)
+		dec.UseNumber()
+		var p map[string]any
+		if err := dec.Decode(&p); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		received = append(received, p)
+		response := reply
+		mu.Unlock()
+		_, _ = w.Write([]byte(response))
+	}))
+	defer srv.Close()
+	ch := config.Channel{Type: "sms", Format: "hmac-json", URL: srv.URL, Secret: "demo-" + "secret", Body: `{"signature":"stale","timestamp":1,"nonce":"fixed","requestId":"fixed-id","nested":{"b":9007199254740993,"a":"{{node}}","quoted":"{{rule}}"}}`}
+	ev := []model.Event{{NodeID: "<>&中文", Rule: "line\"one\ntwo"}}
+	for range 2 {
+		if err := send(context.Background(), srv.Client(), ch, ev, at); err == nil {
+			t.Fatal("success:false accepted")
+		}
+	}
+	mu.Lock()
+	reply = `{"ok":false,"huge":1e9999}`
+	mu.Unlock()
+	if err := send(context.Background(), srv.Client(), ch, ev, at); err == nil {
+		t.Fatal("ok:false accepted")
+	}
+	mu.Lock()
+	reply = "accepted"
+	mu.Unlock()
+	if err := send(context.Background(), srv.Client(), ch, ev, at); err != nil {
+		t.Fatalf("non-JSON 2xx response: %v", err)
+	}
+	mu.Lock()
+	collected := append([]map[string]any(nil), received...)
+	mu.Unlock()
+	if len(collected) != 4 {
+		t.Fatal("missing requests")
+	}
+	first, second := collected[0], collected[1]
+	if first["nonce"] == second["nonce"] || first["requestId"] == second["requestId"] || first["nonce"] == "fixed" || first["requestId"] == "fixed-id" || first["signature"] == "stale" || first["timestamp"] != json.Number("1800000000") {
+		t.Fatal("dynamic fields not regenerated")
+	}
+	for _, p := range collected {
+		sig := p["signature"].(string)
+		delete(p, "signature")
+		var raw bytes.Buffer
+		encoder := json.NewEncoder(&raw)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(p); err != nil {
+			t.Fatal(err)
+		}
+		canonical := bytes.TrimSuffix(raw.Bytes(), []byte("\n"))
+		mac := hmac.New(sha256.New, []byte("demo-secret"))
+		mac.Write(canonical)
+		if sig != fmt.Sprintf("%x", mac.Sum(nil)) || !bytes.Contains(canonical, []byte(`<>&中文`)) || !bytes.Contains(canonical, []byte(`9007199254740993`)) || !bytes.Contains(canonical, []byte(`line\"one\ntwo`)) {
+			t.Fatalf("incorrect signed payload: %s", canonical)
+		}
+	}
+}
+
+func TestHMACSMSRejectsURLTemplateAndDuplicateJSON(t *testing.T) {
+	ch := config.Channel{Type: "sms", Format: "hmac-json", URL: "https://sms.example.com/{{node}}", Secret: "demo-" + "secret", Body: `{}`}
+	if err := SendChannelSafe(context.Background(), ch, []model.Event{{NodeID: "example"}}, time.Now(), nil); err == nil {
+		t.Fatal("accepted URL template")
+	}
+	ch.URL = "https://sms.example.com/api/v1/messages/send"
+	ch.Body = `{"x":1,"x":2}`
+	if err := send(context.Background(), Client(), ch, []model.Event{{}}, time.Now()); err == nil {
+		t.Fatal("accepted duplicate keys")
+	}
+}
+
+func TestSMSURLUsesRenderedAllowlist(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	ch := config.Channel{Type: "sms", Format: "json", URL: srv.URL + "/{{node}}"}
+	err := SendChannelSafe(context.Background(), ch, []model.Event{{NodeID: "outside"}}, time.Now(), []string{srv.URL + "/node1"})
+	if err == nil || hits.Load() != 0 {
+		t.Fatal("rendered endpoint bypassed allowlist")
+	}
+	ch.URL = srv.URL + "/{{node}}"
+	err = SendChannelSafe(context.Background(), ch, []model.Event{{NodeID: "node1"}}, time.Now(), []string{srv.URL + "/node1"})
+	if err != nil || hits.Load() != 1 {
+		t.Fatalf("valid rendered endpoint: %v", err)
+	}
+}
+
+func TestHMACSMSExactResponseKeys(t *testing.T) {
+	for _, reply := range []string{`{"success":false,"SUCCESS":true}`, `{"ok":false,"OK":true}`} {
+		t.Run(reply, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(reply)) }))
+			defer srv.Close()
+			ch := config.Channel{Type: "sms", Format: "hmac-json", URL: srv.URL, Secret: "demo-" + "secret", Body: `{}`}
+			if err := send(context.Background(), srv.Client(), ch, []model.Event{{}}, time.Now()); err == nil {
+				t.Fatal("explicit rejection accepted")
 			}
 		})
 	}

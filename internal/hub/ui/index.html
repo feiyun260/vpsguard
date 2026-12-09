@@ -226,7 +226,7 @@
           </div>
           <div id="nf-sms-wrap" class="sms-fields" hidden>
             <div class="filters">
-              <label class="field"><span data-t="smsFormat">短信请求格式</span><select id="nf-sms-format"><option value="json">JSON</option><option value="form">Form</option><option value="raw">Plain Text</option></select></label>
+              <label class="field"><span data-t="smsFormat">短信请求格式</span><select id="nf-sms-format"><option value="json">JSON</option><option value="hmac-json" data-t="smsHmacFormat">HMAC-JSON 签名网关 (hmac-json)</option><option value="form">Form</option><option value="raw">Plain Text</option></select></label>
             </div>
             <label class="field"><span data-t="smsBody">请求体模板（可选，支持 {{message}} / {{node}} / {{severity}} / {{rule}}）</span><textarea id="nf-sms-body" rows="2" spellcheck="false" placeholder='{"message":"{{message}}"}'></textarea></label>
             <label class="field"><span data-t="extraHeaders">自定义请求头（可选，每行 Key: Value）</span><textarea id="nf-headers" rows="2" spellcheck="false" placeholder="X-Api-Key: your-key"></textarea></label>

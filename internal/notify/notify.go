@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -323,6 +325,14 @@ func SendChannelSafe(ctx context.Context, ch config.Channel, events []model.Even
 		return nil
 	}
 	targetURL := ch.URL
+	if ch.Type == "sms" {
+		var err error
+		targetURL, err = smsEndpoint(ch, events)
+		if err != nil {
+			return err
+		}
+		ch.URL = targetURL
+	}
 	base := feishuAPIBase
 	if ch.Type == "telegram" {
 		targetURL = "https://api.telegram.org/bot" + ch.Token + "/sendMessage"
@@ -358,7 +368,44 @@ func summary(events []model.Event) string {
 }
 
 func send(ctx context.Context, client *http.Client, ch config.Channel, events []model.Event, at time.Time) error {
+	if ch.Type == "sms" {
+		endpoint, err := smsEndpoint(ch, events)
+		if err != nil {
+			return err
+		}
+		ch.URL = endpoint
+	}
 	return sendWithBase(ctx, client, feishuAPIBase, ch, events, at)
+}
+
+func smsEndpoint(ch config.Channel, events []model.Event) (string, error) {
+	if ch.Format == "hmac-json" {
+		if strings.Contains(ch.URL, "{{") || strings.Contains(ch.URL, "}}") {
+			return "", errors.New("hmac-json URL cannot contain placeholders")
+		}
+		return ch.URL, nil
+	}
+	node, sev, rule, ip := "", "", "", ""
+	if len(events) > 0 {
+		node, sev, rule, ip = events[0].NodeID, string(events[0].Severity), events[0].Rule, events[0].TargetIP
+	}
+	return strings.NewReplacer("{{message}}", url.QueryEscape(strings.Join(strings.Fields(summary(events)), " ")), "{{node}}", url.QueryEscape(node), "{{severity}}", url.QueryEscape(sev), "{{rule}}", url.QueryEscape(rule), "{{ip}}", url.QueryEscape(ip)).Replace(ch.URL), nil
+}
+
+func renderSMSValues(v any, replacer *strings.Replacer) any {
+	switch x := v.(type) {
+	case string:
+		return replacer.Replace(x)
+	case map[string]any:
+		for k, value := range x {
+			x[k] = renderSMSValues(value, replacer)
+		}
+	case []any:
+		for i, value := range x {
+			x[i] = renderSMSValues(value, replacer)
+		}
+	}
+	return v
 }
 
 func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, ch config.Channel, events []model.Event, at time.Time) error {
@@ -386,16 +433,11 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 		payload = map[string]string{"chat_id": ch.ChatID, "text": text}
 	case "sms":
 		compact := strings.Join(strings.Fields(text), " ")
-		node, sev, rule := "", "", ""
+		node, sev, rule, ip := "", "", "", ""
 		if len(events) > 0 {
-			node, sev, rule = events[0].NodeID, string(events[0].Severity), events[0].Rule
+			node, sev, rule, ip = events[0].NodeID, string(events[0].Severity), events[0].Rule, events[0].TargetIP
 		}
-		endpoint = strings.NewReplacer(
-			"{{message}}", url.QueryEscape(compact),
-			"{{node}}", url.QueryEscape(node),
-			"{{severity}}", url.QueryEscape(sev),
-			"{{rule}}", url.QueryEscape(rule),
-		).Replace(endpoint)
+
 		encodeField := func(v string) string {
 			switch ch.Format {
 			case "form":
@@ -414,12 +456,19 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 			contentType = "text/plain; charset=utf-8"
 		}
 		content := encodeField(compact)
-		body = []byte(strings.NewReplacer(
-			"{{message}}", content,
-			"{{node}}", encodeField(node),
-			"{{severity}}", encodeField(sev),
-			"{{rule}}", encodeField(rule),
-		).Replace(ch.Body))
+		if ch.Format == "hmac-json" {
+			object, err := config.ParseSMSJSONObject(ch.Body)
+			if err != nil {
+				return errors.New("invalid hmac-json object template")
+			}
+			renderSMSValues(object, strings.NewReplacer("{{message}}", compact, "{{node}}", node, "{{severity}}", sev, "{{rule}}", rule, "{{ip}}", ip))
+			body, err = signSMSJSON(object, ch.Secret, at)
+			if err != nil {
+				return err
+			}
+		} else {
+			body = []byte(strings.NewReplacer("{{message}}", content, "{{node}}", encodeField(node), "{{severity}}", encodeField(sev), "{{rule}}", encodeField(rule), "{{ip}}", encodeField(ip)).Replace(ch.Body))
+		}
 		if ch.Body == "" {
 			switch ch.Format {
 			case "form":
@@ -464,6 +513,9 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 			return r
 		}, text)))
 	}
+	if ch.Type == "sms" && ch.Format == "hmac-json" {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		// HTTP client errors may include credential-bearing endpoints.
@@ -476,6 +528,16 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 	data, err := io.ReadAll(io.LimitReader(response.Body, 8193))
 	if err != nil {
 		return errors.New("cannot read notification response")
+	}
+	if ch.Type == "sms" && ch.Format == "hmac-json" {
+		if len(data) > 8192 {
+			return errors.New("notification provider response too large")
+		}
+		// Non-JSON 2xx replies retain the legacy HTTP-only acceptance policy.
+		var reply map[string]json.RawMessage
+		if json.Unmarshal(data, &reply) == nil && (bytes.Equal(bytes.TrimSpace(reply["success"]), []byte("false")) || bytes.Equal(bytes.TrimSpace(reply["ok"]), []byte("false"))) {
+			return errors.New("notification provider rejected the message")
+		}
 	}
 	if ch.Type == "telegram" || ch.Type == "feishu" || ch.Format == "dingtalk" || ch.Format == "wecom" {
 		var reply struct {
@@ -501,6 +563,48 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 		}
 	}
 	return nil
+}
+
+func canonicalJSON(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+func signSMSJSON(payload map[string]any, secret string, at time.Time) ([]byte, error) {
+	if strings.TrimSpace(secret) == "" {
+		return nil, errors.New("hmac-json requires a secret")
+	}
+	delete(payload, "signature")
+	payload["timestamp"] = at.Unix()
+	for _, field := range []string{"nonce", "requestId"} {
+
+		size := 16
+		if field == "requestId" {
+			size = 8
+		}
+		random := make([]byte, size)
+		if _, err := rand.Read(random); err != nil {
+			return nil, errors.New("cannot generate hmac-json random value")
+		}
+		value := hex.EncodeToString(random)
+		if field == "requestId" {
+			value = fmt.Sprintf("vg-%d-%s", at.Unix(), value)
+		}
+		payload[field] = value
+	}
+	canonical, err := canonicalJSON(payload)
+	if err != nil {
+		return nil, errors.New("cannot encode hmac-json payload")
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(canonical)
+	payload["signature"] = hex.EncodeToString(mac.Sum(nil))
+	return canonicalJSON(payload)
 }
 
 func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch config.Channel, text string) error {

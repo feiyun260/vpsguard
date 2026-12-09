@@ -139,3 +139,33 @@ func TestValidateIgnoreIPsAndStrictAllow(t *testing.T) {
 		}
 	}
 }
+
+func TestHMACSMSValidation(t *testing.T) {
+	ch := Channel{Type: "sms", Format: "hmac-json", URL: "https://sms.example.com/api/v1/messages/send", Secret: "demo-" + "secret", Body: `{"message":"{{message}}"}`}
+	if err := ch.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"", `null`, `[]`, `{"message":`} {
+		bad := ch
+		bad.Body = body
+		if bad.Validate() == nil {
+			t.Fatalf("accepted body %q", body)
+		}
+	}
+	ch.Secret = ""
+	if ch.Validate() == nil {
+		t.Fatal("accepted missing secret")
+	}
+}
+
+func TestHMACSMSRejectsDuplicateKeysAndURLTemplates(t *testing.T) {
+	ch := Channel{Type: "sms", Format: "hmac-json", URL: "https://sms.example.com/api/v1/messages/send", Secret: "demo-" + "secret", Body: `{"x":{"a":1,"a":2}}`}
+	if ch.Validate() == nil {
+		t.Fatal("accepted duplicate JSON keys")
+	}
+	ch.Body = `{}`
+	ch.URL = "https://sms.example.com/{{node}}"
+	if ch.Validate() == nil {
+		t.Fatal("accepted templated URL")
+	}
+}

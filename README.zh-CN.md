@@ -63,7 +63,7 @@ sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 | --- | --- |
 | `feishu` | `url`，可选签名 `secret` |
 | `webhook` | `url`、可选 `headers`，`format` 可设为 `generic`、`dingtalk`、`wecom`、`slack` |
-| `sms` | `url`、`headers`、`body`，`format` 可设为 `json`、`form`、`raw` |
+| `sms` | `url`、`headers`、`body`、可选签名 `secret`，`format` 可设为 `json`、`form`、`raw`、`hmac-json` |
 | `telegram` | `token`、`chat_id` |
 
 短信通道的 URL 查询参数、请求头值和请求体支持 `{{message}}`。JSON 请求体内放在字符串引号里面，例如 `{"text":"{{message}}"}`。消息发送设有超时且拒绝重定向，发送失败会报错，历史告警仍保留在本地。

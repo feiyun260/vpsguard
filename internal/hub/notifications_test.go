@@ -313,3 +313,61 @@ func TestLegacyP1WebshellDropNormalizedToP2(t *testing.T) {
 		t.Fatalf("expected P0 WEBSHELL_DROP recorded in security_events.jsonl, err=%v content=%s", err, string(secBytes))
 	}
 }
+
+func TestHMACSMSSecretKeptAndMasked(t *testing.T) {
+	original := config.Channel{ID: "sms1", Type: "sms", Format: "hmac-json", URL: "https://sms.example.com/api/v1/messages/send", Secret: "demo-" + "secret", Body: `{"message":"{{message}}"}`, Severities: []string{"P0"}, MaxPerHour: 20}
+	updated := buildChannel(channelPayload{Type: "sms", Format: "hmac-json", Body: original.Body}, &original)
+	if updated.Secret != original.Secret {
+		t.Fatal("secret was not retained")
+	}
+	h, _, _ := makeAdminHub(t, nil)
+	if err := h.validateChannelForHub(updated); err != nil {
+		t.Fatal(err)
+	}
+	h.notifyMu.Lock()
+	h.channels = []config.Channel{updated}
+	views := h.channelViewsLocked(time.Now())
+	h.notifyMu.Unlock()
+	b, err := json.Marshal(views)
+	if err != nil || strings.Contains(string(b), "demo-secret") || !strings.Contains(string(b), `"secret_set":true`) {
+		t.Fatalf("secret view: %s %v", b, err)
+	}
+}
+
+func TestSMSBodyAccessAndSecretClearRoutes(t *testing.T) {
+	h, cookie, cfg := makeAdminHub(t, nil)
+	body := `{"mobile":"YOUR_MOBILE","message":"{{message}}"}`
+	h.notifyMu.Lock()
+	h.channels = []config.Channel{{ID: "sms1", Type: "sms", Format: "hmac-json", URL: "https://sms.example.com/api/v1/messages/send", Secret: "demo-" + "secret", Body: body, Severities: []string{"P0"}, MaxPerHour: 20}}
+	h.notifyMu.Unlock()
+	get := func(admin bool) string {
+		req := httptest.NewRequest("GET", "/api/v1/settings/notifications", nil)
+		if admin {
+			req.AddCookie(cookie)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+		}
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("GET: %d", w.Code)
+		}
+		return w.Body.String()
+	}
+	if result := get(false); strings.Contains(result, "YOUR_MOBILE") || strings.Contains(result, `"body":`) || !strings.Contains(result, `"body_set":true`) {
+		t.Fatalf("read-only response: %s", result)
+	}
+	if result := get(true); !strings.Contains(result, "YOUR_MOBILE") {
+		t.Fatal("admin did not receive template")
+	}
+	for _, payload := range []string{`{"type":"sms","format":"hmac-json","clear_secret":true}`, `{"type":"feishu","clear_secret":true,"secret":"testval"}`} {
+		req := httptest.NewRequest("PUT", "/api/v1/settings/notifications/sms1", strings.NewReader(payload))
+		req.AddCookie(cookie)
+		req.Header.Set("X-VPSGuard-Action", "1")
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("clear request accepted: %d", w.Code)
+		}
+	}
+}

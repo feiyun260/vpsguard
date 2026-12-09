@@ -240,6 +240,10 @@ const copy = {
   optionalSecretPh: ["留空表示不启用或沿用已存密钥", "Leave blank to disable or keep saved secret"],
   clearSecret: ["清除已存密钥", "Clear saved secret"],
   tgToken: ["Bot Token", "Bot Token"], tgChat: ["Chat ID", "Chat ID"],
+  smsHmacFormat: ["HMAC-JSON 签名网关 (hmac-json)", "HMAC-JSON signed gateway (hmac-json)"],
+  smsHmacSecretPh: ["留空沿用已存密钥，输入即轮换", "Leave blank to keep the saved secret; enter a value to rotate it"],
+  smsHmacSecret: ["Secret（签名密钥）", "Secret (signing key)"],
+  smsHmacBody: ["JSON 对象模板（必填，支持 {{message}} / {{node}} / {{severity}} / {{rule}} / {{ip}}）", "JSON object template (required; supports {{message}} / {{node}} / {{severity}} / {{rule}} / {{ip}})"],
   smsFormat: ["短信请求格式", "SMS payload format"],
   smsBody: ["请求体模板（可选，支持 {{message}} / {{node}} / {{severity}} / {{rule}}）", "Body template (optional; supports {{message}} / {{node}} / {{severity}} / {{rule}})"],
   extraHeaders: ["自定义请求头（可选，每行 Key: Value）", "Custom headers (optional, one Key: Value per line)"],
@@ -1462,7 +1466,16 @@ function canWriteNotifications(){return canWriteAdmin();}
 function syncNotifyFormFields(applyDefaults=false){
   const kind=$("nf-kind").value;
   $("nf-url-wrap").hidden=kind==="telegram"||kind==="feishu_app";
-  $("nf-secret-wrap").hidden=kind!=="feishu";
+  const hmac=kind==="sms"&&$("nf-sms-format").value==="hmac-json";
+  $("nf-secret-wrap").hidden=kind!=="feishu"&&!hmac;
+  $("nf-clear-secret-wrap").hidden=kind!=="feishu"||!editingChannelId||!$("nf-clear-secret-wrap").dataset.secretSet;
+  $("nf-secret").dataset.placeholder=hmac?"smsHmacSecretPh":"optionalSecretPh";
+  $("nf-secret").placeholder=t($("nf-secret").dataset.placeholder);
+  const secretLabel=document.querySelector('label[for="nf-secret"]');
+  secretLabel.dataset.t=hmac?"smsHmacSecret":"feishuSecret";secretLabel.textContent=t(secretLabel.dataset.t);
+  const bodyLabel=$("nf-sms-body").previousElementSibling;
+  bodyLabel.dataset.t=hmac?"smsHmacBody":"smsBody";bodyLabel.textContent=t(bodyLabel.dataset.t);
+  $("nf-sms-body").placeholder=hmac?'{"appId":"demo-app","mobile":"YOUR_MOBILE","templateCode":"ALERT_P0","vars":{"node":"{{node}}","rule":"{{rule}}","severity":"{{severity}}","message":"{{message}}"}}':'{"message":"{{message}}"}';
   $("nf-tg-wrap").hidden=kind!=="telegram";
   $("nf-feishu-app-wrap").hidden=kind!=="feishu_app";
   $("nf-sms-wrap").hidden=kind!=="sms";
@@ -1480,7 +1493,7 @@ function resetNotifyForm(){
   $("nf-kind").value="feishu";
   $("nf-name").value="";
   $("nf-url").value="";$("nf-url-hint").hidden=true;
-  $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").hidden=true;
+  $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").hidden=true;$("nf-clear-secret-wrap").dataset.secretSet="";
   $("nf-tg-token").value="";$("nf-tg-chat").value="";
   $("nf-fa-id").value="";$("nf-fa-secret").value="";$("nf-fa-chat").value="";
   $("nf-sms-format").value="json";$("nf-sms-body").value="";$("nf-headers").value="";
@@ -1498,7 +1511,7 @@ function editNotifyChannel(ch){
   $("nf-max").value=ch.max_per_hour||60;
   $("nf-url").value="";
   if(ch.url_masked){$("nf-url-hint").textContent=t("keepSavedUrl",ch.url_masked);$("nf-url-hint").hidden=false;}else{$("nf-url-hint").hidden=true;}
-  $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").hidden=kind!=="feishu"||!ch.secret_set;
+  $("nf-secret").value="";$("nf-clear-secret").checked=false;$("nf-clear-secret-wrap").dataset.secretSet=kind==="feishu"&&ch.secret_set?"1":"";
   $("nf-tg-token").value="";$("nf-tg-chat").value=ch.chat_id||"";
   $("nf-fa-id").value="";$("nf-fa-secret").value="";$("nf-fa-chat").value=ch.chat_id||"";
   $("nf-sms-format").value=ch.format||"json";
@@ -2236,7 +2249,9 @@ $("ai-provider-form").addEventListener("submit",ev=>{ev.preventDefault();saveAIP
 $("ap-submit-only").addEventListener("click",()=>saveAIProvider(false));
 resetAIProviderForm(false);
 
-$("nf-kind").addEventListener("change",()=>syncNotifyFormFields(true));
+function resetNotifySecretForType(){ $("nf-secret").value="";$("nf-clear-secret").checked=false; }
+$("nf-kind").addEventListener("change",()=>{resetNotifySecretForType();syncNotifyFormFields(true);});
+$("nf-sms-format").addEventListener("change",()=>{resetNotifySecretForType();syncNotifyFormFields(false);});
 $("nf-cancel").addEventListener("click",resetNotifyForm);
 $("notify-form").addEventListener("submit",async event=>{
   event.preventDefault();if(writing)return;notice("notify-message");
@@ -2257,7 +2272,7 @@ $("notify-form").addEventListener("submit",async event=>{
   else if(kind==="feishu_app"){if(faId)payload.token=faId;if(faSec)payload.secret=faSec;payload.chat_id=faChat;}
   else{
     if(urlVal)payload.url=urlVal;
-    if(type==="feishu"){const sec=$("nf-secret").value.trim();if(sec)payload.secret=sec;if($("nf-clear-secret").checked)payload.clear_secret=true;}
+    if(type==="feishu"||(type==="sms"&&format==="hmac-json")){const sec=$("nf-secret").value.trim();if(sec)payload.secret=sec;if($("nf-clear-secret").checked)payload.clear_secret=true;}
     if(type==="sms"){
       payload.body=$("nf-sms-body").value;
       const hdrText=$("nf-headers").value.trim();

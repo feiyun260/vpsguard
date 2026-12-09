@@ -1,8 +1,10 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -721,5 +723,88 @@ func TestAIBatchRespectsSoftBudgetAndReturnsPartial(t *testing.T) {
 	}
 	if bOut.Processed != 3 || bOut.AutoHandled != 3 || bOut.Failed != 0 || bOut.RemainingPending != 3 {
 		t.Fatalf("expected first wave of 3 to succeed cleanly and stop before wave 2, got %+v", bOut)
+	}
+}
+
+func TestAutoAITimeoutIsolation(t *testing.T) {
+	if aiRequestTimeout != 30*time.Second || aiAutoRequestTimeout != 90*time.Second || aiBatchSoftBudget != 35*time.Second || aiBatchHardTimeout != 48*time.Second {
+		t.Fatal("AI timeout defaults changed")
+	}
+	oldSync, oldAuto := aiRequestTimeout, aiAutoRequestTimeout
+	aiRequestTimeout, aiAutoRequestTimeout = 80*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { aiRequestTimeout, aiAutoRequestTimeout = oldSync, oldAuto })
+	canceled := make(chan struct{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		delay := 160 * time.Millisecond
+		if strings.Contains(string(b), "SLOW_AUTO") {
+			delay = 600 * time.Millisecond
+		}
+		select {
+		case <-time.After(delay):
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"suspicious\",\"confidence\":\"medium\",\"summary\":\"Review\",\"suggested_resolution\":\"false_positive\",\"suggested_status\":\"ignored\",\"steps\":[]}"}}]}`))
+		case <-r.Context().Done():
+			canceled <- struct{}{}
+		}
+	}))
+	defer srv.Close()
+	h, cookie, _ := makeAdminHub(t, nil)
+	h.cfg.Hub.AllowLocalAIURLs = []string{srv.URL}
+	h.aiCfg = AIConfig{Providers: []AIProvider{{ID: "test", Name: "test", Protocol: "openai", BaseURL: srv.URL, Model: "test", Enabled: true}}, AutoAnalyze: true, AutoSeverities: []string{"P0"}, MaxPerHour: 30}
+	h.state.Events = []model.Event{{ID: "sync-event", Severity: model.P0}}
+	handler := h.Handler()
+	call := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{}`))
+		req.AddCookie(cookie)
+		req.Header.Set("X-VPSGuard-Action", "1")
+		w := httptest.NewRecorder()
+		start := time.Now()
+		handler.ServeHTTP(w, req)
+		if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > 250*time.Millisecond {
+			t.Errorf("unexpected synchronous timeout %s", elapsed)
+		}
+		return w
+	}
+	if w := call("/api/v1/alerts/sync-event/analyze"); w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "deadline exceeded") {
+		t.Fatalf("analyze: %d %s", w.Code, w.Body.String())
+	}
+	if w := call("/api/v1/settings/ai/providers/test/test"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ok":false`) || !strings.Contains(w.Body.String(), "deadline exceeded") {
+		t.Fatalf("test provider: %d %s", w.Code, w.Body.String())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() { defer close(done); h.aiWorker(ctx, func(err error) { errs <- err }) }()
+	defer func() { cancel(); <-done }()
+	h.enqueueAutoAI([]model.Event{{ID: "auto-event", Severity: model.P0}})
+	deadline := time.After(time.Second)
+	for {
+		h.aiMu.Lock()
+		_, ok := h.aiTriages["auto-event"]
+		h.aiMu.Unlock()
+		if ok {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("auto request did not finish")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	h.enqueueAutoAI([]model.Event{{ID: "slow-event", Rule: "SLOW_AUTO", Severity: model.P0}})
+	select {
+	case err := <-errs:
+		if !strings.Contains(err.Error(), "deadline exceeded") {
+			t.Fatalf("auto cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("auto request was not canceled")
+	}
+	for range 3 {
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("server did not observe cancellation")
+		}
 	}
 }

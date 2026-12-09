@@ -63,7 +63,7 @@ Set `notifications` to a list of channels. Keep the configuration file private. 
 | --- | --- |
 | `feishu` | `url`, optional signing `secret` |
 | `webhook` | `url`, optional `headers`, `format` of `generic`, `dingtalk`, `wecom` or `slack` |
-| `sms` | `url`, `headers`, `body`, `format` of `json`, `form` or `raw` |
+| `sms` | `url`, `headers`, `body`, optional signing `secret`, `format` of `json`, `form`, `raw` or `hmac-json` |
 | `telegram` | `token`, `chat_id` |
 
 SMS supports `{{message}}` in URL queries, header values and the body. For JSON templates put the placeholder inside a quoted string, for example `{"text":"{{message}}"}`. HTTP timeouts and redirects are handled locally. Delivery is best effort. Check service logs and use `vpsguard test-notify --config /etc/vpsguard/agent.json` to verify each provider.

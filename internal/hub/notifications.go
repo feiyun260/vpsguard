@@ -48,6 +48,7 @@ type channelView struct {
 	ChatID        string            `json:"chat_id,omitempty"`
 	HeadersMasked map[string]string `json:"headers_masked,omitempty"`
 	Body          string            `json:"body,omitempty"`
+	BodySet       bool              `json:"body_set"`
 	Severities    []string          `json:"severities"`
 	MaxPerHour    int               `json:"max_per_hour"`
 	LastSentAt    *time.Time        `json:"last_sent_at"`
@@ -256,6 +257,7 @@ func (h *Hub) channelViewsLocked(now time.Time) []channelView {
 			ChatID:        ch.ChatID,
 			HeadersMasked: maskHeaders(ch.Headers),
 			Body:          ch.Body,
+			BodySet:       ch.Body != "",
 			Severities:    slices.Clone(sevs),
 			MaxPerHour:    maxH,
 		}
@@ -320,6 +322,23 @@ func (h *Hub) getNotifications(w http.ResponseWriter, r *http.Request) {
 	views := h.channelViewsLocked(time.Now())
 	src := h.notifySource
 	h.notifyMu.Unlock()
+	canEdit := false
+	if len(r.Header.Values("Authorization")) > 0 {
+		if len(h.cfg.Hub.UIUsers) == 0 {
+			got, ok := authorizationDigest(r)
+			canEdit = ok && constantEqualDigest(got, h.readTokenDigest())
+		}
+	} else {
+		_, method, ok := h.session(r)
+		canEdit = ok && (len(h.cfg.Hub.UIUsers) == 0 || method == "password")
+	}
+	if !canEdit {
+		for i := range views {
+			if views[i].Type == "sms" {
+				views[i].Body = ""
+			}
+		}
+	}
 	prefixes := make([]string, 0, len(h.cfg.Hub.AllowLocalNotifyURLs))
 	for _, raw := range h.cfg.Hub.AllowLocalNotifyURLs {
 		prefixes = append(prefixes, maskURL(raw))
@@ -331,6 +350,13 @@ func (h *Hub) getNotifications(w http.ResponseWriter, r *http.Request) {
 		"allow_local_prefixes": prefixes,
 		"cooldown_seconds":     int(notifyCooldown.Seconds()),
 	})
+}
+
+func validateChannelPayload(req channelPayload) error {
+	if req.ClearSecret && (strings.TrimSpace(req.Secret) != "" || (strings.TrimSpace(req.Type) == "sms" && strings.TrimSpace(req.Format) == "hmac-json")) {
+		return errors.New("invalid secret clear request")
+	}
+	return nil
 }
 
 func buildChannel(req channelPayload, existing *config.Channel) config.Channel {
@@ -450,6 +476,10 @@ func (h *Hub) createNotification(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	if err := validateChannelPayload(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	ch := buildChannel(req, nil)
 	id, err := newChannelID()
 	if err != nil {
@@ -488,6 +518,10 @@ func (h *Hub) updateNotification(w http.ResponseWriter, r *http.Request) {
 	}
 	var req channelPayload
 	if !decode(w, r, &req) {
+		return
+	}
+	if err := validateChannelPayload(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	h.notifyMu.Lock()
