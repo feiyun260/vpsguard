@@ -95,8 +95,82 @@ func TestHubAuthorizationAggregationAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Heartbeat recovery must auto-resolve the untouched open NODE_OFFLINE alert without closing other alerts.
+	gotAfter := reopened.snapshot(now)
+	var firstOfflineID string
+	var sawOfflineResolved, sawOriginalOpen bool
+	for _, ev := range gotAfter.Events {
+		if ev.Rule == "NODE_OFFLINE" {
+			if ev.Status != AlertResolved || ev.Resolution != "verified_safe" || ev.UpdatedBy != "system" {
+				t.Fatalf("expected recovered NODE_OFFLINE auto-resolved, got %+v", ev)
+			}
+			firstOfflineID = ev.ID
+			sawOfflineResolved = true
+		}
+		if ev.Rule == "SQLI" && ev.Status == AlertOpen {
+			sawOriginalOpen = true
+		}
+	}
+	if !sawOfflineResolved || !sawOriginalOpen || firstOfflineID == "" {
+		t.Fatalf("unexpected alert states after heartbeat recovery: resolved=%v sqliOpen=%v events=%+v", sawOfflineResolved, sawOriginalOpen, gotAfter.Events)
+	}
+	// If an operator manually reopens firstOfflineID (deleting its state entry) while node-1 is online,
+	// subsequent routine online heartbeats (offline==false) MUST NOT re-close it.
+	reopened.alertMu.Lock()
+	delete(reopened.alertStates, firstOfflineID)
+	if err := reopened.saveAlertStatesLocked(reopened.alertStates); err != nil {
+		reopened.alertMu.Unlock()
+		t.Fatal(err)
+	}
+	reopened.alertMu.Unlock()
+	handler = reopened.Handler()
+	request("POST", "/api/v1/heartbeat", cfg.Hub.WriteToken, hb, 204)
+	for _, ev := range reopened.snapshot(now).Events {
+		if ev.ID == firstOfflineID && ev.Status != AlertOpen {
+			t.Fatalf("routine online heartbeat re-closed manually reopened NODE_OFFLINE alert: %+v", ev)
+		}
+	}
+	// Another node's open NODE_OFFLINE and any synthetic P0 NODE_OFFLINE must NEVER be closed by node-1's recovery.
+	reopened.mu.Lock()
+	reopened.appendEvents([]model.Event{
+		{At: later, Rule: "NODE_OFFLINE", Severity: model.P1, NodeID: "node-2", Message: "other node offline"},
+		{At: later, Rule: "NODE_OFFLINE", Severity: model.P0, NodeID: "node-1", Message: "synthetic p0 offline"},
+	})
+	otherOfflineID := reopened.state.Events[len(reopened.state.Events)-2].ID
+	p0OfflineID := reopened.state.Events[len(reopened.state.Events)-1].ID
+	reopened.mu.Unlock()
+	// If an operator explicitly marks a new NODE_OFFLINE as investigating, subsequent recovery heartbeat must preserve it.
 	if events, err := reopened.offlineEvents(later.Add(time.Minute)); err != nil || len(events) != 1 {
 		t.Fatalf("heartbeat did not clear persisted offline state: %v %v", events, err)
+	}
+	invID := reopened.snapshot(later.Add(time.Minute)).Events[0].ID
+	reopened.alertMu.Lock()
+	if reopened.alertStates == nil {
+		reopened.alertStates = make(map[string]AlertResolution)
+	}
+	reopened.alertStates[invID] = AlertResolution{Status: AlertInvestigating, UpdatedBy: "admin", UpdatedAt: now}
+	if err := reopened.saveAlertStatesLocked(reopened.alertStates); err != nil {
+		reopened.alertMu.Unlock()
+		t.Fatal(err)
+	}
+	reopened.alertMu.Unlock()
+	handler = reopened.Handler()
+	request("POST", "/api/v1/heartbeat", cfg.Hub.WriteToken, hb, 204)
+	for _, ev := range reopened.snapshot(now).Events {
+		if ev.ID == invID && ev.Status != AlertInvestigating {
+			t.Fatalf("heartbeat overwrote operator-investigating NODE_OFFLINE alert: %+v", ev)
+		}
+		if ev.ID == otherOfflineID && ev.Status != AlertOpen {
+			t.Fatalf("node-1 recovery closed node-2 NODE_OFFLINE alert: %+v", ev)
+		}
+		if ev.ID == p0OfflineID && ev.Status != AlertOpen {
+			t.Fatalf("node-1 recovery closed P0 NODE_OFFLINE alert: %+v", ev)
+		}
+		// Even after a second outage+recovery cycle, the operator-reopened firstOfflineID from cycle 1 MUST remain open
+		// (OfflineEventID pins recovery strictly to the current outage's alert ID, immune to clock skew).
+		if ev.ID == firstOfflineID && ev.Status != AlertOpen {
+			t.Fatalf("cycle-2 recovery re-closed cycle-1 reopened NODE_OFFLINE alert: %+v", ev)
+		}
 	}
 }
 

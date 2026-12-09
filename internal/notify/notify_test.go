@@ -542,3 +542,32 @@ func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
 		t.Fatalf("feishu app send failed on large (>12 KiB) echo response: %v", err)
 	}
 }
+
+func TestFeishuCardIncludesTargetGeoAndEscapesMarkdown(t *testing.T) {
+	ev := model.Event{
+		At:        time.Date(2026, 12, 9, 19, 44, 46, 0, time.UTC),
+		Rule:      "SQLI",
+		Severity:  model.P0,
+		NodeID:    "节点A (node-1)",
+		TargetIP:  "203.0.113.9",
+		TargetGeo: "中国香港 · 中国电信 *Corp*",
+		Message:   "SQL injection signature in HTTP request",
+	}
+	card := buildFeishuCard([]model.Event{ev}, ev.At, "")
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, "来源：`203.0.113.9`（中国香港 · 中国电信 \\\\*Corp\\\\*）") {
+		t.Fatalf("expected sanitized target geo in Feishu card, got: %s", s)
+	}
+	// TargetGeo must NOT serialize over JSON wire format (json:"-").
+	evJSON, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(evJSON), "中国电信") {
+		t.Fatalf("TargetGeo must not serialize into wire JSON: %s", string(evJSON))
+	}
+}

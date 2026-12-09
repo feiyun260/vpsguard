@@ -57,6 +57,112 @@ func (g IPGeo) LocationText() string {
 	return strings.Join(parts, " · ")
 }
 
+func (g IPGeo) SummaryText() string {
+	loc := g.LocationText()
+	if g.Private {
+		return loc
+	}
+	isp := strings.TrimSpace(g.ISP)
+	switch {
+	case loc != "" && isp != "":
+		return loc + " · " + isp
+	case loc != "":
+		return loc
+	default:
+		return isp
+	}
+}
+
+func isDocTestIP(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, pfx := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32"} {
+		if netip.MustParsePrefix(pfx).Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveIPGeoForNotify returns a display map (ip -> "地域 · 运营商") for outbound alert cards.
+// Cached and private IPs resolve immediately; up to 4 cache-missing public IPs are resolved
+// synchronously under a bounded 2s total budget so urgent P0 alerts are never stalled by GeoIP.
+func (h *Hub) resolveIPGeoForNotify(ctx context.Context, ips []string) map[string]string {
+	out := make(map[string]string)
+	if len(ips) == 0 {
+		return out
+	}
+	now := time.Now().UTC()
+	var missing []string
+	seen := make(map[string]bool, len(ips))
+
+	h.geoMu.Lock()
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" || seen[ip] || !validIP(ip) {
+			continue
+		}
+		seen[ip] = true
+		if isHubProtectedIP(ip) {
+			out[ip] = (IPGeo{IP: ip, Private: true}).SummaryText()
+			continue
+		}
+		if cached, ok := h.ipGeo[ip]; ok {
+			if cached.Country != "" || cached.ISP != "" {
+				if summary := cached.SummaryText(); summary != "" {
+					out[ip] = summary
+				}
+				continue
+			}
+			if !cached.FailedUntil.IsZero() && now.Before(cached.FailedUntil) {
+				continue
+			}
+		}
+		if h.ipGeoLookupFn == nil && isDocTestIP(ip) {
+			continue
+		}
+		if len(missing) < 4 {
+			missing = append(missing, ip)
+		}
+	}
+	h.geoMu.Unlock()
+
+	if len(missing) == 0 {
+		return out
+	}
+	geoCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for _, ip := range missing {
+		if geoCtx.Err() != nil {
+			break
+		}
+		geo, err := h.resolveIPGeo(geoCtx, ip)
+		lookupNow := time.Now().UTC()
+		h.geoMu.Lock()
+		if err == nil && (geo.Country != "" || geo.ISP != "") {
+			geo.IP = ip
+			geo.UpdatedAt = lookupNow
+			geo.FailedUntil = time.Time{}
+			h.ipGeo[ip] = geo
+			pruneIPGeoLocked(h.ipGeo)
+			if summary := geo.SummaryText(); summary != "" {
+				out[ip] = summary
+			}
+		} else {
+			prev := h.ipGeo[ip]
+			prev.IP = ip
+			prev.FailedUntil = lookupNow.Add(ipGeoFailCooldown)
+			h.ipGeo[ip] = prev
+			pruneIPGeoLocked(h.ipGeo)
+		}
+		h.geoMu.Unlock()
+	}
+	return out
+}
+
 func (h *Hub) loadIPGeo() error {
 	h.geoMu.Lock()
 	defer h.geoMu.Unlock()
@@ -247,6 +353,7 @@ func (h *Hub) ipGeoWorker(ctx context.Context) {
 				prev.IP = ip
 				prev.FailedUntil = now.Add(ipGeoFailCooldown)
 				h.ipGeo[ip] = prev
+				pruneIPGeoLocked(h.ipGeo)
 			}
 			h.geoMu.Unlock()
 

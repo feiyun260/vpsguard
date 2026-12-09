@@ -850,7 +850,11 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 
 		metaParts := make([]string, 0, 3)
 		if ip := feishuCleanInline(ev.TargetIP, 64); ip != "" {
-			metaParts = append(metaParts, fmt.Sprintf("来源：`%s`", ip))
+			if geo := feishuCleanText(ev.TargetGeo, 80); geo != "" {
+				metaParts = append(metaParts, fmt.Sprintf("来源：`%s`（%s）", ip, geo))
+			} else {
+				metaParts = append(metaParts, fmt.Sprintf("来源：`%s`", ip))
+			}
 		}
 		if ev.Evidence != nil {
 			if ev.Evidence.Status > 0 {

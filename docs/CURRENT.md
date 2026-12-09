@@ -1,4 +1,4 @@
-# VPSGuard v0.6.0 现行规格
+# VPSGuard v0.6.1 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -102,10 +102,10 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 ### Hub 统一通知代发与自动处置护栏
 
-v0.6.0 将探针宿主真相与 Hub 确定性自动处置引擎联动，零外部依赖、零 LLM Token 消耗即可自动消噪（策略持久化于 `StateDir/triage_policy.json`，0600，可通过 `/api/v1/settings/triage` 与看板「日志清理策略」页签实时切换，更新后立即回扫待处理队列）：
+v0.6.1 在 v0.6.0 的宿主真相与 Hub 确定性自动处置引擎基础上，补充两项生产运维优化（策略持久化于 `StateDir/triage_policy.json`，0600，可通过 `/api/v1/settings/triage` 与看板「日志清理策略」页签实时切换，更新后立即回扫待处理队列）：
 
 - **探针侧宿主真相取证（由各节点 `node_tokens` 鉴权声明）**：
-  - `ScanWeb`（`WEBSHELL_DROP`）在全文件（≤2 MiB）SHA-256 摘要与文件大小均未变时跳过纯 mtime 重复上报（超大文件不做部分摘要去重，防止 64 KiB 后部篡改漏报）；并执行 fail-closed 的 `git-clean` 发版验真（校验脚本文件本身、仓库到文件整条目录链、`.git`、`.git/HEAD`、符号引用目标 ref/`packed-refs`、`.git/objects`、`.git/refs`、`.git/config` 均非符号链接、非世界/组可写、非未知 UID 与非 Web 进程属主，剥离外部 `GIT_*` 环境、单次解析 40 位 `HEAD` SHA 后流式有界读取 `ls-tree` ≤4 MiB / 全扫描 ≤10 万条目，并在 git 验真前后双重校验文件 inode 防目录替换 TOCTOU），在 `evidence` 中附带 `deploy_verified`、`file_owner`、`git_commit`。
+  - `ScanWeb`（`WEBSHELL_DROP`）在全文件（≤2 MiB）SHA-256 摘要、文件大小与 `(dev, ino)` 均未变时跳过纯 mtime 重复上报（旧版无 `Ino` 且带完整摘要的记录会在首轮自动补齐且不重复告警，超大无摘要文件除外；已追踪文件即使被替换后回拨窗口外 mtime 也会因 inode 变化强制重扫；超大文件不做部分摘要去重）；并执行 fail-closed 的 `git-clean` 发版验真（校验脚本文件本身、`repoRoot`、`.git`、`.git/HEAD`、符号引用目标 ref/`packed-refs`、`.git/objects`、`.git/refs`、`.git/config` 均非符号链接、非世界可写且仅对 `root:root` 允许组可写、非未知 UID 与非 Web 进程属主；对仓库根之下的中间工作树目录兼容宝塔等面板 `www:www 0755` 目录属主，并在 git 验真前后均通过同一 `os.Root` 锚定校验文件 inode 与工作树目录链 `(dev, ino)` 身份非符号链接且非世界可写，且仅在后置路径与目录链校验通过后才按 `(repoRoot, dev, ino)` 缓存仓库快照以收窄竞态窗口，剥离外部 `GIT_*` 环境、单次解析 40 位 `HEAD` SHA 后流式有界读取 `ls-tree` ≤4 MiB / 全扫描 ≤10 万条目），在 `evidence` 中附带 `deploy_verified`、`file_owner`、`git_commit`（证明扫描时读取到的精确字节匹配 `HEAD`，而非内核级原子路径冻结）。
   - `Network` 使用独立于主阈值计数（2048 槽位）的 `Probes` 表（独立上限 512）追踪同 IP 窗口内不同敏感探测/RCE 路径：窗口内任一异尺寸/异状态 `2xx/3xx` 响应立即锁存 `Mixed=true`（整窗不可被后续样本冲掉），仅在无混合尺寸且 ≥3 个未过期不同路径返回完全一致的非零 `2xx/3xx` `(status, bytes)` 时标记 `evidence.uniform_fallback=true`。
   - `model.IsBlockedHTTPStatus` 扩展覆盖 `400`、`403`、`404`、`405`、`410`、`429`、`444`、`451`（`499` 仍不视为拦截）。
 - **Hub 确定性自动处置规则（默认策略与安全底线）**：
@@ -114,7 +114,8 @@ v0.6.0 将探针宿主真相与 Hub 确定性自动处置引擎联动，零外�
   - `auto_archive_banned`（默认 `true`）：`P2 MANUAL_BAN` 及探针已真实执行防火墙封禁（严格核对 `ban.ip == target_ip`、`ban.rule == rule`、`!dry_run`、`backend != noop` 且未过期）的 `SSH_BRUTE`/`ADMIN_BRUTE`/`SCAN_404` 自动归档 `resolved / blocked_ip`；绝不因事后封禁关闭未拦截的 `SENSITIVE_PROBE`。
   - `auto_archive_verified_deploy_p0`（**默认 `false`，可选开关**）：关闭时保留 P0 待处理并展示「已验 git 干净发版」徽标及传入 AI 研判；管理员密码登录显式开启后，**仅在对应事件已确认落盘 `security_events.jsonl` 且 `AUTO_TRIAGE_P0_CLOSED` 完整事件 ID 安全审计先写入成功的前提下**，才自动标为 `resolved / normal_deploy`（无 IP 的多条脚本事件在安全日志去重键中纳入事件 ID，绝不互吞）。
   - `auto_resolve_banned_p0`（**默认 `false`，可选开关**）：开启后，对探针已真实实封的 `P0 SQLI`/`RCE`，入库时保持待处理并正常入队推送飞书/短信，**仅当至少 1 条匹配 P0 通知渠道真实投递成功，且永久取证与完整 `AUTO_TRIAGE_P0_CLOSED` 审计均确认落盘后**，才自动标为 `resolved / blocked_ip`；队列满、发送失败或未配置 P0 渠道时保持待处理。
-- 仅在 `alert_states.json` 持久化成功后才跳过对应通知或自动 AI；写入失败、并发策略代数变更或已有处置状态时按 fail-closed 保留原流程。所有新证据字段均以节点声明口径注入 AI 研判提示词与飞书 Card JSON 2.0 元信息栏。
+  - **节点恢复自动结单 `NODE_OFFLINE`（v0.6.1）**：仅当节点从离线状态转为在线（`offline -> online` 心跳恢复转换）时，Hub 在同一锁一致性边界内自动将该节点历史未处置（仍为 `open` 且未被人工标记 `investigating`）的非 P0 `NODE_OFFLINE` 告警结单为 `resolved / verified_safe`（`updated_by=system`），保留原事件于 Hub 有界事件历史中，且后续常态在线心跳绝不重新关闭操作员手工重开的告警。
+- 仅在 `alert_states.json` 持久化成功后才跳过对应通知或自动 AI；写入失败、并发策略代数变更或已有处置状态时按 fail-closed 保留原流程。所有新证据字段均以节点声明口径注入 AI 研判提示词与飞书 Card JSON 2.0 元信息栏；Hub 为飞书通道设立独立异步队列（`feishuNotifyCh`），确保短信等非飞书通道在同批及跨批场景下均绝不等待 GeoIP；飞书卡片发送前基于 GeoIP 缓存（缺失公网 IP 限时 2 秒内同步补查最多 4 个，超时不阻塞告警）为来源 IP 自动标注「地域 · 运营商」（仅用于展示字段 `TargetGeo`，不接受探针 JSON 伪造，不影响短信简短格式）。
 
 Hub 收到节点上报事件与离线事件后，通过有界异步队列统一按渠道勾选的严重级别（`P0`/`P1`/`P2`，短信默认 `P0`，其余默认 `P0`+`P1`）分流代发，内置 5 分钟「渠道+节点+规则+目标 IP」冷却去重与单渠道每小时发送上限熔断（短信默认 20/h，其余默认 60/h）。对于不含危险函数的普通脚本变动（`WEBSHELL_DROP` 非 `P0`），探针与 Hub 均按 `P2` 归档展示（兼容旧版探针上报的 `P1 WEBSHELL_DROP` 亦自动降级为 `P2`），仅含危险函数的疑似木马（`P0`）触发高危告警与永久安全留痕，避免正常发版刷屏。动态渠道持久化于 `StateDir/notifications.json`（0600，跨进程 `notifications` 锁），若文件不存在则回退读取只读配置中的 `notifications`。安全护栏：默认仅允许公网 `https://` 目标并在拨号阶段复验解析 IP（严格按 IANA 排除回环、私网、CGNAT、广播/组播、保留与 `169.254.0.0/16` 云元数据 SSRF），仅当只读配置 `hub.allow_local_notify_urls` 显式放行字面回环或私网 IP 前缀时才允许对应本地目标（如本地短信中转服务）；启用管理员密码登录后，通知渠道增删改测仅允许密码会话操作（拒绝携带 `Authorization` 读令牌）且所有变更记入永久 `security` 审计日志。
 

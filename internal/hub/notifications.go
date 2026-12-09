@@ -714,8 +714,12 @@ func (h *Hub) testNotification(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
+func isFeishuChannelType(t string) bool {
+	return t == "feishu" || t == "feishu_app"
+}
+
 func (h *Hub) enqueueNotify(events []model.Event) {
-	if len(events) == 0 || h.notifyCh == nil {
+	if len(events) == 0 || (h.notifyCh == nil && h.feishuNotifyCh == nil) {
 		return
 	}
 	cloned := make([]model.Event, len(events))
@@ -727,10 +731,20 @@ func (h *Hub) enqueueNotify(events []model.Event) {
 		cloned[i] = ev
 	}
 	h.mu.Unlock()
-	select {
-	case h.notifyCh <- cloned:
-	default:
-		logError(errors.New("notification queue full; dropping event batch"))
+	if h.notifyCh != nil {
+		select {
+		case h.notifyCh <- cloned:
+		default:
+			logError(errors.New("notification queue full; dropping event batch"))
+		}
+	}
+	if h.feishuNotifyCh != nil {
+		feishuCopy := append([]model.Event(nil), cloned...)
+		select {
+		case h.feishuNotifyCh <- feishuCopy:
+		default:
+			logError(errors.New("feishu notification queue full; dropping event batch"))
+		}
 	}
 }
 
@@ -740,12 +754,35 @@ func (h *Hub) notifyWorker(ctx context.Context, logFn func(error)) {
 		case <-ctx.Done():
 			return
 		case batch := <-h.notifyCh:
-			h.dispatchNotifications(ctx, batch, time.Now().UTC(), logFn)
+			h.dispatchFilteredNotifications(ctx, batch, time.Now().UTC(), logFn, notifyNonFeishuOnly)
 		}
 	}
 }
 
+func (h *Hub) feishuNotifyWorker(ctx context.Context, logFn func(error)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case batch := <-h.feishuNotifyCh:
+			h.dispatchFilteredNotifications(ctx, batch, time.Now().UTC(), logFn, notifyFeishuOnly)
+		}
+	}
+}
+
+type notifyChannelFilter int
+
+const (
+	notifyAllChannels notifyChannelFilter = iota
+	notifyNonFeishuOnly
+	notifyFeishuOnly
+)
+
 func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, now time.Time, logFn func(error)) {
+	h.dispatchFilteredNotifications(ctx, events, now, logFn, notifyAllChannels)
+}
+
+func (h *Hub) dispatchFilteredNotifications(ctx context.Context, events []model.Event, now time.Time, logFn func(error), filter notifyChannelFilter) {
 	if len(events) == 0 {
 		return
 	}
@@ -763,6 +800,12 @@ func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, n
 	var tasks []task
 	for _, ch := range h.channels {
 		if !ch.IsEnabled() {
+			continue
+		}
+		if filter == notifyNonFeishuOnly && isFeishuChannelType(ch.Type) {
+			continue
+		}
+		if filter == notifyFeishuOnly && !isFeishuChannelType(ch.Type) {
 			continue
 		}
 		var matched []model.Event
@@ -806,14 +849,55 @@ func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, n
 	}
 	h.notifyMu.Unlock()
 
+	// Dispatch non-Feishu channels (such as urgent SMS) first so GeoIP lookups never delay them;
+	// resolve GeoIP lazily only when sending the first Feishu channel.
+	orderedTasks := make([]task, 0, len(tasks))
+	var feishuTasks []task
+	for _, t := range tasks {
+		if t.ch.Type == "feishu" || t.ch.Type == "feishu_app" {
+			feishuTasks = append(feishuTasks, t)
+		} else {
+			orderedTasks = append(orderedTasks, t)
+		}
+	}
+	orderedTasks = append(orderedTasks, feishuTasks...)
+
+	var geoByIP map[string]string
+	geoResolved := false
+
 	var deliveredP0 []model.Event
 	deliveredP0Seen := make(map[string]bool)
-	for _, t := range tasks {
+	for _, t := range orderedTasks {
 		if ctx.Err() != nil {
 			return
 		}
+		sendEvents := t.events
+		if t.ch.Type == "feishu" || t.ch.Type == "feishu_app" {
+			if !geoResolved {
+				geoResolved = true
+				var feishuIPs []string
+				for _, ft := range feishuTasks {
+					for _, ev := range ft.events {
+						if ev.TargetIP != "" {
+							feishuIPs = append(feishuIPs, ev.TargetIP)
+						}
+					}
+				}
+				if len(feishuIPs) > 0 {
+					geoByIP = h.resolveIPGeoForNotify(ctx, feishuIPs)
+				}
+			}
+			if len(geoByIP) > 0 {
+				sendEvents = append([]model.Event(nil), t.events...)
+				for i := range sendEvents {
+					if geo := geoByIP[sendEvents[i].TargetIP]; geo != "" {
+						sendEvents[i].TargetGeo = geo
+					}
+				}
+			}
+		}
 		sendCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		err := notify.SendChannelSafeWithDashboard(sendCtx, t.ch, t.events, now, h.cfg.Hub.AllowLocalNotifyURLs, h.cfg.Hub.PublicURL)
+		err := notify.SendChannelSafeWithDashboard(sendCtx, t.ch, sendEvents, now, h.cfg.Hub.AllowLocalNotifyURLs, h.cfg.Hub.PublicURL)
 		cancel()
 		h.notifyMu.Lock()
 		st := h.channelState[t.ch.ID]

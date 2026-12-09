@@ -371,3 +371,114 @@ func TestSMSBodyAccessAndSecretClearRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveIPGeoForNotifyUsesCacheAndSyncLookup(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookups := 0
+	h.ipGeoLookupFn = func(ctx context.Context, ip string) (IPGeo, error) {
+		lookups++
+		return IPGeo{IP: ip, Country: "中国香港", ISP: "中国电信"}, nil
+	}
+	got := h.resolveIPGeoForNotify(context.Background(), []string{"203.0.113.9", "127.0.0.1"})
+	if got["203.0.113.9"] != "中国香港 · 中国电信" {
+		t.Fatalf("expected resolved region+ISP, got %+v", got)
+	}
+	if got["127.0.0.1"] != "内网 / 本机" {
+		t.Fatalf("expected private label, got %+v", got)
+	}
+	if lookups != 1 {
+		t.Fatalf("expected 1 lookup, got %d", lookups)
+	}
+	// Second call must hit in-memory cache with 0 additional upstream lookups.
+	got2 := h.resolveIPGeoForNotify(context.Background(), []string{"203.0.113.9"})
+	if got2["203.0.113.9"] != "中国香港 · 中国电信" || lookups != 1 {
+		t.Fatalf("expected cache hit without new lookup: got=%+v lookups=%d", got2, lookups)
+	}
+}
+
+func TestSMSNotDelayedWhenFeishuGeoIPBlocks(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+
+	smsReceived := make(chan struct{}, 4)
+	feishuReceived := make(chan struct{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sms":
+			smsReceived <- struct{}{}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/feishu":
+			feishuReceived <- struct{}{}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg.Hub.AllowLocalNotifyURLs = []string{srv.URL + "/"}
+
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	geoStarted := make(chan struct{}, 2)
+	releaseGeo := make(chan struct{})
+	h.ipGeoLookupFn = func(ctx context.Context, ip string) (IPGeo, error) {
+		select {
+		case geoStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseGeo:
+			return IPGeo{IP: ip, Country: "中国香港", ISP: "中国电信"}, nil
+		case <-ctx.Done():
+			return IPGeo{}, ctx.Err()
+		}
+	}
+	h.notifyMu.Lock()
+	h.channels = []config.Channel{
+		{ID: "feishu1", Type: "feishu", URL: srv.URL + "/feishu", Severities: []string{"P0"}, MaxPerHour: 60},
+		{ID: "sms1", Type: "webhook", URL: srv.URL + "/sms", Severities: []string{"P0"}, MaxPerHour: 60},
+	}
+	h.notifyMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.notifyWorker(ctx, nil)
+	go h.feishuNotifyWorker(ctx, nil)
+
+	ev1 := model.Event{At: time.Now().UTC(), Rule: "SQLI", Severity: model.P0, NodeID: "node-1", TargetIP: "198.51.100.21", Message: "b1"}
+	ev2 := model.Event{At: time.Now().UTC(), Rule: "SQLI", Severity: model.P0, NodeID: "node-1", TargetIP: "198.51.100.22", Message: "b2"}
+	h.enqueueNotify([]model.Event{ev1})
+	select {
+	case <-geoStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("feishu worker did not start GeoIP lookup")
+	}
+	// While Feishu worker is blocked in GeoIP for batch 1, enqueue batch 2 and verify non-Feishu worker delivers BOTH batches promptly.
+	h.enqueueNotify([]model.Event{ev2})
+	for i := 0; i < 2; i++ {
+		select {
+		case <-smsReceived:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("non-Feishu channel batch %d was delayed by blocked Feishu GeoIP lookup", i+1)
+		}
+	}
+	close(releaseGeo)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-feishuReceived:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("feishu channel did not finish batch %d after GeoIP unblocked", i+1)
+		}
+	}
+}

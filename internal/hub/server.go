@@ -42,9 +42,10 @@ type Node struct {
 }
 
 type data struct {
-	Nodes       map[string]Node `json:"nodes"`
-	Events      []model.Event   `json:"events"`
-	OfflineSent map[string]bool `json:"offline_sent,omitempty"`
+	Nodes          map[string]Node   `json:"nodes"`
+	Events         []model.Event     `json:"events"`
+	OfflineSent    map[string]bool   `json:"offline_sent,omitempty"`
+	OfflineEventID map[string]string `json:"offline_event_id,omitempty"`
 }
 
 type Overview struct {
@@ -82,6 +83,7 @@ type Hub struct {
 	channelState      map[string]*channelRuntime
 	notifyCooldown    map[string]time.Time
 	notifyCh          chan []model.Event
+	feishuNotifyCh    chan []model.Event
 	groupsMu          sync.Mutex
 	groups            []NodeGroup
 	nodeGroups        map[string]string
@@ -118,10 +120,15 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	h := &Hub{
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
-		notifyCh: make(chan []model.Event, 256),
-		aiCh:     make(chan []model.Event, 64),
-		ipGeoCh:  make(chan string, 256),
-		state:    data{Nodes: make(map[string]Node), OfflineSent: make(map[string]bool)},
+		notifyCh:       make(chan []model.Event, 256),
+		feishuNotifyCh: make(chan []model.Event, 256),
+		aiCh:           make(chan []model.Event, 64),
+		ipGeoCh:        make(chan string, 256),
+		state: data{
+			Nodes:          make(map[string]Node),
+			OfflineSent:    make(map[string]bool),
+			OfflineEventID: make(map[string]string),
+		},
 	}
 	if err := store.Read(h.path, &h.state); err != nil {
 		return nil, err
@@ -131,6 +138,9 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	if h.state.OfflineSent == nil {
 		h.state.OfflineSent = make(map[string]bool)
+	}
+	if h.state.OfflineEventID == nil {
+		h.state.OfflineEventID = make(map[string]string)
 	}
 	ensureEventIDs(h.state.Events)
 	h.ipRate = make(map[string]*rateEntry)
@@ -352,7 +362,9 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	h.state.Nodes[hb.NodeID] = Node{Heartbeat: hb, LastSeen: now, Online: true}
 	offline := h.state.OfflineSent[hb.NodeID]
+	offlineEventID := h.state.OfflineEventID[hb.NodeID]
 	delete(h.state.OfflineSent, hb.NodeID)
+	delete(h.state.OfflineEventID, hb.NodeID)
 	if err := store.Write(h.path, h.state); err != nil {
 		if exists {
 			h.state.Nodes[hb.NodeID] = old
@@ -362,11 +374,23 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 		if offline {
 			h.state.OfflineSent[hb.NodeID] = true
 		}
+		if offlineEventID != "" {
+			h.state.OfflineEventID[hb.NodeID] = offlineEventID
+		}
 		h.mu.Unlock()
 		http.Error(w, "cannot persist heartbeat", http.StatusInsufficientStorage)
 		return
 	}
+	var recoveredOfflineIDs []string
+	if offline && validEventID(offlineEventID) {
+		recoveredOfflineIDs = []string{offlineEventID}
+	}
 	h.mu.Unlock()
+	// Only auto-resolve the exact untouched NODE_OFFLINE IDs from this offline -> online transition
+	// so neither manually reopened alerts nor a later offline wave can be closed by an earlier recovery.
+	if len(recoveredOfflineIDs) > 0 {
+		h.autoResolveNodeOffline(recoveredOfflineIDs, now)
+	}
 
 	if hb.SupportsCommands {
 		pending := h.pendingCommandsForNode(hb.NodeID, now)
@@ -640,9 +664,20 @@ func (h *Hub) offlineEvents(now time.Time) ([]model.Event, error) {
 	}
 	old := h.state.Events
 	h.appendEvents(events)
+	tailStart := len(h.state.Events) - len(events)
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	for i := tailStart; i < len(h.state.Events); i++ {
+		ev := h.state.Events[i]
+		if ev.Rule == "NODE_OFFLINE" && validEventID(ev.ID) {
+			h.state.OfflineEventID[ev.NodeID] = ev.ID
+		}
+	}
 	if err := store.Write(h.path, h.state); err != nil {
 		for _, event := range events {
 			delete(h.state.OfflineSent, event.NodeID)
+			delete(h.state.OfflineEventID, event.NodeID)
 		}
 		h.state.Events = old
 		return nil, err
@@ -659,6 +694,7 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
 	go h.notifyWorker(ctx, logError)
+	go h.feishuNotifyWorker(ctx, logError)
 	go h.aiWorker(ctx, logError)
 	go h.ipGeoWorker(ctx)
 	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))

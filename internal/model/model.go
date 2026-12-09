@@ -3,7 +3,7 @@ package model
 import "time"
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.6.0"
+const Version = "0.6.1"
 
 type LogLevel string
 
@@ -43,15 +43,16 @@ type EventEvidence struct {
 }
 
 type Event struct {
-	ID       string         `json:"id,omitempty"`
-	At       time.Time      `json:"at"`
-	Rule     string         `json:"rule"`
-	Severity Severity       `json:"severity"`
-	TargetIP string         `json:"target_ip,omitempty"`
-	Message  string         `json:"message"`
-	NodeID   string         `json:"node_id,omitempty"`
-	Ban      *Ban           `json:"ban,omitempty"`
-	Evidence *EventEvidence `json:"evidence,omitempty"`
+	ID        string         `json:"id,omitempty"`
+	At        time.Time      `json:"at"`
+	Rule      string         `json:"rule"`
+	Severity  Severity       `json:"severity"`
+	TargetIP  string         `json:"target_ip,omitempty"`
+	TargetGeo string         `json:"-"` // Hub-resolved region/ISP display label for outbound notifications; never accepted from agent JSON
+	Message   string         `json:"message"`
+	NodeID    string         `json:"node_id,omitempty"`
+	Ban       *Ban           `json:"ban,omitempty"`
+	Evidence  *EventEvidence `json:"evidence,omitempty"`
 }
 
 type Ban struct {

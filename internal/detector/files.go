@@ -18,6 +18,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -119,6 +120,21 @@ type FileMark struct {
 	Digest string `json:"digest"`
 	MTime  int64  `json:"mtime"`
 	Size   int64  `json:"size"`
+	Dev    uint64 `json:"dev,omitempty"`
+	Ino    uint64 `json:"ino,omitempty"`
+}
+
+type fileID struct {
+	dev uint64
+	ino uint64
+}
+
+func fileIdentity(info os.FileInfo) (fileID, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileID{}, false
+	}
+	return fileID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
 }
 
 func ScanWeb(ctx context.Context, rootName string, window time.Duration, now time.Time, previous map[string]FileMark, excludeDirs []string, emit func(model.Event)) error {
@@ -147,7 +163,7 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 		}
 	}
 	uidCache := make(map[uint32]resolvedOwner)
-	repoCache := make(map[string]*gitRepoSnapshot)
+	repoCache := make(map[gitRepoKey]*gitRepoSnapshot)
 	totalBlobs := 0
 	cleanRoot := filepath.Clean(rootName)
 	var entries int
@@ -196,12 +212,19 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 					}
 					return err
 				}
-				if !info.Mode().IsRegular() || info.ModTime().Before(now.Add(-window)) || info.ModTime().After(now) {
+				if !info.Mode().IsRegular() {
 					continue
 				}
 				key := filepath.Join(rootName, name)
 				last := previous[key]
-				if last.MTime == info.ModTime().UnixNano() && last.Size == info.Size() {
+				fid, hasFID := fileIdentity(info)
+				inodeChanged := last.Ino != 0 && hasFID && (last.Dev != fid.dev || last.Ino != fid.ino)
+				needsBackfill := last.MTime != 0 && last.Ino == 0
+				if !inodeChanged && !needsBackfill && (info.ModTime().Before(now.Add(-window)) || info.ModTime().After(now)) {
+					continue
+				}
+				sameID := hasFID && last.Ino != 0 && last.Dev == fid.dev && last.Ino == fid.ino
+				if last.MTime == info.ModTime().UnixNano() && last.Size == info.Size() && sameID {
 					continue
 				}
 				body, fileInfo, fullSHA256, gitBlobSHA, complete, err := readWebFile(root, name)
@@ -217,13 +240,21 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 				if complete {
 					digest = fullSHA256
 				}
-				mark := FileMark{Digest: digest, MTime: fileInfo.ModTime().UnixNano(), Size: fileInfo.Size()}
+				readFID, _ := fileIdentity(fileInfo)
+				mark := FileMark{
+					Digest: digest,
+					MTime:  fileInfo.ModTime().UnixNano(),
+					Size:   fileInfo.Size(),
+					Dev:    readFID.dev,
+					Ino:    readFID.ino,
+				}
 				if len(previous) >= 5000 && last.Digest == "" && last.MTime == 0 {
 					return errors.New("web file change state reached its limit")
 				}
 				previous[key] = mark
 				// Content-hash dedup: skip mtime-only touches only when full-file SHA-256 and size match.
-				if complete && last.Digest != "" && last.Digest == mark.Digest && last.Size == mark.Size {
+				if complete && last.Digest != "" && last.Digest == mark.Digest && last.Size == mark.Size &&
+					(last.Ino == 0 || (last.Dev == mark.Dev && last.Ino == mark.Ino)) {
 					continue
 				}
 				level, detail := model.P2, "Recently changed executable script"
@@ -231,7 +262,7 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 					level, detail = model.P0, "Recently changed executable script contains a dangerous function"
 				}
 				ev := Event(now, WebshellDrop, level, "", fmt.Sprintf("%s: %q", detail, name))
-				owner, verified, commit := verifyGitCleanDeploy(ctx, cleanRoot, name, fileInfo, gitBlobSHA, complete, uidCache, repoCache, &totalBlobs)
+				owner, verified, commit := verifyGitCleanDeploy(ctx, root, cleanRoot, name, fileInfo, gitBlobSHA, complete, uidCache, repoCache, &totalBlobs)
 				ev.Evidence = &model.EventEvidence{
 					FileOwner:      owner,
 					DeployVerified: verified,
@@ -375,6 +406,11 @@ func sameInode(a, b os.FileInfo) bool {
 	return okA && okB && sa.Dev == sb.Dev && sa.Ino == sb.Ino
 }
 
+type gitRepoKey struct {
+	root string
+	fid  fileID
+}
+
 type gitRepoSnapshot struct {
 	ok     bool
 	commit string
@@ -382,20 +418,25 @@ type gitRepoSnapshot struct {
 }
 
 // verifyGitCleanDeploy checks host-truth evidence for a changed script file:
-//  1. Script file has safe non-writable perms and a known, non-web owner (UID 0 or resolved non-web user).
-//  2. Every directory component from repoRoot to file plus .git, .git/HEAD, target ref/packed-refs,
-//     .git/objects, .git/refs, and .git/config pass strict non-symlink, ownership, and permission checks.
+//  1. Script file has safe non-writable perms (non-world-writable; group-writable allowed only for root:root)
+//     and a known, non-web owner (UID 0 or resolved non-web user).
+//  2. repoRoot plus .git, .git/HEAD, target ref/packed-refs, .git/objects, .git/refs, and .git/config
+//     pass strict non-symlink, trusted non-web ownership, and safe permission checks; intermediate
+//     working-tree directories strictly below repoRoot (which web panels like Baota commonly own as www:www 0755)
+//     must be real non-symlink, non-world-writable directories with matching (dev, ino) identities before and after
+//     git inspection.
 //  3. The exact scanned file bytes match the pinned HEAD tree blob SHA-1 cryptographically, and the
-//     file inode matches before and after git inspection to prevent directory-swap TOCTOU.
+//     os.Root-anchored file inode matches before and after git inspection (narrowing the TOCTOU window).
 func verifyGitCleanDeploy(
 	ctx context.Context,
+	webRoot *os.Root,
 	cleanWebRoot string,
 	relName string,
 	fileInfo os.FileInfo,
 	gitBlobSHA string,
 	blobComplete bool,
 	uidCache map[uint32]resolvedOwner,
-	repoCache map[string]*gitRepoSnapshot,
+	repoCache map[gitRepoKey]*gitRepoSnapshot,
 	totalBlobs *int,
 ) (owner string, verified bool, commit string) {
 	fileOwner, hasOwner := resolveFileOwner(fileInfo, uidCache)
@@ -405,31 +446,60 @@ func verifyGitCleanDeploy(
 	if !hasOwner || !isTrustedOwner(fileOwner) || !hasSafeNonWritablePerms(fileInfo) || !blobComplete || gitBlobSHA == "" {
 		return owner, false, ""
 	}
-	absPath := filepath.Join(cleanWebRoot, relName)
-	preStat, err := os.Lstat(absPath)
+	if webRoot == nil {
+		return owner, false, ""
+	}
+	preStat, err := webRoot.Lstat(relName)
 	if err != nil || preStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, preStat) {
 		return owner, false, ""
 	}
+	absPath := filepath.Join(cleanWebRoot, relName)
 	repoRoot := findTrustedGitRepo(cleanWebRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
 	if repoRoot == "" {
 		return owner, false, ""
 	}
-	if !verifyDirChainTrusted(repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache) {
+	preDirChain, ok := verifyWorktreeDirChain(webRoot, cleanWebRoot, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
+	if !ok || len(preDirChain) == 0 {
 		return owner, false, ""
 	}
-	snap, cached := repoCache[repoRoot]
+	// Verify cleanWebRoot and repoRoot paths resolve to the exact same (dev, ino) as the os.Root-anchored directories
+	// before invoking git -C repoRoot (closing path-rebind divergence between os.Root and subprocess path lookup).
+	webRootInfo, err := webRoot.Stat(".")
+	if err != nil {
+		return owner, false, ""
+	}
+	webRootFID, ok := fileIdentity(webRootInfo)
+	if !ok || !pathMatchesFileID(cleanWebRoot, webRootFID) {
+		return owner, false, ""
+	}
+	repoRootFID := preDirChain[len(preDirChain)-1]
+	if !pathMatchesFileID(repoRoot, repoRootFID) {
+		return owner, false, ""
+	}
+	cacheKey := gitRepoKey{root: repoRoot, fid: repoRootFID}
+	snap, cached := repoCache[cacheKey]
 	if !cached {
 		if len(repoCache) >= maxGitReposCached {
 			return owner, false, ""
 		}
 		snap = loadGitRepoSnapshot(ctx, repoRoot, totalBlobs)
-		repoCache[repoRoot] = snap
+	}
+	// Re-check os.Root-anchored working-tree directory chain, path bindings, and file inode after git inspection
+	// BEFORE publishing snap into repoCache so an unverified/swapped snapshot can never poison subsequent files.
+	if !pathMatchesFileID(cleanWebRoot, webRootFID) || !pathMatchesFileID(repoRoot, repoRootFID) {
+		return owner, false, ""
+	}
+	postDirChain, ok := verifyWorktreeDirChain(webRoot, cleanWebRoot, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
+	if !ok || !slices.Equal(preDirChain, postDirChain) {
+		return owner, false, ""
+	}
+	if !cached {
+		repoCache[cacheKey] = snap
 	}
 	if !snap.ok || snap.commit == "" {
 		return owner, false, ""
 	}
-	// Re-check inode after git inspection to fail closed on directory/file swap TOCTOU.
-	postStat, err := os.Lstat(absPath)
+	postStat, err := webRoot.Lstat(relName)
 	if err != nil || postStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, postStat) {
 		return owner, false, ""
 	}
@@ -466,6 +536,77 @@ func isTrustedGitEntry(path string, expectDir bool, fileUID uint32, uidCache map
 		return false
 	}
 	return true
+}
+
+func pathMatchesFileID(path string, want fileID) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	got, ok := fileIdentity(info)
+	return ok && got == want
+}
+
+func isSafeWorktreeSubdirInfo(info os.FileInfo) (fileID, bool) {
+	if info == nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return fileID{}, false
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return fileID{}, false
+	}
+	return fileIdentity(info)
+}
+
+func isTrustedGitDirInfo(info os.FileInfo, fileUID uint32, uidCache map[uint32]resolvedOwner) (fileID, bool) {
+	if info == nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() || !hasSafeNonWritablePerms(info) {
+		return fileID{}, false
+	}
+	owner, ok := resolveFileOwner(info, uidCache)
+	if !ok || !isTrustedOwner(owner) {
+		return fileID{}, false
+	}
+	if owner.uid != 0 && owner.uid != fileUID {
+		return fileID{}, false
+	}
+	return fileIdentity(info)
+}
+
+func verifyWorktreeDirChain(webRoot *os.Root, cleanWebRoot, repoRoot, leafDir string, fileUID uint32, uidCache map[uint32]resolvedOwner) ([]fileID, bool) {
+	if webRoot == nil {
+		return nil, false
+	}
+	dir := filepath.Clean(leafDir)
+	rootClean := filepath.Clean(repoRoot)
+	var chain []fileID
+	for depth := 0; depth < 64; depth++ {
+		rel, err := filepath.Rel(cleanWebRoot, dir)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return nil, false
+		}
+		info, err := webRoot.Lstat(rel)
+		if err != nil {
+			return nil, false
+		}
+		if dir == rootClean {
+			fid, ok := isTrustedGitDirInfo(info, fileUID, uidCache)
+			if !ok {
+				return nil, false
+			}
+			chain = append(chain, fid)
+			return chain, true
+		}
+		fid, ok := isSafeWorktreeSubdirInfo(info)
+		if !ok {
+			return nil, false
+		}
+		chain = append(chain, fid)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil, false
+		}
+		dir = parent
+	}
+	return nil, false
 }
 
 func verifyDirChainTrusted(repoRoot, leafDir string, fileUID uint32, uidCache map[uint32]resolvedOwner) bool {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -562,5 +563,120 @@ func TestUniformFallbackFingerprinting(t *testing.T) {
 	}
 	if len(rceEvs) != 3 || rceEvs[0].Evidence.UniformFallback || rceEvs[1].Evidence.UniformFallback || !rceEvs[2].Evidence.UniformFallback {
 		t.Fatalf("expected 3rd distinct static-page RCE probe to set UniformFallback=true, got %+v", rceEvs)
+	}
+}
+
+func TestVerifyWorktreeDirChain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions/symlinks only")
+	}
+	repo := t.TempDir()
+	sub := filepath.Join(repo, "code", "app-php", "application")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uidCache := make(map[uint32]resolvedOwner)
+	owner, ok := resolveFileOwner(info, uidCache)
+	if !ok {
+		t.Skip("cannot resolve test directory owner")
+	}
+	webRoot, err := os.OpenRoot(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer webRoot.Close()
+	chain, ok := verifyWorktreeDirChain(webRoot, repo, repo, sub, owner.uid, uidCache)
+	if !ok || len(chain) != 4 {
+		t.Fatalf("expected clean 0755 worktree subdir chain (len 4) to pass, got ok=%v len=%d", ok, len(chain))
+	}
+	// World-writable intermediate subdir (0777) MUST fail closed.
+	if err := os.Chmod(sub, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := verifyWorktreeDirChain(webRoot, repo, repo, sub, owner.uid, uidCache); ok {
+		t.Fatalf("world-writable 0777 worktree subdir must fail closed")
+	}
+	if err := os.Chmod(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinked intermediate subdir MUST fail closed.
+	targetDir := t.TempDir()
+	linkDir := filepath.Join(repo, "code", "linked")
+	if err := os.Symlink(targetDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := verifyWorktreeDirChain(webRoot, repo, repo, linkDir, owner.uid, uidCache); ok {
+		t.Fatalf("symlinked worktree subdir must fail closed")
+	}
+	// Repo root itself remains strictly validated (world-writable 0777 repoRoot must fail closed even for root:root).
+	if err := os.Chmod(repo, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(repo, 0o755) })
+	if _, ok := verifyWorktreeDirChain(webRoot, repo, repo, sub, owner.uid, uidCache); ok {
+		t.Fatalf("world-writable repoRoot must fail closed")
+	}
+}
+
+func TestScanWebDetectsInodeSwapWithIdenticalSizeAndMTime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix inodes only")
+	}
+	webRoot := t.TempDir()
+	target := filepath.Join(webRoot, "index.php")
+	orig := "<?php echo 'safe1234567890';\n"
+	evil := "<?php eval($_POST['x']); //!\n"
+	if len(orig) != len(evil) {
+		t.Fatalf("test setup sizes must match: %d vs %d", len(orig), len(evil))
+	}
+	write(t, target, orig)
+	fixedTime := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(target, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	marks := make(map[string]FileMark)
+	now := time.Now()
+	var events []model.Event
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now, marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Severity != model.P2 {
+		t.Fatalf("expected 1 initial P2 event, got %+v", events)
+	}
+	// Replace file via unlink+create with identical byte length and backdated mtime (even older than scan window) -> new inode MUST trigger rescan.
+	tmp := filepath.Join(webRoot, "swap.tmp")
+	write(t, tmp, evil)
+	oldTime := now.Add(-48 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(tmp, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now.Add(time.Second), marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Severity != model.P0 {
+		t.Fatalf("expected backdated inode swap with identical size to trigger P0 scan, got %+v", events)
+	}
+	// Legacy FileMark with Ino==0 outside the mtime window MUST backfill (Dev, Ino) on first scan without emitting a duplicate alert.
+	key := filepath.Join(webRoot, "index.php")
+	legacy := marks[key]
+	legacy.Dev, legacy.Ino = 0, 0
+	marks[key] = legacy
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now.Add(2*time.Second), marks, nil, func(e model.Event) { events = append(events, e) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("legacy Ino==0 backfill emitted duplicate alert: %+v", events)
+	}
+	if marks[key].Ino == 0 {
+		t.Fatalf("legacy Ino==0 mark did not backfill inode: %+v", marks[key])
 	}
 }

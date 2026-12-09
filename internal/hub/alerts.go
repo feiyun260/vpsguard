@@ -664,6 +664,58 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	return archivedIDs, suppressNotifyIDs, false
 }
 
+func (h *Hub) autoResolveNodeOffline(eventIDs []string, now time.Time) int {
+	if len(eventIDs) == 0 {
+		return 0
+	}
+	// Acquire alertMu before a brief h.mu read so fresh activeIDs pruning shares one consistent boundary
+	// (lock hierarchy: alertMu -> mu; no path acquires alertMu while holding h.mu).
+	h.alertMu.Lock()
+	defer h.alertMu.Unlock()
+
+	h.mu.Lock()
+	activeIDs := make(map[string]bool, len(h.state.Events))
+	for _, ev := range h.state.Events {
+		if validEventID(ev.ID) {
+			activeIDs[ev.ID] = true
+		}
+	}
+	h.mu.Unlock()
+
+	next := maps.Clone(h.alertStates)
+	if next == nil {
+		next = make(map[string]AlertResolution)
+	}
+	updated := 0
+	for _, id := range eventIDs {
+		if !validEventID(id) {
+			continue
+		}
+		// Never overwrite operator-touched alerts (e.g. investigating / already resolved / ignored).
+		if _, exists := next[id]; exists {
+			continue
+		}
+		next[id] = AlertResolution{
+			Status:     AlertResolved,
+			Resolution: "verified_safe",
+			Note:       "Node recovered online (heartbeat resumed)",
+			UpdatedBy:  "system",
+			UpdatedAt:  now.UTC(),
+		}
+		updated++
+	}
+	if updated == 0 {
+		return 0
+	}
+	pruneAlertStates(next, activeIDs)
+	if err := h.saveAlertStatesLocked(next); err != nil {
+		logError(fmt.Errorf("persist recovered NODE_OFFLINE alert states: %w", err))
+		return 0
+	}
+	h.alertStates = next
+	return updated
+}
+
 func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) map[string]bool {
 	archived, _ := h.autoDisposeEvents(events, now)
 	return archived
