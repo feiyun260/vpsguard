@@ -105,6 +105,7 @@ func DefaultMaxPerHour(chType string) int {
 type Hub struct {
 	Listen               string            `json:"listen"`
 	URL                  string            `json:"url,omitempty"`
+	PublicURL            string            `json:"public_url,omitempty"`
 	WriteToken           string            `json:"write_token,omitempty"`
 	NodeTokens           map[string]string `json:"node_tokens,omitempty"`
 	ReadToken            string            `json:"read_token,omitempty"`
@@ -237,6 +238,23 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// ValidPublicHTTPSURL validates a clean public-facing https:// base URL suitable for dashboard links.
+func ValidPublicHTTPSURL(value string) bool {
+	if len(value) == 0 || len(value) > 256 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "?#") {
+		return false
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x21 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func HTTPURL(value string) bool {
 	u, err := url.Parse(value)
 	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && u.Fragment == ""
@@ -309,6 +327,9 @@ func (c Config) Validate() error {
 	}
 	if c.Hub.URL != "" && (!HTTPURL(c.Hub.URL) || strings.ContainsAny(c.Hub.URL, "?#") || !ValidToken(c.Hub.WriteToken)) {
 		return errors.New("hub.url requires an HTTP(S) base URL and a valid write_token")
+	}
+	if c.Hub.PublicURL != "" && !ValidPublicHTTPSURL(c.Hub.PublicURL) {
+		return errors.New("hub.public_url must be a clean https:// URL without credentials, query or fragment")
 	}
 	if err := c.Hub.validateNodeTokens(); err != nil {
 		return err

@@ -236,9 +236,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			return errors.New("no notification channels are configured")
 		}
 		now := time.Now()
-		return notify.Send(ctx, cfg.Notifications, []model.Event{{
+		return notify.SendWithDashboard(ctx, cfg.Notifications, []model.Event{{
 			At: now, NodeID: cfg.NodeID, Rule: "TEST_NOTIFY", Severity: model.P2, Message: "VPSGuard notification test",
-		}}, now)
+		}}, now, cfg.Hub.PublicURL)
 	}
 	return errors.New(usage)
 }

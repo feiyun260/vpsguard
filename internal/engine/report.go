@@ -22,7 +22,9 @@ import (
 
 func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Time) error {
 	channel := make(chan error, 1)
-	go func() { channel <- notify.Send(ctx, cfg.Notifications, report.Events, now) }()
+	go func() {
+		channel <- notify.SendWithDashboard(ctx, cfg.Notifications, report.Events, now, cfg.Hub.PublicURL)
+	}()
 	var hubErr error
 	if cfg.Hub.URL != "" {
 		client := notify.Client()

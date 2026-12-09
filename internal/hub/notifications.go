@@ -661,7 +661,7 @@ func (h *Hub) testNotification(w http.ResponseWriter, r *http.Request) {
 		Message:  "VPSGuard Hub notification test (" + testCh.Name + ")",
 	}
 	sendCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-	err := notify.SendChannelSafe(sendCtx, testCh, []model.Event{testEvent}, now, h.cfg.Hub.AllowLocalNotifyURLs)
+	err := notify.SendChannelSafeWithDashboard(sendCtx, testCh, []model.Event{testEvent}, now, h.cfg.Hub.AllowLocalNotifyURLs, h.cfg.Hub.PublicURL)
 	cancel()
 
 	h.notifyMu.Lock()
@@ -789,7 +789,7 @@ func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, n
 			return
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		err := notify.SendChannelSafe(sendCtx, t.ch, t.events, now, h.cfg.Hub.AllowLocalNotifyURLs)
+		err := notify.SendChannelSafeWithDashboard(sendCtx, t.ch, t.events, now, h.cfg.Hub.AllowLocalNotifyURLs, h.cfg.Hub.PublicURL)
 		cancel()
 		h.notifyMu.Lock()
 		st := h.channelState[t.ch.ID]

@@ -2,6 +2,7 @@ package notify
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -297,6 +299,12 @@ func Filter(events []model.Event, last map[string]time.Time, cooldown time.Durat
 }
 
 func Send(ctx context.Context, channels []config.Channel, events []model.Event, at time.Time) error {
+	return SendWithDashboard(ctx, channels, events, at, "")
+}
+
+// SendWithDashboard sends events to all enabled channels and passes an optional https:// dashboard URL
+// for interactive card channels.
+func SendWithDashboard(ctx context.Context, channels []config.Channel, events []model.Event, at time.Time, dashboardURL string) error {
 	if len(events) == 0 {
 		return nil
 	}
@@ -310,7 +318,7 @@ func Send(ctx context.Context, channels []config.Channel, events []model.Event, 
 		pending.Add(1)
 		go func(idx int, ch config.Channel) {
 			defer pending.Done()
-			if err := send(ctx, client, ch, events, at); err != nil {
+			if err := sendWithDashboard(ctx, client, ch, events, at, dashboardURL); err != nil {
 				results[idx] = fmt.Errorf("notification %d (%s): %w", idx+1, ch.Type, err)
 			}
 		}(i, channel)
@@ -321,6 +329,12 @@ func Send(ctx context.Context, channels []config.Channel, events []model.Event, 
 
 // SendChannelSafe sends events to a single channel with SSRF-safe DNS/IP validation.
 func SendChannelSafe(ctx context.Context, ch config.Channel, events []model.Event, at time.Time, allowLocalPrefixes []string) error {
+	return SendChannelSafeWithDashboard(ctx, ch, events, at, allowLocalPrefixes, "")
+}
+
+// SendChannelSafeWithDashboard sends events to a single channel with SSRF-safe validation
+// and an optional https:// dashboard URL rendered as an action button on supported card channels.
+func SendChannelSafeWithDashboard(ctx context.Context, ch config.Channel, events []model.Event, at time.Time, allowLocalPrefixes []string, dashboardURL string) error {
 	if len(events) == 0 || !ch.IsEnabled() {
 		return nil
 	}
@@ -350,7 +364,7 @@ func SendChannelSafe(ctx context.Context, ch config.Channel, events []model.Even
 	if tr, ok := client.Transport.(*http.Transport); ok {
 		defer tr.CloseIdleConnections()
 	}
-	return sendWithBase(ctx, client, base, ch, events, at)
+	return sendWithBase(ctx, client, base, ch, events, at, dashboardURL)
 }
 
 func summary(events []model.Event) string {
@@ -368,6 +382,10 @@ func summary(events []model.Event) string {
 }
 
 func send(ctx context.Context, client *http.Client, ch config.Channel, events []model.Event, at time.Time) error {
+	return sendWithDashboard(ctx, client, ch, events, at, "")
+}
+
+func sendWithDashboard(ctx context.Context, client *http.Client, ch config.Channel, events []model.Event, at time.Time, dashboardURL string) error {
 	if ch.Type == "sms" {
 		endpoint, err := smsEndpoint(ch, events)
 		if err != nil {
@@ -375,7 +393,7 @@ func send(ctx context.Context, client *http.Client, ch config.Channel, events []
 		}
 		ch.URL = endpoint
 	}
-	return sendWithBase(ctx, client, feishuAPIBase, ch, events, at)
+	return sendWithBase(ctx, client, feishuAPIBase, ch, events, at, dashboardURL)
 }
 
 func smsEndpoint(ch config.Channel, events []model.Event) (string, error) {
@@ -408,7 +426,7 @@ func renderSMSValues(v any, replacer *strings.Replacer) any {
 	return v
 }
 
-func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, ch config.Channel, events []model.Event, at time.Time) error {
+func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, ch config.Channel, events []model.Event, at time.Time, dashboardURL string) error {
 	endpoint := ch.URL
 	text := summary(events)
 	contentType := "application/json"
@@ -417,17 +435,22 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 	textPayload := map[string]string{"text": text}
 	switch ch.Type {
 	case "feishu":
+		card := buildFeishuCard(events, at, dashboardURL)
 		if ch.Format == "app" {
-			return sendFeishuApp(ctx, client, feishuBase, ch, text)
+			return sendFeishuApp(ctx, client, feishuBase, ch, card)
 		}
-		payload := map[string]any{"msg_type": "text", "content": textPayload}
+		payload := map[string]any{"msg_type": "interactive", "card": card}
 		if ch.Secret != "" {
 			timestamp := strconv.FormatInt(at.Unix(), 10)
 			hash := hmac.New(sha256.New, []byte(timestamp+"\n"+ch.Secret))
 			payload["timestamp"] = timestamp
 			payload["sign"] = base64.StdEncoding.EncodeToString(hash.Sum(nil))
 		}
-		body, _ = json.Marshal(payload)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return errors.New("cannot encode feishu card payload")
+		}
+		body = encoded
 	case "telegram":
 		endpoint = "https://api.telegram.org/bot" + ch.Token + "/sendMessage"
 		payload = map[string]string{"chat_id": ch.ChatID, "text": text}
@@ -607,7 +630,307 @@ func signSMSJSON(payload map[string]any, secret string, at time.Time) ([]byte, e
 	return canonicalJSON(payload)
 }
 
-func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch config.Channel, text string) error {
+func feishuRuleLabel(rule string) string {
+	switch rule {
+	case "SQLI":
+		return "SQL 注入"
+	case "RCE":
+		return "远程命令执行"
+	case "WEBSHELL_DROP":
+		return "可疑脚本变更"
+	case "SSH_BRUTE":
+		return "SSH 暴力破解"
+	case "SSH_PASSWORD_LOGIN":
+		return "SSH 密码登录"
+	case "SSH_UNKNOWN_KEY":
+		return "SSH 未知公钥登录"
+	case "SSH_KEY_ADDED", "SSH_KEY_CHANGE":
+		return "SSH 公钥新增"
+	case "ADMIN_BRUTE":
+		return "后台暴力登录"
+	case "SENSITIVE_PROBE":
+		return "敏感路径探测"
+	case "SCAN_404":
+		return "目录扫描"
+	case "BAN_FUSE":
+		return "封禁熔断触发"
+	case "EVENT_LIMIT":
+		return "单轮事件超限"
+	case "MANUAL_BAN":
+		return "手动封禁"
+	case "NODE_OFFLINE":
+		return "节点心跳离线"
+	case "TEST_NOTIFY":
+		return "通知通道测试"
+	default:
+		if rule == "" {
+			return "安全事件"
+		}
+		return rule
+	}
+}
+
+func feishuCleanInline(s string, maxBytes int) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '`' {
+			return ' '
+		}
+		return r
+	}, s)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	cleaned = strings.NewReplacer("<", "＜", ">", "＞").Replace(cleaned)
+	return truncate(cleaned, maxBytes)
+}
+
+func feishuCleanText(s string, maxBytes int) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	cleaned = strings.NewReplacer(
+		"\\", "\\\\",
+		"`", "'",
+		"*", "\\*",
+		"_", "\\_",
+		"[", "\\[",
+		"]", "\\]",
+		"<", "＜",
+		">", "＞",
+	).Replace(cleaned)
+	return truncate(cleaned, maxBytes)
+}
+
+// feishuSanitizePath strips query strings, fragments, URL credentials/hosts, matrix params,
+// and credential-like segments (both raw and percent-encoded) before rendering an event path in an external card.
+func feishuSanitizePath(raw string, maxBytes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" || u.Opaque != "" {
+			// Fail closed on malformed, hostless, or opaque URL-like inputs so embedded credentials cannot leak.
+			return "[redacted]"
+		}
+		s = u.EscapedPath()
+	}
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, "/")
+	for i, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+			seg = seg[:semi]
+			if seg == "" {
+				parts[i] = ""
+				continue
+			}
+		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil ||
+			strings.ContainsAny(dec, "@=?;#") ||
+			(len(dec) >= 6 && strings.HasPrefix(dec, "eyJ")) ||
+			(len(seg) >= 6 && strings.HasPrefix(seg, "eyJ")) {
+			seg = "[redacted]"
+		}
+		parts[i] = seg
+	}
+	return feishuCleanInline(strings.Join(parts, "/"), maxBytes)
+}
+
+func feishuSeverityRank(s model.Severity) int {
+	switch s {
+	case model.P0:
+		return 0
+	case model.P1:
+		return 1
+	case model.P2:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) map[string]any {
+	topSev := model.P2
+	hasP0, hasP1 := false, false
+	seenNodes := make(map[string]struct{})
+	nodeOrder := make([]string, 0, 4)
+	for _, ev := range events {
+		if ev.Severity == model.P0 {
+			hasP0 = true
+		} else if ev.Severity == model.P1 {
+			hasP1 = true
+		}
+		node := strings.TrimSpace(ev.NodeID)
+		if node != "" {
+			if _, ok := seenNodes[node]; !ok {
+				seenNodes[node] = struct{}{}
+				nodeOrder = append(nodeOrder, node)
+			}
+		}
+	}
+	template := "blue"
+	title := "VPSGuard 安全通知"
+	if hasP0 {
+		topSev = model.P0
+		template = "red"
+		title = "VPSGuard 安全告警 · P0 紧急"
+	} else if hasP1 {
+		topSev = model.P1
+		template = "orange"
+		title = "VPSGuard 安全告警 · P1 警告"
+	} else if len(events) == 1 && events[0].Rule == "TEST_NOTIFY" {
+		template = "green"
+		title = "VPSGuard 通知通道测试"
+	}
+
+	nodeSummary := "未标注"
+	if len(nodeOrder) == 1 {
+		nodeSummary = feishuCleanInline(nodeOrder[0], 48)
+	} else if len(nodeOrder) > 1 {
+		shownNodes := nodeOrder
+		suffix := ""
+		if len(shownNodes) > 3 {
+			shownNodes = shownNodes[:3]
+			suffix = fmt.Sprintf(" 等 %d 台", len(nodeOrder))
+		}
+		cleanNodes := make([]string, 0, len(shownNodes))
+		for _, n := range shownNodes {
+			cleanNodes = append(cleanNodes, feishuCleanInline(n, 32))
+		}
+		nodeSummary = strings.Join(cleanNodes, "、") + suffix
+	}
+
+	ts := at
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	subtitle := fmt.Sprintf("%s · 共 %d 条事件 · 涉及 %d 台节点", ts.Local().Format("2006-01-02 15:04:05"), len(events), len(nodeOrder))
+
+	elements := make([]map[string]any, 0, 14)
+	elements = append(elements, map[string]any{
+		"tag":     "markdown",
+		"content": fmt.Sprintf("**最高级别**：`%s` ｜ **事件数**：`%d 条` ｜ **节点**：`%s`", topSev, len(events), nodeSummary),
+	})
+	elements = append(elements, map[string]any{"tag": "hr"})
+
+	const maxShown = 8
+	const maxTotalBytes = 3000
+	ordered := append([]model.Event(nil), events...)
+	slices.SortStableFunc(ordered, func(a, b model.Event) int {
+		return cmp.Compare(feishuSeverityRank(a.Severity), feishuSeverityRank(b.Severity))
+	})
+	shown := 0
+	totalBytes := 0
+	for _, ev := range ordered {
+		if shown >= maxShown {
+			break
+		}
+		label := feishuRuleLabel(ev.Rule)
+		headerLine := fmt.Sprintf("**[%s] %s**", ev.Severity, feishuCleanText(label, 64))
+		if ev.Rule != "" && label != ev.Rule {
+			headerLine += fmt.Sprintf(" (`%s`)", feishuCleanInline(ev.Rule, 40))
+		}
+		if node := feishuCleanInline(ev.NodeID, 48); node != "" {
+			headerLine += fmt.Sprintf(" · `%s`", node)
+		}
+		var b strings.Builder
+		b.WriteString(headerLine)
+
+		metaParts := make([]string, 0, 3)
+		if ip := feishuCleanInline(ev.TargetIP, 64); ip != "" {
+			metaParts = append(metaParts, fmt.Sprintf("来源：`%s`", ip))
+		}
+		if ev.Evidence != nil {
+			if ev.Evidence.Status > 0 {
+				if method := feishuCleanInline(ev.Evidence.Method, 16); method != "" {
+					metaParts = append(metaParts, fmt.Sprintf("请求：`%s %d`", method, ev.Evidence.Status))
+				} else {
+					metaParts = append(metaParts, fmt.Sprintf("状态码：`%d`", ev.Evidence.Status))
+				}
+			}
+			if path := feishuSanitizePath(ev.Evidence.Path, 96); path != "" {
+				metaParts = append(metaParts, fmt.Sprintf("路径：`%s`", path))
+			}
+		}
+		if len(metaParts) > 0 {
+			b.WriteByte('\n')
+			b.WriteString(strings.Join(metaParts, " ｜ "))
+		}
+		if msg := feishuCleanText(ev.Message, 260); msg != "" {
+			b.WriteByte('\n')
+			b.WriteString(msg)
+		}
+		block := b.String()
+		if shown > 0 && totalBytes+len(block) > maxTotalBytes {
+			break
+		}
+		elements = append(elements, map[string]any{
+			"tag":     "markdown",
+			"content": block,
+		})
+		totalBytes += len(block)
+		shown++
+	}
+	if remaining := len(events) - shown; remaining > 0 {
+		elements = append(elements, map[string]any{"tag": "hr"})
+		elements = append(elements, map[string]any{
+			"tag":     "markdown",
+			"content": fmt.Sprintf("其余 **%d** 条事件已折叠，请登录 VPSGuard 看板查看详情。", remaining),
+		})
+	}
+	if config.ValidPublicHTTPSURL(dashboardURL) {
+		elements = append(elements, map[string]any{"tag": "hr"})
+		elements = append(elements, map[string]any{
+			"tag":                "column_set",
+			"flex_mode":          "none",
+			"horizontal_spacing": "small",
+			"columns": []map[string]any{
+				{
+					"tag":            "column",
+					"width":          "weighted",
+					"weight":         1,
+					"vertical_align": "top",
+					"elements": []map[string]any{
+						{
+							"tag":  "button",
+							"type": "primary",
+							"size": "medium",
+							"text": map[string]any{"tag": "plain_text", "content": "打开 VPSGuard 看板"},
+							"behaviors": []map[string]any{
+								{"type": "open_url", "default_url": dashboardURL},
+							},
+						},
+					},
+				},
+			},
+		})
+	}
+
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": template,
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+			"subtitle": map[string]any{"tag": "plain_text", "content": subtitle},
+		},
+		"body": map[string]any{"elements": elements},
+	}
+}
+
+func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch config.Channel, card map[string]any) error {
 	authBody, err := json.Marshal(map[string]string{"app_id": ch.Token, "app_secret": ch.Secret})
 	if err != nil {
 		return err
@@ -642,13 +965,13 @@ func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch con
 	} else if strings.HasPrefix(ch.ChatID, "on_") {
 		idType = "union_id"
 	}
-	contentJSON, err := json.Marshal(map[string]string{"text": text})
+	contentJSON, err := json.Marshal(card)
 	if err != nil {
 		return err
 	}
 	msgBody, err := json.Marshal(map[string]string{
 		"receive_id": ch.ChatID,
-		"msg_type":   "text",
+		"msg_type":   "interactive",
 		"content":    string(contentJSON),
 	})
 	if err != nil {
@@ -668,8 +991,9 @@ func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch con
 	if msgResp.StatusCode < 200 || msgResp.StatusCode >= 300 {
 		return fmt.Errorf("feishu message unexpected HTTP status %d", msgResp.StatusCode)
 	}
-	msgData, err := io.ReadAll(io.LimitReader(msgResp.Body, 8193))
-	if err != nil || len(msgData) > 8192 {
+	const maxFeishuMsgRespBytes = 64 << 10
+	msgData, err := io.ReadAll(io.LimitReader(msgResp.Body, maxFeishuMsgRespBytes+1))
+	if err != nil || len(msgData) > maxFeishuMsgRespBytes {
 		return errors.New("cannot read feishu message response")
 	}
 	var sendReply struct {
@@ -682,13 +1006,31 @@ func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch con
 }
 
 func truncate(text string, maximum int) string {
+	if maximum <= 0 {
+		return ""
+	}
+	text = strings.ToValidUTF8(text, "")
 	if len(text) <= maximum {
 		return text
 	}
-	for index := range text {
-		if index > maximum-4 {
-			return text[:index] + "…"
+	const ellipsis = "…"
+	if maximum <= len(ellipsis) {
+		cut := 0
+		for index := range text {
+			if index > maximum {
+				break
+			}
+			cut = index
 		}
+		return text[:cut]
 	}
-	return text
+	limit := maximum - len(ellipsis)
+	cut := 0
+	for index := range text {
+		if index > limit {
+			break
+		}
+		cut = index
+	}
+	return text[:cut] + ellipsis
 }

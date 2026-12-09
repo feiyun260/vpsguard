@@ -61,7 +61,7 @@ sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 
 | 类型 | 字段 |
 | --- | --- |
-| `feishu` | `url`，可选签名 `secret` |
+| `feishu` | `url`、可选签名 `secret`（或自建应用 `format: "app"` + `token`/`secret`/`chat_id`），发送飞书 Card JSON 2.0 语义色卡片；配置 `hub.public_url`（`https://`）后在 Hub 代发、探针直发及 `test-notify` 中自动附带看台按钮（自定义机器人若启用关键词安全校验，请保留 `VPSGuard` 等卡片内包含的关键词） |
 | `webhook` | `url`、可选 `headers`，`format` 可设为 `generic`、`dingtalk`、`wecom`、`slack` |
 | `sms` | `url`、`headers`、`body`、可选签名 `secret`，`format` 可设为 `json`、`form`、`raw`、`hmac-json` |
 | `telegram` | `token`、`chat_id` |

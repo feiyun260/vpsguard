@@ -1,4 +1,4 @@
-# VPSGuard v0.5.2 现行规格
+# VPSGuard v0.5.3 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -85,7 +85,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | PUT `/api/v1/settings/retention` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 只允许更新 `normal_days`、`normal_max_mb`、`cleanup_interval`；任何安全保留字段均拒绝 |
 | POST `/api/v1/settings/retention/cleanup` | Cookie 会话或读令牌 Bearer + `X-VPSGuard-Action: 1` | 立即只清理普通审计日志与过期普通事件；返回 `{removed,freed_bytes}` |
 | GET `/api/v1/settings/notifications` | Cookie 会话或读令牌 Bearer | 返回脱敏后的动态通知渠道列表、本地白名单前缀与冷却时长（绝不回显密钥/Token 明文） |
-| POST `/api/v1/settings/notifications` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增通知渠道（飞书机器人/飞书自建应用 `feishu:app`/钉钉/企微/短信/Telegram/Slack/Webhook），持久化到 `StateDir/notifications.json`（0600），记入安全审计 |
+| POST `/api/v1/settings/notifications` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增通知渠道（飞书机器人/飞书自建应用 `feishu:app` 均发送 Card JSON 2.0 语义色结构化卡片，按严重级别优先展示并剥离请求路径中的查询参数与凭据段，配置 `hub.public_url` 后在 Hub/探针/`test-notify` 均渲染看台按钮，自定义机器人关键词校验需匹配 `VPSGuard` 等卡片词；钉钉/企微/短信/Telegram/Slack/Webhook），持久化到 `StateDir/notifications.json`（0600），记入安全审计 |
 | PUT `/api/v1/settings/notifications/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 更新通知渠道；留空敏感字段（URL/密钥/Token/已脱敏请求头）自动沿用原值，记入安全审计 |
 | DELETE `/api/v1/settings/notifications/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 删除通知渠道，记入安全审计 |
 | POST `/api/v1/settings/notifications/{id}/test` | 管理员会话 + `X-VPSGuard-Action: 1` | 通过该渠道发送一条 P2 测试消息（单渠道 10s 限频），返回 `{ok,error?}` 并记入安全审计 |

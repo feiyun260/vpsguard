@@ -169,3 +169,25 @@ func TestHMACSMSRejectsDuplicateKeysAndURLTemplates(t *testing.T) {
 		t.Fatal("accepted templated URL")
 	}
 }
+
+func TestHubPublicURLValidation(t *testing.T) {
+	cfg := Defaults()
+	cfg.Hub.PublicURL = "https://hub.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid https public_url rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"http://hub.example.com",
+		"https://user" + ":demo@" + "hub.example.com",
+		"https://hub.example.com?",
+		"https://hub.example.com#",
+		"https://hub.example.com/?token=abc",
+		"https://hub.example.com/#frag",
+		"https://hub.example.com/ trailing",
+	} {
+		cfg.Hub.PublicURL = bad
+		if cfg.Validate() == nil {
+			t.Fatalf("invalid hub.public_url accepted: %q", bad)
+		}
+	}
+}

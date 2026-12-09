@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"vpsguard/internal/config"
 	"vpsguard/internal/model"
@@ -74,8 +75,9 @@ func TestChannelFormatsAndRedirects(t *testing.T) {
 			timestamp := strconv.FormatInt(at.Unix(), 10)
 			algorithm := hmac.New(sha256.New, []byte(timestamp+"\n"+secret))
 			want := base64.StdEncoding.EncodeToString(algorithm.Sum(nil))
-			if payload["timestamp"] != timestamp || payload["sign"] != want || payload["msg_type"] != "text" {
-				t.Errorf("invalid Feishu signature or body")
+			card, ok := payload["card"].(map[string]any)
+			if payload["timestamp"] != timestamp || payload["sign"] != want || payload["msg_type"] != "interactive" || !ok || card["schema"] != "2.0" {
+				t.Errorf("invalid Feishu interactive card signature or body: %#v", payload)
 			}
 			fmt.Fprint(w, `{"code":0}`)
 		case "/sms":
@@ -280,5 +282,257 @@ func TestHMACSMSExactResponseKeys(t *testing.T) {
 				t.Fatal("explicit rejection accepted")
 			}
 		})
+	}
+}
+
+func TestFeishuCardSchemaSemanticsAndAppDelivery(t *testing.T) {
+	at := time.Unix(1800000000, 0).UTC()
+
+	// 1. Header semantic color mapping
+	p0Card := buildFeishuCard([]model.Event{{Severity: model.P0, Rule: "SQLI", NodeID: "node-1", TargetIP: "198.51.100.1", Message: "bad `sql` *drop*", Evidence: &model.EventEvidence{Method: "POST", Status: 200, Path: "/manage/report/goods"}}}, at, "https://hub.example.com")
+	if p0Card["schema"] != "2.0" {
+		t.Fatalf("expected schema 2.0, got %#v", p0Card["schema"])
+	}
+	header := p0Card["header"].(map[string]any)
+	if header["template"] != "red" {
+		t.Fatalf("P0 template = %v, want red", header["template"])
+	}
+	body := p0Card["body"].(map[string]any)
+	elems := body["elements"].([]map[string]any)
+	// Must include metrics + hr + event + hr + button column_set
+	if len(elems) != 5 || elems[4]["tag"] != "column_set" {
+		t.Fatalf("expected 5 elements ending with column_set button, got %d (%#v)", len(elems), elems)
+	}
+	eventMD := elems[2]["content"].(string)
+	if strings.Contains(eventMD, "`sql`") || !strings.Contains(eventMD, "SQL 注入") || !strings.Contains(eventMD, "/manage/report/goods") {
+		t.Fatalf("unexpected event markdown: %q", eventMD)
+	}
+
+	p1Card := buildFeishuCard([]model.Event{{Severity: model.P1, Rule: "ADMIN_BRUTE", NodeID: "node-2"}}, at, "http://insecure.example.com")
+	if p1Card["header"].(map[string]any)["template"] != "orange" {
+		t.Fatalf("P1 template want orange")
+	}
+	// Non-https dashboardURL must NOT produce a button.
+	p1Elems := p1Card["body"].(map[string]any)["elements"].([]map[string]any)
+	for _, el := range p1Elems {
+		if el["tag"] == "column_set" {
+			t.Fatal("non-https dashboard URL must not render open_url button")
+		}
+	}
+
+	testCard := buildFeishuCard([]model.Event{{Severity: model.P2, Rule: "TEST_NOTIFY", NodeID: "hub", Message: "ok"}}, at, "")
+	if testCard["header"].(map[string]any)["template"] != "green" {
+		t.Fatalf("TEST_NOTIFY template want green")
+	}
+
+	// 2. Overflow folding (>8 events)
+	many := make([]model.Event, 12)
+	for i := range many {
+		many[i] = model.Event{Severity: model.P0, Rule: "SQLI", NodeID: fmt.Sprintf("node-%d", i%5+1), Message: "alert"}
+	}
+	manyCard := buildFeishuCard(many, at, "")
+	manyJSON, _ := json.Marshal(manyCard)
+	if !strings.Contains(string(manyJSON), "其余 **4** 条事件已折叠") {
+		t.Fatalf("expected overflow summary for 12 events: %s", manyJSON)
+	}
+
+	// 3. End-to-end Feishu App interactive card delivery
+	var gotMsg map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"t-demo"}`))
+		case "/open-apis/im/v1/messages":
+			if r.URL.Query().Get("receive_id_type") != "chat_id" || r.Header.Get("Authorization") != "Bearer t-demo" {
+				http.Error(w, "bad auth", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gotMsg)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ch := config.Channel{Type: "feishu", Format: "app", Token: "cli_test", Secret: "sec-demo", ChatID: "oc_testroom"}
+	if err := sendWithBase(context.Background(), srv.Client(), srv.URL, ch, []model.Event{{Severity: model.P0, Rule: "RCE", NodeID: "node-1", Message: "shell probe"}}, at, "https://hub.example.com"); err != nil {
+		t.Fatalf("feishu app interactive send failed: %v", err)
+	}
+	if gotMsg["msg_type"] != "interactive" || gotMsg["receive_id"] != "oc_testroom" {
+		t.Fatalf("unexpected feishu app message envelope: %#v", gotMsg)
+	}
+	var parsedCard map[string]any
+	if err := json.Unmarshal([]byte(gotMsg["content"]), &parsedCard); err != nil || parsedCard["schema"] != "2.0" {
+		t.Fatalf("invalid interactive card JSON in content: %v %s", err, gotMsg["content"])
+	}
+}
+
+func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
+	at := time.Unix(1800000000, 0).UTC()
+
+	// 1. Mixed severities: 8 leading P2 events must NOT crowd out a trailing P0 event.
+	mixed := make([]model.Event, 0, 9)
+	for i := 0; i < 8; i++ {
+		mixed = append(mixed, model.Event{Severity: model.P2, Rule: "SCAN_404", NodeID: fmt.Sprintf("node-%d", i+1), Message: "noise"})
+	}
+	mixed = append(mixed, model.Event{
+		Severity: model.P0,
+		Rule:     "RCE",
+		NodeID:   "node-critical",
+		TargetIP: "203.0.113.9",
+		Message:  "<at id=\"all\">everyone</at> shell probe",
+		Evidence: &model.EventEvidence{
+			Method: "GET",
+			Status: 200,
+			Path:   "/api/v1/login;jsessionid=SECRET123?user=alice&session=abc#frag",
+		},
+	})
+	card := buildFeishuCard(mixed, at, "https://hub.example.com")
+	if card["header"].(map[string]any)["template"] != "red" {
+		t.Fatalf("mixed P2+P0 card template = %v, want red", card["header"].(map[string]any)["template"])
+	}
+	elems := card["body"].(map[string]any)["elements"].([]map[string]any)
+	firstEventMD := elems[2]["content"].(string)
+	if !strings.Contains(firstEventMD, "node-critical") || !strings.Contains(firstEventMD, "203.0.113.9") {
+		t.Fatalf("P0 event was not prioritized first: %q", firstEventMD)
+	}
+	// Path query, fragment, and matrix params must be stripped; <at> tags must be neutralized.
+	for _, leaked := range []string{"SECRET123", "user=alice", "session=abc", "#frag", "<at"} {
+		if strings.Contains(firstEventMD, leaked) {
+			t.Fatalf("sensitive or unsafe token %q leaked into card markdown: %q", leaked, firstEventMD)
+		}
+	}
+	if !strings.Contains(firstEventMD, "/api/v1/login") {
+		t.Fatalf("sanitized base path missing: %q", firstEventMD)
+	}
+
+	// 2. feishuSanitizePath strips URL userinfo/host, query, percent-encoded credentials, and JWT segments.
+	fullURL := (&url.URL{Scheme: "https", User: url.UserPassword("u", "p"), Host: "example.com", Path: "/admin/eyJaaa.bbb.ccc", RawQuery: "k=v"}).String()
+	if got := feishuSanitizePath(fullURL, 96); got != "/admin/[redacted]" {
+		t.Fatalf("feishuSanitizePath(full url+jwt) = %q, want /admin/[redacted]", got)
+	}
+	fullURLEncoded := "https://" + "example.com/a%3Fb/c%23d/e%3Bf"
+	if got := feishuSanitizePath(fullURLEncoded, 96); got != "/[redacted]/[redacted]/[redacted]" {
+		t.Fatalf("feishuSanitizePath(full url encoded delimiters) = %q, want /[redacted]/[redacted]/[redacted]", got)
+	}
+	malformedURL := "https://" + "u" + ":" + "p@[bad/secret@tail"
+	if got := feishuSanitizePath(malformedURL, 96); got != "[redacted]" {
+		t.Fatalf("feishuSanitizePath(malformed url) = %q, want [redacted]", got)
+	}
+	if got := feishuSanitizePath("https:///secret/path", 96); got != "[redacted]" {
+		t.Fatalf("feishuSanitizePath(hostless url) = %q, want [redacted]", got)
+	}
+	if got := feishuSanitizePath("https:opaque/secret", 96); got != "[redacted]" {
+		t.Fatalf("feishuSanitizePath(opaque url) = %q, want [redacted]", got)
+	}
+	if got := feishuSanitizePath("data:text/plain,secret", 96); got != "[redacted]" {
+		t.Fatalf("feishuSanitizePath(data scheme) = %q, want [redacted]", got)
+	}
+	schemeRel := (&url.URL{User: url.UserPassword("u", "p"), Host: "example.com", Path: "/reset/token=xyz/ok"}).String()
+	if got := feishuSanitizePath(schemeRel, 96); got != "/reset/[redacted]/ok" {
+		t.Fatalf("feishuSanitizePath(scheme-relative) = %q, want /reset/[redacted]/ok", got)
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/api/v1/auth/password=demo123/next", "/api/v1/auth/[redacted]/next"},
+		{"/api/v1/auth/password%3Ddemo123/next", "/api/v1/auth/[redacted]/next"},
+		{"/api/v1/u%40example.com/profile", "/api/v1/[redacted]/profile"},
+		{"/api/v1/reset/eyJaaa%2Ebbb%2Eccc", "/api/v1/reset/[redacted]"},
+		{"/api/v1/reset/eyJtruncatedpayload...", "/api/v1/reset/[redacted]"},
+		{"/api/v1/reset/eyJaaa%2Ebbb%ZZ", "/api/v1/reset/[redacted]"},
+		{"/api/v1/reset/%65yJaaa%2Ebbb%ZZ", "/api/v1/reset/[redacted]"},
+		{"/api/v1/login%3Fnext", "/api/v1/[redacted]"},
+		{"/api/v1/login%23anchor", "/api/v1/[redacted]"},
+		{"/api/v1/bad%ZZpassword%3D123/next", "/api/v1/[redacted]/next"},
+		{"/manage/report/goods", "/manage/report/goods"},
+	} {
+		if got := feishuSanitizePath(tc.in, 96); got != tc.want {
+			t.Fatalf("feishuSanitizePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2b. Actual detector/engine/firewall rules have localized labels.
+	for _, tc := range []struct {
+		rule string
+		want string
+	}{
+		{"SSH_KEY_ADDED", "SSH 公钥新增"},
+		{"SSH_UNKNOWN_KEY", "SSH 未知公钥登录"},
+		{"SSH_PASSWORD_LOGIN", "SSH 密码登录"},
+		{"BAN_FUSE", "封禁熔断触发"},
+		{"EVENT_LIMIT", "单轮事件超限"},
+		{"MANUAL_BAN", "手动封禁"},
+	} {
+		if got := feishuRuleLabel(tc.rule); got != tc.want {
+			t.Fatalf("feishuRuleLabel(%q) = %q, want %q", tc.rule, got, tc.want)
+		}
+	}
+
+	// 3. truncate() must strictly respect maximum byte length and valid UTF-8 (including invalid input bytes).
+	for _, tc := range []struct {
+		in  string
+		max int
+	}{
+		{"abcdef", 5},
+		{"abcdef", 3},
+		{"abcdef", 2},
+		{"你好世界测试字符串", 10},
+		{"你好世界测试字符串", 5},
+		{"你好世界测试字符串", 2},
+		{strings.Repeat("汉", 100), 260},
+		{"\xff\xfeabc", 16},
+		{"abc\xff\xfe" + strings.Repeat("x", 20), 8},
+	} {
+		out := truncate(tc.in, tc.max)
+		if len(out) > tc.max {
+			t.Fatalf("truncate(%q, %d) returned %d bytes (%q), exceeds max", tc.in, tc.max, len(out), out)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("truncate(%q, %d) returned invalid UTF-8: %q", tc.in, tc.max, out)
+		}
+	}
+
+	// 4. Feishu App API large (>12 KiB) echoed card response must still succeed.
+	eight := make([]model.Event, 8)
+	for i := range eight {
+		eight[i] = model.Event{
+			Severity: model.P0,
+			Rule:     "SQLI",
+			NodeID:   fmt.Sprintf("node-%d", i+1),
+			TargetIP: fmt.Sprintf("203.0.113.%d", i+10),
+			Message:  strings.Repeat("sql-injection-attempt-", 10),
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"t-large"}`))
+		case "/open-apis/im/v1/messages":
+			var req map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			// Simulate Feishu echoing the card content plus padding (>12 KiB total, above old 8 KiB cap).
+			echo := map[string]any{
+				"code": 0,
+				"msg":  "success",
+				"data": map[string]any{
+					"message_id": "om_large_reply",
+					"body": map[string]any{
+						"content": req["content"] + strings.Repeat(" ", 12*1024),
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(echo)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ch := config.Channel{Type: "feishu", Format: "app", Token: "cli_test", Secret: "sec-demo", ChatID: "oc_testroom"}
+	if err := sendWithBase(context.Background(), srv.Client(), srv.URL, ch, eight, at, "https://hub.example.com"); err != nil {
+		t.Fatalf("feishu app send failed on large (>12 KiB) echo response: %v", err)
 	}
 }

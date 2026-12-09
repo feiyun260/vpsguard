@@ -61,7 +61,7 @@ Set `notifications` to a list of channels. Keep the configuration file private. 
 
 | Type | Fields |
 | --- | --- |
-| `feishu` | `url`, optional signing `secret` |
+| `feishu` | `url` + optional signing `secret` (or `format: "app"` with `token`/`secret`/`chat_id`), sends Card JSON 2.0 interactive cards; optional `hub.public_url` (`https://`) adds a dashboard button in Hub, agent-direct, and `test-notify` deliveries (if a custom bot uses keyword security verification, use a keyword present in the card such as `VPSGuard`) |
 | `webhook` | `url`, optional `headers`, `format` of `generic`, `dingtalk`, `wecom` or `slack` |
 | `sms` | `url`, `headers`, `body`, optional signing `secret`, `format` of `json`, `form`, `raw` or `hmac-json` |
 | `telegram` | `token`, `chat_id` |
