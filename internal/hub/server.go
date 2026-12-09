@@ -112,6 +112,7 @@ type Hub struct {
 	triagePolicy      TriagePolicy
 	triageFromDisk    bool
 	triageGen         uint64
+	nodeRecordsSem    chan struct{}
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -124,6 +125,7 @@ func Open(cfg config.Config) (*Hub, error) {
 		feishuNotifyCh: make(chan []model.Event, 256),
 		aiCh:           make(chan []model.Event, 64),
 		ipGeoCh:        make(chan string, 256),
+		nodeRecordsSem: make(chan struct{}, 4),
 		state: data{
 			Nodes:          make(map[string]Node),
 			OfflineSent:    make(map[string]bool),
@@ -202,6 +204,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.Handle("POST /api/v1/events", h.writeAuth(h.events))
 	mux.Handle("POST /api/v1/commands/ack", h.writeAuth(h.ackCommand))
 	mux.HandleFunc("GET /api/v1/actions", h.protected(h.getNodeActions))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/records", h.protected(h.getNodeRecords))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/actions", h.adminWrite(h.createNodeAction))
 	mux.HandleFunc("GET /api/v1/settings/allowlist", h.protected(h.getAllowlist))
 	mux.HandleFunc("POST /api/v1/settings/allowlist", h.adminWrite(h.addAllowlistEntry))

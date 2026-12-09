@@ -20,7 +20,34 @@ const copy = {
   onlineNodes: ["在线节点", "Online nodes"], offlineNodes: ["离线节点", "Offline nodes"], pendingAlerts: ["待处理告警", "Pending alerts"], activeBans: ["活跃封禁", "Active bans"],
   reporting: ["心跳正常", "Reporting on time"], missing: ["心跳超时", "Heartbeat overdue"], notExpired: ["已上报且未到期", "Reported and not expired"],
   handledCount: ["已处置 {0}", "{0} handled"], allClear: ["全部已清零", "All clear"],
-  sections: ["看板分区", "Dashboard sections"], nodes: ["总览与节点", "Overview & nodes"], nodeList: ["节点列表", "Node list"], alerts: ["告警记录", "Alert history"], audit: ["操作审计", "Audit log"], retention: ["日志清理策略", "Log retention"],
+  sections: ["看板分区", "Dashboard sections"], nodes: ["总览与节点", "Overview & nodes"], nodeQuery: ["按节点查询", "Node query"], nodeList: ["节点列表", "Node list"], alerts: ["告警记录", "Alert history"], audit: ["操作审计", "Audit log"], retention: ["日志清理策略", "Log retention"],
+  nqDirectory: ["节点目录", "Node directory"], nqSwitchNode: ["切换节点", "Switch node"],
+  nqSearchNode: ["筛选节点", "Filter nodes"], nqSearchNodePh: ["搜索节点名、ID 或分组…", "Search alias, ID, or group…"],
+  nqNodeSummary: ["单节点统计", "Node summary"], nqViewSwitch: ["记录视图切换", "Record view"],
+  nqSearchRecordsPh: ["搜规则、IP、地域、路径、备注或操作人…", "Search rule, IP, region, path, note, or actor…"],
+  nqRefreshNode: ["刷新该节点", "Refresh node"],
+  nqViewAlerts: ["告警日志", "Alert logs"], nqViewHandled: ["处理记录", "Handling records"],
+  nqTotalUnit: ["共 {0} 条", "{0} total"],
+  nqHandledBreakdown: ["处置 {0} · 指令 {1} · 封禁 {2} · 审计 {3}", "{0} resolved · {1} cmds · {2} bans · {3} audits"],
+  nqSeverityFilter: ["告警级别", "Severity"], nqStatusFilter: ["处置状态", "Status"], nqStatusHandled: ["已处理", "Handled"],
+  nqRecordKind: ["记录类型", "Record type"], nqKindAll: ["全部记录", "All records"],
+  nqKindDisposition: ["告警处置", "Alert dispositions"], nqKindCommand: ["远程指令", "Remote commands"],
+  nqKindBan: ["活跃封禁", "Active bans"], nqKindAudit: ["关联审计", "Audit trail"],
+  nqNoNodeMatch: ["没有匹配的节点。", "No nodes match your search."],
+  nqSelectPrompt: ["请从左侧选择一台节点查看其告警日志与处理记录。", "Select a node to inspect its alert logs and handling records."],
+  nqNoNodeEvents: ["该节点当前筛选条件下没有告警日志。", "No alert logs match the current filter for this node."],
+  nqNoHandledRecords: ["该节点当前筛选条件下没有处理与封禁记录。", "No handling, ban, or audit records match this filter."],
+  nqArchivedBadge: ["永久取证归档", "Archived forensic"],
+  nqDispositionLabel: ["处置留痕", "Disposition"],
+  nqAiDetails: ["查看 AI 研判建议与排查步骤", "View AI triage advice & checklist"],
+  nqConfirmUnban: ["确认下发解封？", "Confirm unban?"], nqConfirmBtn: ["确认解封", "Confirm"],
+  nqLoadErr: ["加载节点记录失败：{0}", "Failed to load node records: {0}"],
+  nqOpenNodeTip: ["查看 {0} 的告警日志与处理记录", "Inspect alert logs & handling records for {0}"],
+  nqLastHeartbeat: ["最近心跳：{0}", "Last heartbeat: {0}"],
+  nqLoadingNode: ["正在加载该节点记录…", "Loading node records…"],
+  nqRecentIpCmd: ["该 IP 最近指令", "Latest command for IP"],
+  nqTruncatedHint: ["当前列表最多展示最近 500 条；输入关键词或切换条件可直接检索服务端归档。", "Showing up to 500 most recent entries; enter a keyword or filter to search server archives."],
+  nqPartialWarn: ["提示：部分底层归档日志文件读取受限或跳过超长行，当前展示结果可能不完整。", "Note: some archive log files could not be fully read or had oversized lines skipped; results may be partial."],
   latestPending: ["最新待处理告警", "Latest pending alerts"], allAlerts: ["查看全部告警", "View all alerts"], viewHandled: ["查看已处置记录", "View handled alerts"],
   all: ["全部", "All"], keyword: ["关键词", "Keyword"], search: ["规则、节点、IP、地域、服务商、详情或备注", "Rule, node, IP, region, ISP, details, or note"],
   ipPrivate: ["内网 / 本机", "Private / Local"],
@@ -377,6 +404,10 @@ let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEnd
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
 let resolveModalState=null, banModalState=null; // { nodeId, nodeLabel, ip, ttl, reason }
+let nodeQuerySelectedId="", nodeQueryFetchedId="", nodeQueryData=null, nodeQueryLoading=false, nodeQueryRequest=null;
+let nodeQueryView="alerts", nodeQuerySev="", nodeQueryStatus="", nodeQueryKind="all";
+let nodeQueryMobileOpen=false, nodeQueryConfirmUnbanIp="", nodeQuerySearchTimer=null, nodeQueryServerFiltered=false;
+let sessionGen=0;
 const selectedNodeIDs = new Set();
 const selectedAlertIDs = new Set();
 const notices = new Map();
@@ -388,7 +419,7 @@ function timestamp(value,isRelative=false){const el=element("time",isRelative?re
 const pill=(text,tone)=>element("span",text,`pill ${tone}`),mono=text=>element("span",text||"—","mono");
 function formatIPGeo(ip){
   if(!ip)return null;
-  const g=overview?.ip_geo?.[ip];
+  const g=overview?.ip_geo?.[ip]??nodeQueryData?.ip_geo?.[ip];
   if(!g)return null;
   if(g.private)return {loc:t("ipPrivate"),isp:"",asn:"",country_code:"",summary:t("ipPrivate")};
   const parts=[];
@@ -421,6 +452,25 @@ function ipCell(ip){
   return wrap;
 }
 function stacked(title,subtitle){const el=element("span");el.append(element("strong",title));if(subtitle)el.append(element("span",subtitle,"sub mono"));return el;}
+function nodeJumpButton(nodeObj, fallbackId, subText){
+  const nodeId=nodeObj?.node_id||fallbackId;
+  const label=nodeObj?nodeText(nodeObj):nodeId;
+  const btn=element("button",undefined,"node-link-btn");
+  btn.type="button";
+  btn.title=t("nqOpenNodeTip",label);
+  btn.append(stacked(label,subText));
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("width","14");svg.setAttribute("height","14");
+  svg.setAttribute("fill","none");svg.setAttribute("stroke","currentColor");svg.setAttribute("stroke-width","2");
+  svg.setAttribute("stroke-linecap","round");svg.setAttribute("stroke-linejoin","round");
+  svg.setAttribute("aria-hidden","true");svg.setAttribute("class","node-link-arrow");
+  const path=document.createElementNS("http://www.w3.org/2000/svg","path");
+  path.setAttribute("d","m9 6 6 6-6 6");
+  svg.append(path);
+  btn.append(svg);
+  btn.addEventListener("click",()=>openNodeQuery(nodeId));
+  return btn;
+}
 function named(names,code){return names.has(code)?stacked(names.get(code)[localeIndex()],code):mono(code);}
 function table(id,heading,columns,rows,empty){const root=$(id),scroll=element("div",undefined,"table-scroll");scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label",t(heading));const grid=element("table"),header=grid.createTHead().insertRow();for(const column of columns){const th=element("th",t(column));th.scope="col";header.append(th);}const body=grid.createTBody();if(!rows.length){const cell=body.insertRow().insertCell();cell.colSpan=columns.length;cell.className="empty";cell.textContent=t(empty);}for(const row of rows){const tr=body.insertRow();for(const item of row)tr.insertCell().append(item instanceof Node?item:item||"—");}scroll.append(grid);const old=root.firstElementChild,position=old?.scrollLeft??0,focused=document.activeElement===old;root.replaceChildren(scroll);scroll.scrollLeft=position;if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});}
 function nodeText(node){return node.alias||node.node_id;}
@@ -624,7 +674,7 @@ function renderNodesTable(visibleNodes, managedGroups, bansByNode, emptyKey){
       tdCheck.append(box);
     }
     const tdNode=tr.insertCell();tdNode.className="col-node";
-    tdNode.append(stacked(nodeText(n),n.alias&&n.alias!==n.node_id?n.node_id:""));
+    tdNode.append(nodeJumpButton(n,n.node_id,n.alias&&n.alias!==n.node_id?n.node_id:""));
     const tdGroup=tr.insertCell();
     if(writable){
       const sel=element("select",undefined,"group-select");
@@ -723,7 +773,7 @@ async function runSingleAlertAI(ev, btn, force=false, inDialog=false){
   writing=true;
   const origText=btn?.textContent;
   if(btn){btn.disabled=true;btn.textContent=t("aiRunning");}
-  if(inDialog){$("rd-error").hidden=true;}else notice("alerts-message");
+  if(inDialog){$("rd-error").hidden=true;}else notice(activeTab==="node-query"?"node-query-message":"alerts-message");
   try{
     const res=await request(`/api/v1/alerts/${encodeURIComponent(ev.id)}/analyze`,{method:"POST",body:{force}});
     await refreshOverview();
@@ -739,7 +789,7 @@ async function runSingleAlertAI(ev, btn, force=false, inDialog=false){
       $("rd-error").hidden=false;
       $("rd-error").textContent=t("aiAnalyzeErr",e.detail||e.message);
     }else{
-      notice("alerts-message","aiAnalyzeErr","danger",e.detail||e.message);
+      notice(activeTab==="node-query"?"node-query-message":"alerts-message","aiAnalyzeErr","danger",e.detail||e.message);
     }
   }finally{
     writing=false;
@@ -1050,7 +1100,7 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
     tr.insertCell().append(named(rules,e.rule));
     const n=byID.get(e.node_id);
     const tdNode=tr.insertCell();tdNode.className="col-node";
-    tdNode.append(n?stacked(nodeText(n),n.group||""):mono(e.node_id));
+    tdNode.append(n?nodeJumpButton(n,e.node_id,n.group||""):mono(e.node_id));
     const tdIP=tr.insertCell();tdIP.className="col-ip";
     tdIP.append(ipCell(e.target_ip));
     const detailCell=element("div");
@@ -1344,6 +1394,8 @@ function renderOverview(){
     renderBatchBar(scoped.nodes, managedGroups);
     renderNodesTable(scoped.nodes, managedGroups, bansByNode, empty(scopedActive?"noNodesInGroup":"noNodes"));
     renderPreviewFeed(pendingEvents, handledCount, byID, empty("noPendingAlerts"));
+  }else if(activeTab==="node-query"){
+    renderNodeQuery(scoped.nodes, scoped.events, byID, empty(scopedActive?"noNodesInGroup":"noNodes"));
   }else if(activeTab==="alerts"){
     renderAlertsSeveritySummary(scoped.events, scoped.nodes);
     const select=$("node"),selected=select.value;
@@ -2133,17 +2185,811 @@ async function queueRemoteUnban(node, ip, btn){
   finally{writing=false;btn.disabled=false;}
 }
 
-function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","alerts-message","bans-message","notify-message","ai-message","retention-message","triage-message"])renderNotice(id);}
+/* Per-node query workspace (Direction A: Master-Detail) */
+function clampUtf8Bytes(str, maxBytes){
+  const enc=new TextEncoder();
+  if(enc.encode(str).length<=maxBytes)return str;
+  let out="", used=0;
+  for(const ch of str){
+    const n=enc.encode(ch).length;
+    if(used+n>maxBytes)break;
+    out+=ch;
+    used+=n;
+  }
+  return out;
+}
+
+function abortNodeQuery(){
+  if(nodeQuerySearchTimer){clearTimeout(nodeQuerySearchTimer);nodeQuerySearchTimer=null;}
+  if(nodeQueryRequest){nodeQueryRequest.abort();nodeQueryRequest=null;}
+  nodeQueryLoading=false;
+}
+
+function openNodeQuery(nodeId){
+  if(!nodeId)return;
+  nodeQuerySelectedId=nodeId;
+  nodeQueryFetchedId="";
+  nodeQueryServerFiltered=false;
+  nodeQueryMobileOpen=false;
+  nodeQueryConfirmUnbanIp="";
+  if(nodeQueryData?.node?.node_id!==nodeId)nodeQueryData=null;
+  notice("node-query-message");
+  if(activeTab!=="node-query"){
+    // Switching tab triggers render() -> renderNodeQuery(), which performs the single fetch.
+    $("tab-node-query").click();
+  }else{
+    renderOverview();
+    loadNodeQueryRecords(nodeId);
+  }
+}
+
+function nodeQueryFilterKey(nodeId){
+  const kw=clampUtf8Bytes(($("nq-keyword")?.value||"").trim(),128);
+  return `${nodeId}|${nodeQueryView}|${nodeQuerySev}|${nodeQueryStatus}|${kw}`;
+}
+function nodeQueryHasActiveFilter(){
+  const kw=($("nq-keyword")?.value||"").trim();
+  return Boolean(kw||(nodeQueryView==="alerts"&&(nodeQuerySev||nodeQueryStatus)));
+}
+
+async function loadNodeQueryRecords(nodeId, {silent=false, serverFilter=false}={}){
+  if(!nodeId)return;
+  abortNodeQuery();
+  const ctrl=new AbortController();
+  nodeQueryRequest=ctrl;
+  nodeQueryFetchedId=nodeId;
+  const gen=sessionGen;
+  const reqFilterKey=serverFilter?nodeQueryFilterKey(nodeId):"";
+  if(!silent&&nodeQueryData?.node?.node_id!==nodeId){
+    nodeQueryLoading=true;
+    renderOverview();
+  }
+  const params=new URLSearchParams({limit:"500"});
+  if(serverFilter){
+    const kw=clampUtf8Bytes(($("nq-keyword")?.value||"").trim(),128);
+    if(kw)params.set("q",kw);
+    if(nodeQueryView==="alerts"){
+      if(nodeQuerySev)params.set("severity",nodeQuerySev);
+      if(nodeQueryStatus)params.set("status",nodeQueryStatus);
+    }
+  }
+  try{
+    const res=await request(`/api/v1/nodes/${encodeURIComponent(nodeId)}/records?${params.toString()}`,{signal:ctrl.signal});
+    if(gen!==sessionGen||nodeQueryRequest!==ctrl||nodeQuerySelectedId!==nodeId)return;
+    if(serverFilter&&reqFilterKey!==nodeQueryFilterKey(nodeId))return;
+    nodeQueryRequest=null;
+    nodeQueryData=res;
+    nodeQueryServerFiltered=serverFilter;
+    nodeQueryLoading=false;
+    if(!silent)notice("node-query-message");
+    const tr=res?.truncated;
+    const isTrunc=Boolean(tr&&(tr.events||tr.dispositions||tr.bans||tr.commands||tr.audits));
+    if(!serverFilter&&isTrunc&&nodeQueryHasActiveFilter()){
+      loadNodeQueryRecords(nodeId,{silent:true,serverFilter:true});
+      return;
+    }
+    if(activeTab==="node-query")renderOverview();
+  }catch(e){
+    if(e.name==="AbortError")return;
+    if(gen!==sessionGen||nodeQueryRequest!==ctrl)return;
+    nodeQueryRequest=null;
+    nodeQueryLoading=false;
+    if(e.status===401){
+      notice("login-message","expired");
+      expireSession();
+      return;
+    }
+    notice("node-query-message","nqLoadErr","danger",e.detail||e.message);
+    if(activeTab==="node-query")renderOverview();
+  }
+}
+
+function maybeTriggerNodeQueryServerSearch(){
+  if(!nodeQuerySelectedId)return;
+  const tr=nodeQueryData?.truncated;
+  const hasTrunc=Boolean(tr&&(tr.events||tr.dispositions||tr.bans||tr.commands||tr.audits));
+  if(!hasTrunc&&!nodeQueryServerFiltered)return;
+  if(nodeQuerySearchTimer)clearTimeout(nodeQuerySearchTimer);
+  const kw=($("nq-keyword")?.value||"").trim();
+  const needFilter=Boolean(kw||(nodeQueryView==="alerts"&&(nodeQuerySev||nodeQueryStatus)));
+  nodeQuerySearchTimer=setTimeout(()=>{
+    nodeQuerySearchTimer=null;
+    if(activeTab==="node-query"&&nodeQuerySelectedId){
+      loadNodeQueryRecords(nodeQuerySelectedId,{silent:true,serverFilter:needFilter});
+    }
+  },260);
+}
+
+async function executeNodeQueryUnban(node, ip, btn){
+  if(writing)return;
+  writing=true;
+  if(btn)btn.disabled=true;
+  notice("node-query-message");
+  try{
+    await request(`/api/v1/nodes/${encodeURIComponent(node.node_id)}/actions`,{method:"POST",body:{action:"unban",target_ip:ip}});
+    nodeQueryConfirmUnbanIp="";
+    await refreshOverview();
+    notice("node-query-message","remoteUnbanQueued","ok",nodeText(node),ip);
+  }catch(e){
+    notice("node-query-message","remoteActionErr","danger",e.detail||e.message);
+  }finally{
+    writing=false;
+    if(btn)btn.disabled=false;
+  }
+}
+
+function buildEvidenceRow(ev){
+  if(!ev.evidence||!(ev.evidence.path||ev.evidence.status||ev.evidence.action||ev.evidence.deploy_verified||ev.evidence.file_owner||ev.evidence.uniform_fallback))return null;
+  const evRow=element("div",undefined,"ev-evidence");
+  if(ev.evidence.status){
+    const blocked=[400,403,404,405,410,429,444,451].includes(ev.evidence.status);
+    const stText=blocked?t("evBlockedDoor",ev.evidence.status):t("evHttpStatus",ev.evidence.status);
+    const fullText=ev.evidence.bytes?`${stText} · ${bytes(ev.evidence.bytes)}`:stText;
+    evRow.append(pill(fullText,blocked?"ok":ev.evidence.status>=200&&ev.evidence.status<300?"warn":"neutral"));
+  }
+  if(ev.evidence.action==="banned")evRow.append(pill(t("evActBanned"),"ok"));
+  else if(ev.evidence.action==="dry_run")evRow.append(pill(t("evActDryRun"),"neutral"));
+  else if(ev.evidence.action==="protected")evRow.append(pill(t("evActProtected"),"info"));
+  if(ev.evidence.deploy_verified){
+    evRow.append(pill(t("evDeployVerified",ev.evidence.git_commit||"HEAD",ev.evidence.file_owner||"root"),"ok"));
+  }else if(ev.evidence.file_owner){
+    const webOwners=["www","www-data","_www","nginx","apache","apache2","httpd","http","php","php-fpm","caddy","lighttpd","nobody","daemon"];
+    evRow.append(pill(t("evFileOwner",ev.evidence.file_owner),webOwners.includes(String(ev.evidence.file_owner).toLowerCase())?"danger":"neutral"));
+  }
+  if(ev.evidence.uniform_fallback)evRow.append(pill(t("evUniformFallback"),"info"));
+  if(ev.evidence.path){
+    const pText=ev.evidence.method?`${ev.evidence.method} ${ev.evidence.path}`:ev.evidence.path;
+    evRow.append(element("span",pText,"ev-path"));
+  }
+  return evRow;
+}
+
+function renderNodeQuery(scopedNodes, scopedEvents, byID, emptyKey){
+  const rail=document.querySelector(".nq-rail");
+  const listRoot=$("nq-node-list");
+  const railCount=$("nq-rail-count");
+  const emptyBox=$("nq-empty-state");
+  const contentBox=$("nq-content");
+
+  const query=($("nq-node-search")?.value||"").trim().toLocaleLowerCase(lang);
+  const pendingByNode=new Map();
+  const p0PendingByNode=new Map();
+  for(const ev of scopedEvents){
+    if(isPendingAlert(ev)){
+      pendingByNode.set(ev.node_id,(pendingByNode.get(ev.node_id)??0)+1);
+      if(ev.severity==="P0")p0PendingByNode.set(ev.node_id,(p0PendingByNode.get(ev.node_id)??0)+1);
+    }
+  }
+
+  const matchedNodes=scopedNodes.filter(n=>{
+    if(!query)return true;
+    const hay=[n.alias,n.node_id,n.group].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+    return hay.includes(query);
+  });
+  railCount.textContent=query?`${number(matchedNodes.length)} / ${number(scopedNodes.length)}`:number(scopedNodes.length);
+
+  // Auto-select first node in scope if none selected or current selection left the group scope
+  if(scopedNodes.length&&(!nodeQuerySelectedId||!scopedNodes.some(n=>n.node_id===nodeQuerySelectedId))){
+    nodeQuerySelectedId=scopedNodes[0].node_id;
+    nodeQueryFetchedId="";
+    nodeQueryConfirmUnbanIp="";
+    if(nodeQueryData?.node?.node_id!==nodeQuerySelectedId){
+      nodeQueryData=null;
+      loadNodeQueryRecords(nodeQuerySelectedId);
+    }
+  }else if(!scopedNodes.length){
+    abortNodeQuery();
+    nodeQuerySelectedId="";
+    nodeQueryFetchedId="";
+    nodeQueryServerFiltered=false;
+    nodeQueryData=null;
+  }else if(nodeQuerySelectedId&&nodeQueryFetchedId!==nodeQuerySelectedId&&!nodeQueryLoading){
+    loadNodeQueryRecords(nodeQuerySelectedId);
+  }
+
+  const currentNode=byID.get(nodeQuerySelectedId)||scopedNodes.find(n=>n.node_id===nodeQuerySelectedId)||null;
+  if(rail)rail.dataset.open=String(nodeQueryMobileOpen);
+  const mobToggle=$("nq-mobile-toggle");
+  if(mobToggle)mobToggle.setAttribute("aria-expanded",String(nodeQueryMobileOpen));
+  const mobCur=$("nq-mobile-current");
+  if(mobCur)mobCur.textContent=currentNode?nodeText(currentNode):t("nqDirectory");
+
+  if(!matchedNodes.length){
+    listRoot.replaceChildren(element("div",t(scopedNodes.length?"nqNoNodeMatch":emptyKey),"empty"));
+  }else{
+    listRoot.replaceChildren(...matchedNodes.map(n=>{
+      const btn=element("button",undefined,"nq-node-item");
+      btn.type="button";
+      const active=n.node_id===nodeQuerySelectedId;
+      if(active)btn.setAttribute("aria-current","true");
+      const main=element("span",undefined,"nq-node-item-main");
+      main.append(element("span",undefined,`nq-dot ${n.online?"online":"offline"}`));
+      const textWrap=element("span",undefined,"nq-node-item-text");
+      textWrap.append(element("span",nodeText(n),"nq-node-item-name"));
+      const subParts=[n.node_id];
+      if(n.group)subParts.push(n.group);
+      textWrap.append(element("span",subParts.join(" · "),"nq-node-item-sub"));
+      main.append(textWrap);
+
+      const side=element("span",undefined,"nq-node-item-side");
+      const pend=pendingByNode.get(n.node_id)??0;
+      const p0p=p0PendingByNode.get(n.node_id)??0;
+      const cntTone=p0p>0?"danger":pend>0?"warn":"neutral";
+      side.append(element("span",number(pend),`nq-node-count ${cntTone}`));
+      if(n.supports_commands&&n.dry_run!==undefined){
+        side.append(element("span",t(n.dry_run?"modeDryRun":"modeLive"),"nq-node-mode"));
+      }
+      btn.append(main,side);
+      btn.addEventListener("click",()=>{
+        const wasMobileOpen=nodeQueryMobileOpen;
+        if(nodeQuerySelectedId===n.node_id){
+          nodeQueryMobileOpen=false;
+          renderOverview();
+          if(wasMobileOpen)$("nq-node-name")?.focus({preventScroll:true});
+          return;
+        }
+        nodeQuerySelectedId=n.node_id;
+        nodeQueryFetchedId="";
+        nodeQueryServerFiltered=false;
+        nodeQueryMobileOpen=false;
+        nodeQueryConfirmUnbanIp="";
+        nodeQueryData=null;
+        notice("node-query-message");
+        loadNodeQueryRecords(n.node_id);
+        renderOverview();
+        if(wasMobileOpen)$("nq-node-name")?.focus({preventScroll:true});
+      });
+      return btn;
+    }));
+  }
+
+  if(!currentNode){
+    contentBox.hidden=true;
+    emptyBox.hidden=false;
+    emptyBox.textContent=t(scopedNodes.length?"nqSelectPrompt":emptyKey);
+    return;
+  }
+
+  emptyBox.hidden=true;
+  contentBox.hidden=false;
+
+  const rec=(nodeQueryData?.node?.node_id===currentNode.node_id)?nodeQueryData:null;
+  const nodeObj=rec?.node||currentNode;
+
+  // Hero header
+  $("nq-status-dot").className=`nq-dot ${nodeObj.online?"online":"offline"}`;
+  $("nq-node-name").textContent=nodeText(nodeObj);
+  $("nq-node-id").textContent=nodeObj.node_id;
+  const grpEl=$("nq-node-group");
+  if(nodeObj.group){
+    grpEl.hidden=false;
+    grpEl.textContent=nodeObj.group;
+  }else{
+    grpEl.hidden=true;
+  }
+  const meta=$("nq-hero-meta");
+  const metaNodes=[pill(t(nodeObj.online?"online":"offline"),nodeObj.online?"ok":"warn")];
+  if(nodeObj.supports_commands&&nodeObj.dry_run!==undefined){
+    metaNodes.push(pill(t(nodeObj.dry_run?"modeDryRun":"modeLive"),nodeObj.dry_run?"neutral":"ok"));
+  }
+  if(nodeObj.last_seen){
+    const hbWrap=element("span",undefined,"nq-hb-wrap");
+    hbWrap.append(t("nqLastHeartbeat",""),timestamp(nodeObj.last_seen,true));
+    metaNodes.push(hbWrap);
+  }
+  meta.replaceChildren(...metaNodes);
+
+  // Compute summary (prefer backend full summary; fallback to overview slice while loading)
+  const fallbackEvents=scopedEvents.filter(e=>e.node_id===currentNode.node_id);
+  const eventsList=rec?.events??fallbackEvents;
+  const dispList=rec?.dispositions??fallbackEvents.filter(e=>e.status==="resolved"||e.status==="ignored"||e.status==="investigating");
+  const bansList=rec?.bans??((currentNode.bans??[]).filter(b=>!b.dry_run&&(b.permanent||Date.parse(b.expires_at)>Date.now())));
+  const cmdsList=rec?.commands??((overview?.commands??[]).filter(c=>c.node_id===currentNode.node_id));
+  const auditsList=rec?.audits??[];
+  const dispCount=dispList.length;
+  const sum=rec?.summary||{
+    total_events: fallbackEvents.length,
+    pending_events: fallbackEvents.filter(isPendingAlert).length,
+    handled_events: fallbackEvents.filter(e=>!isPendingAlert(e)).length,
+    p0_total: fallbackEvents.filter(e=>e.severity==="P0").length,
+    p0_pending: fallbackEvents.filter(e=>e.severity==="P0"&&isPendingAlert(e)).length,
+    p1_total: fallbackEvents.filter(e=>e.severity==="P1").length,
+    p1_pending: fallbackEvents.filter(e=>e.severity==="P1"&&isPendingAlert(e)).length,
+    p2_total: fallbackEvents.filter(e=>e.severity==="P2").length,
+    p2_pending: fallbackEvents.filter(e=>e.severity==="P2"&&isPendingAlert(e)).length,
+    active_bans: bansList.length,
+    command_count: cmdsList.length,
+    audit_count: auditsList.length,
+    handled_count: dispCount+cmdsList.length+bansList.length+auditsList.length,
+  };
+  const handledTotal=rec?sum.handled_count:(dispCount+cmdsList.length+bansList.length+auditsList.length);
+  const kpiDispCount=rec?Math.max(sum.handled_count-sum.command_count-sum.active_bans-sum.audit_count,0):dispCount;
+
+  // 4 Interactive KPI cards
+  const kpiDefs=[
+    {key:"P0",cls:"sev-p0",title:t("sevP0Title"),badge:"P0",badgeTone:"danger",val:sum.p0_pending,unit:t("pendingUnit"),sub:t("nqTotalUnit",number(sum.p0_total)),active:nodeQueryView==="alerts"&&nodeQuerySev==="P0",onClick:()=>{nodeQueryView="alerts";nodeQuerySev=nodeQuerySev==="P0"?"":"P0";renderOverview();maybeTriggerNodeQueryServerSearch();}},
+    {key:"P1",cls:"sev-p1",title:t("sevP1Title"),badge:"P1",badgeTone:"warn",val:sum.p1_pending,unit:t("pendingUnit"),sub:t("nqTotalUnit",number(sum.p1_total)),active:nodeQueryView==="alerts"&&nodeQuerySev==="P1",onClick:()=>{nodeQueryView="alerts";nodeQuerySev=nodeQuerySev==="P1"?"":"P1";renderOverview();maybeTriggerNodeQueryServerSearch();}},
+    {key:"P2",cls:"sev-p2",title:t("sevP2Title"),badge:"P2",badgeTone:"info",val:sum.p2_pending,unit:t("pendingUnit"),sub:t("nqTotalUnit",number(sum.p2_total)),active:nodeQueryView==="alerts"&&nodeQuerySev==="P2",onClick:()=>{nodeQueryView="alerts";nodeQuerySev=nodeQuerySev==="P2"?"":"P2";renderOverview();maybeTriggerNodeQueryServerSearch();}},
+    {key:"handled",cls:"handled",title:t("nqViewHandled"),badge:number(sum.active_bans)+" "+t("activeBans"),badgeTone:sum.active_bans>0?"danger":"neutral",val:handledTotal,unit:"",sub:t("nqHandledBreakdown",number(kpiDispCount),number(sum.command_count),number(sum.active_bans),number(sum.audit_count)),active:nodeQueryView==="handled",onClick:()=>{nodeQueryView="handled";renderOverview();}},
+  ];
+  $("nq-kpis").replaceChildren(...kpiDefs.map(k=>{
+    const btn=element("button",undefined,`nq-kpi ${k.cls}`);
+    btn.type="button";
+    btn.setAttribute("aria-pressed",String(k.active));
+    const lbl=element("span",undefined,"nq-kpi-label");
+    lbl.append(element("span",k.title),pill(k.badge,k.badgeTone));
+    const valRow=element("span",undefined,"nq-kpi-value");
+    valRow.append(element("strong",number(k.val)));
+    if(k.unit)valRow.append(element("span",k.unit,"muted"));
+    const subEl=element("span",undefined,"nq-kpi-sub");
+    for(const part of String(k.sub).split(" · ")){
+      subEl.append(element("span",part,"nq-kpi-sub-item"));
+    }
+    btn.append(lbl,valRow,subEl);
+    btn.addEventListener("click",k.onClick);
+    return btn;
+  }));
+
+  // Sub-view segmented switcher
+  const viewDefs=[
+    {id:"alerts",label:t("nqViewAlerts"),count:sum.total_events},
+    {id:"handled",label:t("nqViewHandled"),count:handledTotal},
+  ];
+  $("nq-view-pills").replaceChildren(...viewDefs.map(v=>{
+    const btn=element("button",undefined,"nq-seg-btn");
+    btn.type="button";
+    btn.setAttribute("aria-pressed",String(nodeQueryView===v.id));
+    btn.append(element("span",v.label),element("span",number(v.count),"nq-seg-count"));
+    btn.addEventListener("click",()=>{
+      if(nodeQueryView===v.id)return;
+      nodeQueryView=v.id;
+      nodeQueryConfirmUnbanIp="";
+      renderOverview();
+      maybeTriggerNodeQueryServerSearch();
+    });
+    return btn;
+  }));
+
+  const filterBar=$("nq-filter-bar");
+  const scopeNote=$("nq-scope-note");
+  const recordsBody=$("nq-records-body");
+  const kw=($("nq-keyword")?.value||"").trim().toLocaleLowerCase(lang);
+
+  if(scopeNote){
+    const notes=[];
+    if(rec?.warnings?.length)notes.push(t("nqPartialWarn"));
+    const tr=rec?.truncated;
+    if(tr&&(tr.events||tr.dispositions||tr.bans||tr.commands||tr.audits))notes.push(t("nqTruncatedHint"));
+    scopeNote.hidden=!notes.length;
+    scopeNote.textContent=notes.join(" ");
+  }
+
+  if(nodeQueryLoading&&!rec){
+    filterBar.replaceChildren();
+    recordsBody.replaceChildren(element("div",t("nqLoadingNode"),"empty"));
+    return;
+  }
+
+  if(nodeQueryView==="alerts"){
+    renderNodeQueryAlertFilters(filterBar, eventsList, sum);
+    renderNodeQueryAlertCards(recordsBody, nodeObj, eventsList, cmdsList, kw);
+  }else{
+    renderNodeQueryHandledFilters(filterBar, dispList, cmdsList, bansList, auditsList);
+    renderNodeQueryHandledCards(recordsBody, nodeObj, dispList, cmdsList, bansList, auditsList, kw);
+  }
+}
+
+function renderNodeQueryAlertFilters(container, eventsList, sum){
+  const sevWrap=element("div",undefined,"nq-filter-group");
+  sevWrap.append(element("span",t("nqSeverityFilter"),"nq-filter-label"));
+  const sevSeg=element("div",undefined,"nq-seg-group");
+  sevSeg.setAttribute("role","group");
+  sevSeg.setAttribute("aria-label",t("nqSeverityFilter"));
+  const sevTotals={"":sum.total_events,P0:sum.p0_total,P1:sum.p1_total,P2:sum.p2_total};
+  for(const [val,lbl] of [["",t("all")],["P0","P0"],["P1","P1"],["P2","P2"]]){
+    const cnt=nodeQueryServerFiltered?sevTotals[val]:(val?eventsList.filter(e=>e.severity===val).length:eventsList.length);
+    const btn=element("button",undefined,"nq-seg-btn");
+    btn.type="button";
+    btn.setAttribute("aria-pressed",String(nodeQuerySev===val));
+    btn.append(element("span",lbl),element("span",number(cnt),"nq-seg-count"));
+    btn.addEventListener("click",()=>{nodeQuerySev=val;renderOverview();maybeTriggerNodeQueryServerSearch();});
+    sevSeg.append(btn);
+  }
+  sevWrap.append(sevSeg);
+
+  const stWrap=element("div",undefined,"nq-filter-group");
+  stWrap.append(element("span",t("nqStatusFilter"),"nq-filter-label"));
+  const stSeg=element("div",undefined,"nq-seg-group");
+  stSeg.setAttribute("role","group");
+  stSeg.setAttribute("aria-label",t("nqStatusFilter"));
+  const isEvPending=e=>!e.archived&&(alertStatusOf(e)==="open"||alertStatusOf(e)==="investigating");
+  const isEvHandled=e=>e.status==="resolved"||e.status==="ignored";
+  for(const [val,lbl,cnt] of [
+    ["",t("all"),nodeQueryServerFiltered?sum.total_events:eventsList.length],
+    ["pending",t("stPending"),nodeQueryServerFiltered?sum.pending_events:eventsList.filter(isEvPending).length],
+    ["handled",t("nqStatusHandled"),nodeQueryServerFiltered?sum.handled_events:eventsList.filter(isEvHandled).length],
+  ]){
+    const btn=element("button",undefined,"nq-seg-btn");
+    btn.type="button";
+    btn.setAttribute("aria-pressed",String(nodeQueryStatus===val));
+    btn.append(element("span",lbl),element("span",number(cnt),"nq-seg-count"));
+    btn.addEventListener("click",()=>{nodeQueryStatus=val;renderOverview();maybeTriggerNodeQueryServerSearch();});
+    stSeg.append(btn);
+  }
+  stWrap.append(stSeg);
+  container.replaceChildren(sevWrap,stWrap);
+}
+
+function renderNodeQueryAlertCards(container, nodeObj, eventsList, cmdsList, kw){
+  const writable=canWriteAdmin();
+  const isEvPending=e=>!e.archived&&(alertStatusOf(e)==="open"||alertStatusOf(e)==="investigating");
+  const isEvHandled=e=>e.status==="resolved"||e.status==="ignored";
+
+  const filtered=nodeQueryServerFiltered?eventsList:eventsList.filter(e=>{
+    if(nodeQuerySev&&e.severity!==nodeQuerySev)return false;
+    if(nodeQueryStatus==="pending"&&!isEvPending(e))return false;
+    if(nodeQueryStatus==="handled"&&!isEvHandled(e))return false;
+    if(kw){
+      const geo=formatIPGeo(e.target_ip);
+      const hay=[
+        e.id,e.rule,...(rules.get(e.rule)??[]),e.target_ip,geo?.loc,geo?.isp,geo?.asn,
+        e.message,e.note,e.updated_by,e.resolution,e.status,resolutionLabel(e.resolution),
+        e.evidence?.method,e.evidence?.path,e.evidence?.file_owner,e.evidence?.git_commit,e.ai?.summary
+      ].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+      if(!hay.includes(kw))return false;
+    }
+    return true;
+  });
+
+  if(!filtered.length){
+    container.replaceChildren(element("div",t("nqNoNodeEvents"),"empty"));
+    return;
+  }
+
+  container.replaceChildren(...filtered.map(e=>{
+    const card=element("article",undefined,`nq-card sev-${e.severity||"P2"}`);
+    const head=element("div",undefined,"nq-card-head");
+    const left=element("div",undefined,"nq-card-left");
+    left.append(
+      pill(e.severity,{P0:"danger",P1:"warn",P2:"info"}[e.severity]??"neutral"),
+      element("span",ruleLabel(e.rule),"nq-card-title")
+    );
+    if(e.archived&&!e.status){
+      left.append(pill(t("nqArchivedBadge"),"neutral"));
+    }else{
+      const st=alertStatusOf(e);
+      left.append(pill(t(statusCopyKey[st]??"stOpen"),statusTone[st]??"neutral"));
+      const resText=resolutionLabel(e.resolution);
+      if(resText)left.append(pill(resText,"neutral"));
+      if(e.archived)left.append(pill(t("nqArchivedBadge"),"neutral"));
+    }
+    head.append(left,timestamp(e.at));
+    card.append(head);
+
+    const meta=element("div",undefined,"nq-card-meta");
+    if(e.target_ip){
+      meta.append(mono(e.target_ip));
+      const geo=formatIPGeo(e.target_ip);
+      if(geo?.summary)meta.append(element("span",geo.summary,"ip-geo-inline"));
+    }
+    if(e.id)meta.append(element("span",e.id,"mono"));
+    if(meta.childNodes.length)card.append(meta);
+
+    if(e.message)card.append(element("div",e.message,"nq-card-msg"));
+
+    const evRow=buildEvidenceRow(e);
+    if(evRow)card.append(evRow);
+
+    const latestIpCmd=e.target_ip?cmdsList.find(c=>c.target_ip===e.target_ip):null;
+    if(latestIpCmd){
+      const cmdTone={pending:"info",applied:"ok",dry_run:"warn",failed:"danger",expired:"neutral"}[latestIpCmd.status]??"neutral";
+      const cmdKey={pending:"cmdStatusPending",applied:"cmdStatusApplied",dry_run:"cmdStatusDryRun",failed:"cmdStatusFailed",expired:"cmdStatusExpired"}[latestIpCmd.status]??"cmdStatusPending";
+      const actKey=latestIpCmd.action==="unban"?"cmdActionUnban":"cmdActionBan";
+      const cmdBar=element("div",undefined,"nq-recent-cmd");
+      cmdBar.append(
+        element("span",t("nqRecentIpCmd")),
+        pill(`${t(actKey)} · ${t(cmdKey)}`,cmdTone),
+        timestamp(latestIpCmd.updated_at||latestIpCmd.created_at,true)
+      );
+      card.append(cmdBar);
+    }
+
+    if(e.note||e.updated_by||e.resolution||e.ai){
+      const chain=element("div",undefined,"nq-chain");
+      const chHead=element("div",undefined,"nq-chain-head");
+      const chLeft=element("div",undefined,"nq-chain-left");
+      chLeft.append(element("strong",t("nqDispositionLabel")));
+      const resText=resolutionLabel(e.resolution);
+      if(resText)chLeft.append(pill(resText,"ok"));
+      chHead.append(chLeft);
+      if(e.updated_by||e.updated_at){
+        const parts=[];
+        if(e.updated_by)parts.push(e.updated_by);
+        if(e.updated_at)parts.push(relative(e.updated_at));
+        chHead.append(element("span",parts.join(" · "),"muted mono"));
+      }
+      chain.append(chHead);
+      if(e.note)chain.append(element("div",e.note,"nq-chain-note"));
+      if(e.ai){
+        const det=element("details",undefined,"nq-ai-details");
+        const [vKey,vTone]=verdictMeta[e.ai.verdict]??["verdictReview","info"];
+        const sumEl=element("summary",t("nqAiDetails"));
+        det.append(sumEl);
+        const aiBox=element("div",undefined,"ai-inline");
+        const aiHead=element("div",undefined,"ai-inline-head");
+        aiHead.append(pill(t(vKey),vTone),element("span",e.ai.model||e.ai.provider_name||"AI","muted mono"));
+        aiBox.append(aiHead,element("div",e.ai.summary,"ai-inline-summary"));
+        if(e.ai.steps?.length){
+          const ol=element("ol",undefined,"ai-inline-steps");
+          for(const s of e.ai.steps)ol.append(element("li",s));
+          aiBox.append(ol);
+        }
+        det.append(aiBox);
+        chain.append(det);
+      }
+      card.append(chain);
+    }
+
+    if(writable&&e.id&&!e.archived){
+      const foot=element("div",undefined,"nq-card-foot");
+      const ops=element("div",undefined,"row-actions");
+      const st=alertStatusOf(e);
+      if(isEvPending(e)){
+        if(e.severity==="P0"){
+          const bHandle=element("button",t("btnHandle"),"primary");bHandle.type="button";
+          bHandle.addEventListener("click",()=>openResolveDialog([e],"resolved"));
+          ops.append(bHandle);
+          if(st!=="investigating"){
+            const bInv=element("button",t("markInvestigating"));bInv.type="button";
+            bInv.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"investigating"},bInv,"node-query-message"));
+            ops.append(bInv);
+          }
+        }else{
+          const bRes=element("button",t("markResolved"));bRes.type="button";
+          bRes.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"resolved",resolution:e.severity==="P2"?"normal_deploy":""},bRes,"node-query-message"));
+          const bIgn=element("button",t("markIgnored"));bIgn.type="button";
+          bIgn.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"ignored",resolution:"false_positive"},bIgn,"node-query-message"));
+          const bNote=element("button",t("btnHandle"));bNote.type="button";
+          bNote.addEventListener("click",()=>openResolveDialog([e],"resolved"));
+          ops.append(bRes,bIgn,bNote);
+        }
+      }else{
+        const bReopen=element("button",t("reopenAlert"));bReopen.type="button";
+        bReopen.addEventListener("click",()=>submitAlertStatus({event_ids:[e.id],status:"open"},bReopen,"node-query-message"));
+        const bEdit=element("button",t("editNote"));bEdit.type="button";
+        bEdit.addEventListener("click",()=>openResolveDialog([e],st));
+        ops.append(bReopen,bEdit);
+      }
+      if(overview?.ai_ready&&!e.ai&&isEvPending(e)){
+        const bAI=element("button",t("runAiTriage"));bAI.type="button";
+        bAI.addEventListener("click",()=>runSingleAlertAI(e,bAI,false,false));
+        ops.append(bAI);
+      }
+      if(e.target_ip){
+        const inAllowlist=(overview?.allowlist??[]).some(a=>a.cidr===e.target_ip);
+        if(inAllowlist){
+          ops.append(pill(t("allowlistedBadge"),"ok"));
+        }else{
+          const bBan=element("button",t("banIpBtn"),"danger-btn");bBan.type="button";
+          bBan.addEventListener("click",()=>openBanDialog(nodeObj,e.target_ip,ruleLabel(e.rule)));
+          ops.append(bBan);
+        }
+      }
+      foot.append(ops);
+      card.append(foot);
+    }
+
+    return card;
+  }));
+}
+
+function renderNodeQueryHandledFilters(container, dispList, cmdsList, bansList, auditsList){
+  const dispCount=dispList.length;
+  const totalCount=dispCount+cmdsList.length+bansList.length+auditsList.length;
+  const wrap=element("div",undefined,"nq-filter-group");
+  wrap.append(element("span",t("nqRecordKind"),"nq-filter-label"));
+  const seg=element("div",undefined,"nq-seg-group");
+  seg.setAttribute("role","group");
+  seg.setAttribute("aria-label",t("nqRecordKind"));
+  for(const [val,lblKey,cnt] of [
+    ["all","nqKindAll",totalCount],
+    ["disposition","nqKindDisposition",dispCount],
+    ["command","nqKindCommand",cmdsList.length],
+    ["ban","nqKindBan",bansList.length],
+    ["audit","nqKindAudit",auditsList.length],
+  ]){
+    const btn=element("button",undefined,"nq-seg-btn");
+    btn.type="button";
+    btn.setAttribute("aria-pressed",String(nodeQueryKind===val));
+    btn.append(element("span",t(lblKey)),element("span",number(cnt),"nq-seg-count"));
+    btn.addEventListener("click",()=>{nodeQueryKind=val;nodeQueryConfirmUnbanIp="";renderOverview();});
+    seg.append(btn);
+  }
+  wrap.append(seg);
+  container.replaceChildren(wrap);
+}
+
+function renderNodeQueryHandledCards(container, nodeObj, dispList, cmdsList, bansList, auditsList, kw){
+  const writable=canWriteAdmin();
+  const entries=[];
+  const filterKw=nodeQueryServerFiltered?"":kw;
+
+  if(nodeQueryKind==="all"||nodeQueryKind==="disposition"){
+    for(const e of dispList){
+      const at=e.updated_at||e.at;
+      if(filterKw){
+        const geo=formatIPGeo(e.target_ip);
+        const hay=[e.id,e.rule,...(rules.get(e.rule)??[]),e.target_ip,geo?.summary,e.note,e.updated_by,e.resolution,resolutionLabel(e.resolution),e.message,e.evidence?.path,e.evidence?.method,e.evidence?.git_commit].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+        if(!hay.includes(filterKw))continue;
+      }
+      entries.push({kind:"disposition",at,data:e});
+    }
+  }
+  if(nodeQueryKind==="all"||nodeQueryKind==="command"){
+    for(const c of cmdsList){
+      const at=c.updated_at||c.created_at;
+      if(filterKw){
+        const geo=formatIPGeo(c.target_ip);
+        const hay=[c.id,c.action,c.target_ip,geo?.summary,c.status,c.reason,c.message,c.requested_by,c.ttl].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+        if(!hay.includes(filterKw))continue;
+      }
+      entries.push({kind:"command",at,data:c});
+    }
+  }
+  if(nodeQueryKind==="all"||nodeQueryKind==="ban"){
+    for(const b of bansList){
+      const at=b.created_at;
+      if(filterKw){
+        const geo=formatIPGeo(b.ip);
+        const hay=[b.ip,geo?.summary,b.rule,...(rules.get(b.rule)??[]),b.reason,b.backend].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+        if(!hay.includes(filterKw))continue;
+      }
+      entries.push({kind:"ban",at,data:b});
+    }
+  }
+  if(nodeQueryKind==="all"||nodeQueryKind==="audit"){
+    for(const a of auditsList){
+      const at=a.at;
+      if(filterKw){
+        const actLabel=actions.has(a.action)?actions.get(a.action).join(" "):a.action;
+        const hay=[a.action,actLabel,a.actor,a.source_ip,a.result,a.detail,a.level].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+        if(!hay.includes(filterKw))continue;
+      }
+      entries.push({kind:"audit",at,data:a});
+    }
+  }
+
+  entries.sort((a,b)=>(Date.parse(b.at)||0)-(Date.parse(a.at)||0));
+
+  if(!entries.length){
+    container.replaceChildren(element("div",t("nqNoHandledRecords"),"empty"));
+    return;
+  }
+
+  container.replaceChildren(...entries.map(item=>{
+    const card=element("article",undefined,`nq-card kind-${item.kind}`);
+    const head=element("div",undefined,"nq-card-head");
+    const left=element("div",undefined,"nq-card-left");
+
+    if(item.kind==="disposition"){
+      const e=item.data;
+      const st=alertStatusOf(e);
+      left.append(
+        pill(t("nqKindDisposition"),"ok"),
+        pill(e.severity,{P0:"danger",P1:"warn",P2:"info"}[e.severity]??"neutral"),
+        element("span",ruleLabel(e.rule),"nq-card-title"),
+        pill(t(statusCopyKey[st]??"stResolved"),statusTone[st]??"ok")
+      );
+      const resText=resolutionLabel(e.resolution);
+      if(resText)left.append(pill(resText,"neutral"));
+      head.append(left,timestamp(item.at));
+      card.append(head);
+
+      const meta=element("div",undefined,"nq-card-meta");
+      if(e.target_ip){
+        meta.append(mono(e.target_ip));
+        const geo=formatIPGeo(e.target_ip);
+        if(geo?.summary)meta.append(element("span",geo.summary,"ip-geo-inline"));
+      }
+      if(e.updated_by)meta.append(element("span",`${t("actor")}: ${e.updated_by}`));
+      if(meta.childNodes.length)card.append(meta);
+      if(e.note||e.message)card.append(element("div",e.note||e.message,"nq-card-msg"));
+    }else if(item.kind==="command"){
+      const c=item.data;
+      const cmdTone={pending:"info",applied:"ok",dry_run:"warn",failed:"danger",expired:"neutral"}[c.status]??"neutral";
+      const cmdKey={pending:"cmdStatusPending",applied:"cmdStatusApplied",dry_run:"cmdStatusDryRun",failed:"cmdStatusFailed",expired:"cmdStatusExpired"}[c.status]??"cmdStatusPending";
+      left.append(
+        pill(t("nqKindCommand"),"info"),
+        pill(t(c.action==="unban"?"cmdActionUnban":"cmdActionBan"),c.action==="ban"?"danger":"info"),
+        pill(t(cmdKey),cmdTone)
+      );
+      if(c.ttl)left.append(pill(c.ttl==="permanent"?t("banPermanent"):c.ttl,"neutral mono"));
+      head.append(left,timestamp(item.at));
+      card.append(head);
+
+      const meta=element("div",undefined,"nq-card-meta");
+      if(c.target_ip){
+        meta.append(mono(c.target_ip));
+        const geo=formatIPGeo(c.target_ip);
+        if(geo?.summary)meta.append(element("span",geo.summary,"ip-geo-inline"));
+      }
+      if(c.requested_by)meta.append(element("span",`${t("actor")}: ${c.requested_by}`));
+      if(c.id)meta.append(element("span",c.id,"mono"));
+      card.append(meta);
+      if(c.message||c.reason)card.append(element("div",c.message||c.reason,"nq-card-msg"));
+    }else if(item.kind==="ban"){
+      const b=item.data;
+      left.append(
+        pill(t("nqKindBan"),"danger"),
+        element("span",b.ip,"nq-card-title mono"),
+        pill(b.permanent?t("banPermanent"):`${t("expires")}: ${date(b.expires_at)}`,b.permanent?"danger":"warn"),
+        pill(b.backend,"neutral mono")
+      );
+      head.append(left,timestamp(b.created_at));
+      card.append(head);
+
+      const meta=element("div",undefined,"nq-card-meta");
+      const geo=formatIPGeo(b.ip);
+      if(geo?.summary)meta.append(element("span",geo.summary,"ip-geo-inline"));
+      if(b.rule)meta.append(element("span",ruleLabel(b.rule)));
+      if(meta.childNodes.length)card.append(meta);
+      if(b.reason)card.append(element("div",b.reason,"nq-card-msg"));
+
+      if(writable){
+        const foot=element("div",undefined,"nq-card-foot");
+        const ops=element("div",undefined,"row-actions");
+        if(nodeQueryConfirmUnbanIp===b.ip){
+          const box=element("div",undefined,"nq-confirm-inline");
+          box.append(element("span",t("nqConfirmUnban")));
+          const bYes=element("button",t("nqConfirmBtn"),"danger-btn");bYes.type="button";
+          bYes.addEventListener("click",()=>executeNodeQueryUnban(nodeObj,b.ip,bYes));
+          const bNo=element("button",t("btnCancel"));bNo.type="button";
+          bNo.addEventListener("click",()=>{nodeQueryConfirmUnbanIp="";renderOverview();});
+          box.append(bYes,bNo);
+          ops.append(box);
+        }else{
+          const bUnban=element("button",t("unbanIpBtn"));bUnban.type="button";
+          bUnban.addEventListener("click",()=>{nodeQueryConfirmUnbanIp=b.ip;renderOverview();});
+          ops.append(bUnban);
+        }
+        foot.append(ops);
+        card.append(foot);
+      }
+    }else{
+      const a=item.data;
+      const actLabel=actions.has(a.action)?actions.get(a.action)[localeIndex()]:a.action;
+      left.append(
+        pill(t("nqKindAudit"),"info"),
+        pill(t(a.level==="security"?"security":"normal"),a.level==="security"?"warn":"neutral"),
+        element("span",actLabel,"nq-card-title"),
+        pill(t({success:"success",failure:"failure",locked:"rateLimited"}[a.result]??"success"),{success:"ok",failure:"danger",locked:"warn"}[a.result]??"neutral")
+      );
+      head.append(left,timestamp(a.at));
+      card.append(head);
+
+      const meta=element("div",undefined,"nq-card-meta");
+      if(a.actor)meta.append(element("span",`${t("actor")}: ${a.actor}`));
+      if(a.source_ip)meta.append(mono(a.source_ip));
+      meta.append(element("span",a.action,"mono"));
+      card.append(meta);
+      if(a.detail)card.append(element("div",a.detail,"nq-card-msg mono"));
+    }
+
+    return card;
+  }));
+}
+
+function render(){if(!session?.authenticated)return;renderOverview();if(activeTab==="audit")renderAudit();if(activeTab==="notifications")renderNotifications();if(activeTab==="ai")renderAI();if(activeTab==="retention")renderRetention();for(const id of ["dashboard-message","group-message","node-query-message","alerts-message","bans-message","notify-message","ai-message","retention-message","triage-message"])renderNotice(id);}
 function setLoginDisabled(disabled){for(const btn of document.querySelectorAll('#password-form [type="submit"], #token-form [type="submit"]'))btn.disabled=disabled;}
 function lockout(seconds){lockUntil=Date.now()+seconds*1000;setLoginDisabled(true);const update=()=>{const remaining=Math.max(0,Math.ceil((lockUntil-Date.now())/1000));if(remaining){notice("login-message","locked","danger",()=>number(remaining));setTimeout(update,Math.min(1000,remaining*1000));}else{loginBusy=false;setLoginDisabled(false);notice("login-message","lockEnded","info");}};update();}
 function renderLogin(){const enabled=session?.password_login_enabled===true;$("password-form").hidden=!enabled;$("token-details").hidden=false;$("token-details").open=!enabled;$("token-form").hidden=false;$("login").hidden=false;$("startup").hidden=true;$("dashboard").hidden=true;}
-function expireSession(){session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;triageData=null;triageDirty=false;notificationsData=null;aiData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
+function expireSession(){sessionGen++;abortNodeQuery();session={authenticated:false,password_login_enabled:Boolean(session?.password_login_enabled),version:session?.version??""};overview=null;audit=null;retention=null;triageData=null;triageDirty=false;notificationsData=null;aiData=null;nodeQueryData=null;nodeQuerySelectedId="";nodeQueryFetchedId="";nodeQueryServerFiltered=false;nodeQueryConfirmUnbanIp="";updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;$("account").hidden=true;renderLogin();}
 async function checkSession(){try{session=await request(api.session);$("version").textContent=session.version?`v${session.version}`:"";$("retention-form").hidden=false;$("version").hidden=!session.version;if(session.authenticated){$("startup").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;$("account").hidden=false;$("username-badge").textContent=session.username||t("tokenUser");requestAnimationFrame(scrollActiveTabIntoView);if(!overview)await refreshAll();else render();}else{$("account").hidden=true;renderLogin();}}catch{session=null;$("startup-message").textContent=t("sessionError");$("retry").hidden=false;}}
-async function refreshOverview(){overview=await request(api.overview);updated=new Date().toISOString();render();}
+async function refreshOverview(){const gen=sessionGen;const next=await request(api.overview);if(gen!==sessionGen)return;overview=next;updated=new Date().toISOString();const prevReq=nodeQueryRequest;render();if(activeTab==="node-query"&&nodeQuerySelectedId&&nodeQueryRequest===prevReq)await loadNodeQueryRecords(nodeQuerySelectedId,{silent:true,serverFilter:nodeQueryServerFiltered});}
 async function refreshPanel(){if(panelRequest)panelRequest.abort();panelRequest=new AbortController();if(activeTab==="audit")audit=await request(api.audit,{signal:panelRequest.signal});else if(activeTab==="notifications")notificationsData=await request(api.notifications,{signal:panelRequest.signal});else if(activeTab==="ai")aiData=await request(api.aiSettings,{signal:panelRequest.signal});else if(activeTab==="retention"){const [r,tp]=await Promise.all([request(api.retention,{signal:panelRequest.signal}),request(api.triageSettings,{signal:panelRequest.signal})]);retention=r;triageData=tp;}render();}
 async function refreshAll(){if(refreshRequest)return;refreshRequest=true;notice("dashboard-message");if(!overview)render();try{await refreshOverview();if(["audit","notifications","ai","retention"].includes(activeTab))await refreshPanel();}catch(e){if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");}finally{refreshRequest=false;render();}}
 function initTabs(){const tabs=[...document.querySelectorAll('[role="tab"]')];const nav=$("tabs-nav");const activate=tab=>{activeTab=tab.id.slice(4);$("dashboard").dataset.tab=activeTab;for(const item of tabs){const selected=item===tab;item.setAttribute("aria-selected",String(selected));item.tabIndex=selected?0:-1;$(item.getAttribute("aria-controls")).hidden=!selected;}tab.scrollIntoView({behavior:"instant",block:"nearest",inline:"center"});requestAnimationFrame(syncTabsScroll);render();if(["audit","notifications","ai","retention"].includes(activeTab))refreshPanel().catch(e=>{if(e.status===401){notice("login-message","expired");expireSession();}else if(e.name!=="AbortError")notice("dashboard-message","loadError");});};$("dashboard").dataset.tab=activeTab;if(nav)nav.addEventListener("scroll",syncTabsScroll,{passive:true});window.addEventListener("resize",syncTabsScroll);for(const tab of tabs){tab.addEventListener("click",()=>activate(tab));tab.addEventListener("keydown",event=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;event.preventDefault();const index=tabs.indexOf(tab),next=event.key==="Home"?0:event.key==="End"?tabs.length-1:(index+(event.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].focus();activate(tabs[next]);});}}
-function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","alerts-message","notify-message","ai-message","retention-message","triage-message"])renderNotice(id);render();}
+function paintLanguage(){document.documentElement.lang=lang;for(const el of document.querySelectorAll("[data-t]")){const key=el.dataset.t;if(copy[key])el.textContent=t(key);}for(const el of document.querySelectorAll("[data-placeholder]"))el.placeholder=t(el.dataset.placeholder);for(const el of document.querySelectorAll("[data-label]"))el.setAttribute("aria-label",t(el.dataset.label));$("language").setAttribute("aria-label",lang==="zh-CN"?"Switch language to English":"切换为中文");$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");document.title=`VPSGuard${session?.version?` · v${session.version}`:""}`;for(const id of ["login-message","dashboard-message","group-message","node-query-message","alerts-message","notify-message","ai-message","retention-message","triage-message"])renderNotice(id);render();}
 
 document.documentElement.dataset.theme=preference("vpsguard_theme",["system","light","dark"],"system");$("theme").value=document.documentElement.dataset.theme;$("theme").addEventListener("change",()=>{document.documentElement.dataset.theme=$("theme").value;persist("vpsguard_theme",$("theme").value);});
 $("language").addEventListener("click",()=>{lang=lang==="zh-CN"?"en":"zh-CN";persist("vpsguard_lang",lang);paintLanguage();});
@@ -2151,7 +2997,7 @@ $("retry").addEventListener("click",checkSession);
 $("password-toggle").addEventListener("click",()=>{$("password").type=$("password").type==="password"?"text":"password";$("password-toggle").textContent=$("password").type==="password"?t("show"):t("hide");});
 function bindLogin(form,kind){form.addEventListener("submit",async event=>{event.preventDefault();if(loginBusy||Date.now()<lockUntil)return;loginBusy=true;const button=form.querySelector('[type="submit"]');button.disabled=true;notice("login-message");const body=kind==="password"?{username:$("login-user").value,password:$("password").value,remember:$("password-remember").checked}:{token:$("token").value,remember:$("token-remember").checked};try{await request(api.login,{method:"POST",body});$("password").value="";$("token").value="";loginBusy=false;await checkSession();}catch(e){loginBusy=false;if(e.status===429){lockout(e.seconds||900);}else notice("login-message",e.status===401?(kind==="password"?"badPassword":"badToken"):"loginError");}finally{button.disabled=Date.now()<lockUntil;}});}
 bindLogin($("password-form"),"password");bindLogin($("token-form"),"token");
-$("logout").addEventListener("click",async()=>{if(signingOut)return;signingOut=true;$("logout").disabled=true;try{await request(api.logout,{method:"POST",body:{}});session=null;overview=null;audit=null;retention=null;triageData=null;triageDirty=false;notificationsData=null;updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;await checkSession();}catch(e){if(e.status===401){expireSession();}else notice("dashboard-message","logoutError");}finally{signingOut=false;$("logout").disabled=false;}});
+$("logout").addEventListener("click",async()=>{if(signingOut)return;signingOut=true;sessionGen++;abortNodeQuery();$("logout").disabled=true;try{await request(api.logout,{method:"POST",body:{}});session=null;overview=null;audit=null;retention=null;triageData=null;triageDirty=false;notificationsData=null;nodeQueryData=null;nodeQuerySelectedId="";nodeQueryFetchedId="";nodeQueryServerFiltered=false;nodeQueryConfirmUnbanIp="";updated=null;selectedNodeIDs.clear();selectedAlertIDs.clear();groupMgrOpen=false;renamingGroupId=null;await checkSession();}catch(e){if(e.status===401){expireSession();}else notice("dashboard-message","logoutError");}finally{signingOut=false;$("logout").disabled=false;}});
 
 $("toggle-group-mgr").addEventListener("click",()=>{groupMgrOpen=!groupMgrOpen;if(!groupMgrOpen){renamingGroupId=null;notice("group-message");}renderOverview();});
 $("close-group-mgr").addEventListener("click",()=>{groupMgrOpen=false;renamingGroupId=null;notice("group-message");renderOverview();});
@@ -2218,7 +3064,8 @@ $("resolve-form").addEventListener("submit",async ev=>{
     return;
   }
   $("rd-error").hidden=true;
-  const ok=await submitAlertStatus({event_ids:eventIds,status:targetStatus,resolution,note},$("rd-submit"),activeTab==="alerts"?"alerts-message":"dashboard-message");
+  const feedbackId=activeTab==="alerts"?"alerts-message":activeTab==="node-query"?"node-query-message":"dashboard-message";
+  const ok=await submitAlertStatus({event_ids:eventIds,status:targetStatus,resolution,note},$("rd-submit"),feedbackId);
   if(ok)closeResolveDialog();
 });
 
@@ -2239,7 +3086,8 @@ $("ban-form").addEventListener("submit",async ev=>{
     closeBanDialog();
     await refreshOverview();
     const ttlLabel=ttl==="permanent"?t("banPermanent"):ttl;
-    notice(activeTab==="bans"?"bans-message":"alerts-message","remoteBanQueued","ok",nodeLabel,ip,ttlLabel);
+    const banFeedbackId=activeTab==="bans"?"bans-message":activeTab==="node-query"?"node-query-message":"alerts-message";
+    notice(banFeedbackId,"remoteBanQueued","ok",nodeLabel,ip,ttlLabel);
   }catch(e){
     $("bd-error").hidden=false;
     $("bd-error").textContent=t("remoteActionErr",e.detail||e.message);
@@ -2341,6 +3189,10 @@ $("notify-form").addEventListener("submit",async event=>{
 });
 resetNotifyForm();
 $("refresh").addEventListener("click",refreshAll);$("auto").addEventListener("change",()=>{if($("auto").checked)refreshAll();});
+$("nq-node-search").addEventListener("input",()=>renderOverview());
+$("nq-keyword").addEventListener("input",()=>{renderOverview();maybeTriggerNodeQueryServerSearch();});
+$("nq-mobile-toggle").addEventListener("click",()=>{nodeQueryMobileOpen=!nodeQueryMobileOpen;renderOverview();});
+$("nq-refresh-node").addEventListener("click",()=>{if(nodeQuerySelectedId){nodeQueryFetchedId="";loadNodeQueryRecords(nodeQuerySelectedId,{serverFilter:nodeQueryServerFiltered});}});
 for(const id of ["severity","node","keyword"])$(id).addEventListener(id==="keyword"?"input":"change",()=>{selectedAlertIDs.clear();renderOverview();});
 $("audit-level").addEventListener("change",renderAudit);
 $("all-alerts").addEventListener("click",event=>{event.preventDefault();$("tab-alerts").click();});

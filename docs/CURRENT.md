@@ -1,4 +1,4 @@
-# VPSGuard v0.6.1 现行规格
+# VPSGuard v0.6.2 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -22,7 +22,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 - `hash-password [--stdin]` 从标准输入读取密码，以 PBKDF2-SHA256 生成哈希；明文不得作为参数传递。Hub 用户配置位于 `hub.ui_users`，哈希验证、会话时长 `hub.session_ttl` 与可信代理选项 `hub.trust_proxy` 均在本机配置中管理。代理地址仅在可信代理边界明确时读取。
 - `GET /api/v1/session` 返回 `authenticated`、`username`、`auth_method`、`password_login_enabled` 与 `version`；`POST /api/v1/login` 接收 `{username,password,remember}` 或 `{token,remember}` 并签发 `vpsguard_session` HttpOnly、SameSite=Strict Cookie；`POST /api/v1/logout` 需 `X-VPSGuard-Action: 1` 并返回 204。读接口允许 Cookie 会话或单一读令牌 Bearer。UI 仅将 `vpsguard_theme` 和 `vpsguard_lang` 保存在 `localStorage`，不存密码、令牌或会话 ID。
-- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页、全宽响应式自适应看台（宽屏总览左右分栏、移动端单栏自动居中横滑标签与热区 ≥44px）、节点分组筛选管理、告警 4 态分级处置闭环与渐进式引导的多渠道 AI 只读研判工作台（BYOK，默认关闭），静态资源内嵌且无 CDN。
+- 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页、全宽响应式自适应看台（宽屏总览左右分栏、移动端单栏自动居中横滑标签与热区 ≥44px）、节点分组筛选管理、按节点查询页（左侧可搜节点目录 + 右侧单节点档案，支持从总览与告警列表点击节点名直达，聚合该节点 P0/P1/P2 告警日志与永久归档取证、告警处置、远程封禁/解封指令、活跃封禁及关联审计，支持内联二次确认解封）、告警 4 态分级处置闭环与渐进式引导的多渠道 AI 只读研判工作台（BYOK，默认关闭），静态资源内嵌且无 CDN。
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
@@ -61,6 +61,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | POST `/api/v1/settings/allowlist` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增免报警白名单 IP/CIDR（严格校验 IPv4 `≥/16`、IPv6 `≥/48`，去重、上限 256），即时生效并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_ADDED` |
 | DELETE `/api/v1/settings/allowlist/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 移除白名单条目并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_DELETED` |
 | GET `/api/v1/actions` | Cookie 会话或读令牌 Bearer | 返回近期远程封禁/解封指令及执行回执状态 |
+| GET `/api/v1/nodes/{id}/records` | Cookie 会话或读令牌 Bearer | 只读返回指定节点的单机档案 `{node, summary, events, dispositions, bans, commands, audits, ip_geo, truncated?, warnings?}`（4 并发护栏，不修改磁盘状态，`node` 不重复携带未截断 `bans`，`ip_geo` 仅覆盖当前返回记录中的 IP）：合并活跃历史与 `security_events.jsonl` 归档永久取证日志（标注 `archived:true`，不计入待处理；单文件超 32 MiB 时自动尾读最新 32 MiB 并写 `warnings`，超 1 MiB 异常行跳过并写 `warnings`）、独立按处置时间排序的 `dispositions` 告警处置列表（不受 500 条事件窗或 `status=pending` 筛选挤压）、未过期活跃封禁、完整存储窗口内远程指令（只读推导过期状态）及流式过滤的节点级审计（优先匹配 `auditEntry.nodes` 结构化节点列表，旧日志回退节点域白名单动作并在 `note=`/`msg=` 自由文本前截断）；支持 `severity`（`P0`/`P1`/`P2`，仅筛事件）、`status`（`pending`/`handled`/`open`/`investigating`/`resolved`/`ignored`，仅筛事件）、`q`（关键词，≤128 字节）与 `limit`（1–500，默认 200，按各列表分别生效，超限返回 `truncated`），`summary` 始终反映该节点全量统计 |
 | GET `/api/v1/session` | 公开 | 返回当前会话状态、密码登录是否启用及 Hub 版本 |
 | POST `/api/v1/login` | 登录凭据 | 密码账号或只读令牌登录，成功时设置 HttpOnly、SameSite=Strict Cookie；失败 5 次触发 15 分钟 IP/用户锁定并返回 429 与 `Retry-After` |
 | POST `/api/v1/logout` | Cookie 会话 | 需要 `X-VPSGuard-Action: 1`；清除会话并返回 204 |

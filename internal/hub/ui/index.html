@@ -96,6 +96,7 @@
         <span class="tabs-cue tabs-cue-left" aria-hidden="true">‹</span>
         <nav id="tabs-nav" class="tabs" role="tablist" data-label="sections" aria-label="看板分区">
           <button type="button" role="tab" id="tab-nodes" aria-controls="panel-nodes" aria-selected="true" data-t="nodes">总览与节点</button>
+          <button type="button" role="tab" id="tab-node-query" aria-controls="panel-node-query" aria-selected="false" tabindex="-1" data-t="nodeQuery">按节点查询</button>
           <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" tabindex="-1" data-t="alerts">告警记录</button>
           <button type="button" role="tab" id="tab-bans" aria-controls="panel-bans" aria-selected="false" tabindex="-1" data-t="activeBans">活跃封禁</button>
           <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1" data-t="audit">操作审计</button>
@@ -132,6 +133,67 @@
               <a id="all-alerts" href="#panel-alerts" data-t="allAlerts">查看全部告警</a>
             </div>
             <div id="preview-feed"></div>
+          </div>
+        </div>
+      </section>
+      <section id="panel-node-query" role="tabpanel" aria-labelledby="tab-node-query" hidden>
+        <p id="node-query-message" class="notice" role="status" hidden></p>
+        <div class="nq-layout">
+          <aside class="panel nq-rail" aria-label="节点目录" data-label="nqDirectory">
+            <div class="nq-rail-head">
+              <div class="heading-meta">
+                <h2 data-t="nqDirectory">节点目录</h2>
+                <span id="nq-rail-count" class="pill neutral mono">0</span>
+              </div>
+              <button type="button" id="nq-mobile-toggle" class="nq-mobile-toggle" aria-expanded="false" aria-controls="nq-rail-body">
+                <span id="nq-mobile-current" class="nq-mobile-current"></span>
+                <span data-t="nqSwitchNode">切换节点</span>
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+            <div id="nq-rail-body" class="nq-rail-body">
+              <div class="nq-search-box">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <label class="sr" for="nq-node-search" data-t="nqSearchNode">筛选节点</label>
+                <input id="nq-node-search" type="search" autocomplete="off" data-placeholder="nqSearchNodePh">
+              </div>
+              <div id="nq-node-list" class="nq-node-list" role="list" data-label="nqDirectory" aria-label="节点目录"></div>
+            </div>
+          </aside>
+          <div id="nq-detail" class="nq-detail">
+            <div id="nq-empty-state" class="panel empty" hidden></div>
+            <div id="nq-content" class="nq-content" hidden>
+              <section class="panel nq-hero-panel">
+                <div class="nq-hero">
+                  <div class="nq-hero-main">
+                    <div class="nq-hero-title-row">
+                      <span id="nq-status-dot" class="nq-dot" aria-hidden="true"></span>
+                      <h2 id="nq-node-name" tabindex="-1"></h2>
+                      <span id="nq-node-id" class="pill neutral mono"></span>
+                      <span id="nq-node-group" class="pill neutral" hidden></span>
+                    </div>
+                    <div id="nq-hero-meta" class="nq-hero-meta"></div>
+                  </div>
+                  <div class="nq-hero-actions">
+                    <button type="button" id="nq-refresh-node" data-t="nqRefreshNode">刷新该节点</button>
+                  </div>
+                </div>
+                <div id="nq-kpis" class="nq-kpis" role="region" data-label="nqNodeSummary" aria-label="单节点统计"></div>
+              </section>
+              <section class="panel nq-records-panel">
+                <div class="nq-view-bar">
+                  <div id="nq-view-pills" class="nq-seg-group" role="group" data-label="nqViewSwitch" aria-label="记录视图切换"></div>
+                  <div class="nq-record-search">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <label class="sr" for="nq-keyword" data-t="keyword">关键词</label>
+                    <input id="nq-keyword" type="search" autocomplete="off" data-placeholder="nqSearchRecordsPh">
+                  </div>
+                </div>
+                <div id="nq-filter-bar" class="nq-filter-bar"></div>
+                <p id="nq-scope-note" class="notice info nq-scope-note" role="status" hidden></p>
+                <div id="nq-records-body" class="nq-records-body"></div>
+              </section>
+            </div>
           </div>
         </div>
       </section>

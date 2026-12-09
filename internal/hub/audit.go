@@ -24,6 +24,7 @@ type auditEntry struct {
 	SourceIP string    `json:"source_ip"`
 	Result   string    `json:"result"`
 	Detail   string    `json:"detail"`
+	Nodes    []string  `json:"nodes,omitempty"`
 }
 
 func logError(err error) {
@@ -58,8 +59,30 @@ func (h *Hub) appendAudit(level, action, actor, ip, result, detail string) {
 	}
 }
 
+func (h *Hub) appendAuditWithNodes(level, action, actor, ip, result, detail string, nodes []string) {
+	if err := h.appendAuditEntryChecked(level, action, actor, ip, result, detail, nodes); err != nil {
+		logError(err)
+	}
+}
+
 func (h *Hub) appendAuditChecked(level, action, actor, ip, result, detail string) error {
-	e := auditEntry{time.Now().UTC(), level, sanitizeAudit(action, 64), sanitizeAudit(actor, 64), sanitizeAudit(ip, 64), sanitizeAudit(result, 64), sanitizeAudit(detail, 256)}
+	return h.appendAuditEntryChecked(level, action, actor, ip, result, detail, nil)
+}
+
+func (h *Hub) appendAuditEntryChecked(level, action, actor, ip, result, detail string, nodes []string) error {
+	var cleanNodes []string
+	if len(nodes) > 0 {
+		cleanNodes = make([]string, 0, len(nodes))
+		seen := make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			n = sanitizeAudit(n, 64)
+			if n != "" && !seen[n] {
+				seen[n] = true
+				cleanNodes = append(cleanNodes, n)
+			}
+		}
+	}
+	e := auditEntry{time.Now().UTC(), level, sanitizeAudit(action, 64), sanitizeAudit(actor, 64), sanitizeAudit(ip, 64), sanitizeAudit(result, 64), sanitizeAudit(detail, 256), cleanNodes}
 	h.logMu.Lock()
 	defer h.logMu.Unlock()
 	lock, lockErr := store.Lock(h.cfg.StateDir, "audit")

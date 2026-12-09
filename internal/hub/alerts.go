@@ -938,9 +938,15 @@ func (h *Hub) updateAlertsStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		p0n, p1n, p2n := 0, 0, 0
 		sampleIDs := make([]string, 0, min(5, len(targets)))
+		nodeSet := make(map[string]bool)
+		allNodes := make([]string, 0, min(len(targets), maxNodes))
 		for _, ev := range targets {
 			if len(sampleIDs) < 5 {
 				sampleIDs = append(sampleIDs, ev.ID)
+			}
+			if ev.NodeID != "" && !nodeSet[ev.NodeID] {
+				nodeSet[ev.NodeID] = true
+				allNodes = append(allNodes, ev.NodeID)
 			}
 			switch ev.Severity {
 			case model.P0:
@@ -951,14 +957,18 @@ func (h *Hub) updateAlertsStatus(w http.ResponseWriter, r *http.Request) {
 				p2n++
 			}
 		}
-		detail := fmt.Sprintf("status=%s count=%d(P0:%d,P1:%d,P2:%d) ids=%s", req.Status, len(targets), p0n, p1n, p2n, strings.Join(sampleIDs, ","))
+		detail := fmt.Sprintf("status=%s count=%d(P0:%d,P1:%d,P2:%d)", req.Status, len(targets), p0n, p1n, p2n)
+		if len(allNodes) > 0 {
+			detail += " nodes=" + strings.Join(allNodes[:min(8, len(allNodes))], ",")
+		}
+		detail += " ids=" + strings.Join(sampleIDs, ",")
 		if resCode != "" {
 			detail += " resolution=" + resCode
 		}
 		if note != "" {
 			detail += " note=" + note
 		}
-		h.appendAudit(level, "ALERT_STATUS_UPDATED", actor, clientIP(r, h.cfg.Hub.TrustProxy), "success", detail)
+		h.appendAuditWithNodes(level, "ALERT_STATUS_UPDATED", actor, clientIP(r, h.cfg.Hub.TrustProxy), "success", detail, allNodes)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
