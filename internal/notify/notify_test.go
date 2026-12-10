@@ -51,6 +51,20 @@ func TestSensitiveProbeCooldownSeparatesSuccessfulResponses(t *testing.T) {
 	}
 }
 
+func TestSwarmKeyUsesProbedPath(t *testing.T) {
+	a := model.Event{Rule: "SCAN_SWARM", Severity: model.P0, Evidence: &model.EventEvidence{Path: "/manage/report/goods.html"}}
+	b := model.Event{Rule: "SCAN_SWARM", Severity: model.P0, Evidence: &model.EventEvidence{Path: "/index.php/manage/report/goods.html"}}
+	if Key(a) == Key(b) {
+		t.Fatalf("different swarm paths must not share a cooldown key: %q", Key(a))
+	}
+	if Key(a) != "SCAN_SWARM|/manage/report/goods.html" {
+		t.Fatalf("unexpected swarm key: %q", Key(a))
+	}
+	if Key(model.Event{Rule: "SCAN_SWARM"}) != "SCAN_SWARM|" {
+		t.Fatalf("swarm key without evidence must stay stable")
+	}
+}
+
 func TestCooldownAndMergedDelivery(t *testing.T) {
 	now := time.Now()
 	last := make(map[string]time.Time)

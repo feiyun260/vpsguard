@@ -271,6 +271,15 @@ func Key(event model.Event) string {
 		// File and local key events have no source IP; distinct findings remain visible.
 		return event.Rule + "|" + event.Message
 	}
+	if event.Rule == "SCAN_SWARM" {
+		// No single source IP; the probed path is the identity so two swarms in one batch
+		// do not collapse into one notification.
+		path := ""
+		if event.Evidence != nil {
+			path = event.Evidence.Path
+		}
+		return event.Rule + "|" + path
+	}
 	if event.Rule == "SENSITIVE_PROBE" && (event.Evidence == nil || !model.IsBlockedHTTPStatus(event.Evidence.Status)) {
 		if event.Evidence != nil && 200 <= event.Evidence.Status && event.Evidence.Status < 300 {
 			return "SENSITIVE_PROBE|2xx|" + event.TargetIP

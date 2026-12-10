@@ -143,6 +143,10 @@ type Hub struct {
 	SwarmMinIPs                 int               `json:"swarm_min_ips,omitempty"`
 }
 
+// maxSwarmMinIPs mirrors the hub swarm bucket source cap in internal/hub; a
+// higher threshold could never be reached by a single bucket.
+const maxSwarmMinIPs = 64
+
 func (h Hub) SwarmDetectEnabled() bool {
 	return h.SwarmDetect == nil || *h.SwarmDetect
 }
@@ -383,8 +387,8 @@ func (c Config) Validate() error {
 			return errors.New("hub.swarm_window must be between 1m and 8760h")
 		}
 	}
-	if c.Hub.SwarmMinIPs != 0 && (c.Hub.SwarmMinIPs < 2 || c.Hub.SwarmMinIPs > 1000) {
-		return errors.New("hub.swarm_min_ips must be between 2 and 1000")
+	if c.Hub.SwarmMinIPs != 0 && (c.Hub.SwarmMinIPs < 2 || c.Hub.SwarmMinIPs > maxSwarmMinIPs) {
+		return errors.New("hub.swarm_min_ips must be between 2 and 64")
 	}
 	if err := c.Hub.validateUI(); err != nil {
 		return err
