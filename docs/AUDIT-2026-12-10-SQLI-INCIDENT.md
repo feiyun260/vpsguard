@@ -220,7 +220,7 @@ Request: (select database())
 
 ```bash
 # 1. 查看生产应用日志
-tail -100 /www/wwwlogs/app_access.log | grep "103.106.146"
+tail -100 /www/wwwlogs/app_access.log | grep "203.0.113."
 
 # 2. 检查数据库慢查询日志
 SELECT * FROM mysql.slow_log WHERE sql_text LIKE '%extractvalue%'
