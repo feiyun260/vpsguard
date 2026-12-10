@@ -42,10 +42,11 @@ type Node struct {
 }
 
 type data struct {
-	Nodes          map[string]Node   `json:"nodes"`
-	Events         []model.Event     `json:"events"`
-	OfflineSent    map[string]bool   `json:"offline_sent,omitempty"`
-	OfflineEventID map[string]string `json:"offline_event_id,omitempty"`
+	Nodes          map[string]Node        `json:"nodes"`
+	Events         []model.Event          `json:"events"`
+	Swarm          map[string]swarmBucket `json:"swarm,omitempty"`
+	OfflineSent    map[string]bool        `json:"offline_sent,omitempty"`
+	OfflineEventID map[string]string      `json:"offline_event_id,omitempty"`
 }
 
 type Overview struct {
@@ -85,35 +86,39 @@ type Hub struct {
 	doorbellCooldown  map[string]time.Time // Non-P0 generic webhook cooldowns; guarded by notifyMu.
 	notifyCh          chan []model.Event
 	feishuNotifyCh    chan []model.Event
-	groupsMu          sync.Mutex
-	groups            []NodeGroup
-	nodeGroups        map[string]string
-	alertMu           sync.Mutex
-	alertStates       map[string]AlertResolution
-	aiMu              sync.Mutex
-	aiCfg             AIConfig
-	aiTriages         map[string]AITriage
-	aiCallTimes       []time.Time
-	aiInFlight        map[string]bool
-	aiLastTest        map[string]time.Time
-	aiLastModels      time.Time
-	aiCh              chan []model.Event
-	cmdMu             sync.Mutex
-	commands          []model.NodeCommand
-	allowMu           sync.Mutex
-	allowlist         []AllowlistEntry
-	allowPrefixes     []netip.Prefix
-	allowVer          string
-	geoMu             sync.Mutex
-	ipGeo             map[string]IPGeo
-	ipGeoQueued       map[string]bool
-	ipGeoCh           chan string
-	ipGeoLookupFn     func(context.Context, string) (IPGeo, error)
-	triageMu          sync.Mutex
-	triagePolicy      TriagePolicy
-	triageFromDisk    bool
-	triageGen         uint64
-	nodeRecordsSem    chan struct{}
+	// Synthesized aggregates get their own queues so a flood of digests can never
+	// occupy the slot a raw P0 notification needs.
+	swarmNotifyCh       chan []model.Event
+	swarmFeishuNotifyCh chan []model.Event
+	groupsMu            sync.Mutex
+	groups              []NodeGroup
+	nodeGroups          map[string]string
+	alertMu             sync.Mutex
+	alertStates         map[string]AlertResolution
+	aiMu                sync.Mutex
+	aiCfg               AIConfig
+	aiTriages           map[string]AITriage
+	aiCallTimes         []time.Time
+	aiInFlight          map[string]bool
+	aiLastTest          map[string]time.Time
+	aiLastModels        time.Time
+	aiCh                chan []model.Event
+	cmdMu               sync.Mutex
+	commands            []model.NodeCommand
+	allowMu             sync.Mutex
+	allowlist           []AllowlistEntry
+	allowPrefixes       []netip.Prefix
+	allowVer            string
+	geoMu               sync.Mutex
+	ipGeo               map[string]IPGeo
+	ipGeoQueued         map[string]bool
+	ipGeoCh             chan string
+	ipGeoLookupFn       func(context.Context, string) (IPGeo, error)
+	triageMu            sync.Mutex
+	triagePolicy        TriagePolicy
+	triageFromDisk      bool
+	triageGen           uint64
+	nodeRecordsSem      chan struct{}
 }
 
 func Open(cfg config.Config) (*Hub, error) {
@@ -122,11 +127,13 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	h := &Hub{
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
-		notifyCh:       make(chan []model.Event, 256),
-		feishuNotifyCh: make(chan []model.Event, 256),
-		aiCh:           make(chan []model.Event, 64),
-		ipGeoCh:        make(chan string, 256),
-		nodeRecordsSem: make(chan struct{}, 4),
+		notifyCh:            make(chan []model.Event, 256),
+		feishuNotifyCh:      make(chan []model.Event, 256),
+		swarmNotifyCh:       make(chan []model.Event, 64),
+		swarmFeishuNotifyCh: make(chan []model.Event, 64),
+		aiCh:                make(chan []model.Event, 64),
+		ipGeoCh:             make(chan string, 256),
+		nodeRecordsSem:      make(chan struct{}, 4),
 		state: data{
 			Nodes:          make(map[string]Node),
 			OfflineSent:    make(map[string]bool),
@@ -441,6 +448,12 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			return
 		}
 		event.NodeID = batch.NodeID
+		if event.Rule == SwarmRule {
+			// SCAN_SWARM is synthesized by the hub from cross-source evidence; an agent
+			// must not be able to mint it and bypass the aggregation threshold.
+			http.Error(w, "reserved rule", http.StatusBadRequest)
+			return
+		}
 		if event.Rule == "WEBSHELL_DROP" && event.Severity == model.P1 {
 			// Legacy v0.1/v0.2 agents report ordinary non-dangerous script edits as P1;
 			// normalize them to P2 so routine code deployments do not spam P0/P1 alerts.
@@ -457,10 +470,13 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	h.mu.Lock()
 	old := h.state.Events
+	oldSwarm := h.state.Swarm
 	startIdx := len(h.state.Events)
+	filtered = append(h.detectSwarmLocked(filtered, time.Now().UTC()), filtered...)
 	h.appendEvents(filtered)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
+		h.state.Swarm = oldSwarm
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
@@ -496,7 +512,25 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		}
 	}
 	if len(notifyBatch) > 0 {
-		h.enqueueNotify(notifyBatch)
+		// Deliver the synthesized aggregate as its own batch: mixing it with the
+		// raw P0 events would let either kind push the other past the Feishu card
+		// display limit, and a folded-out raw P0 still counts as delivered.
+		var swarmBatch, rawBatch []model.Event
+		for _, ev := range notifyBatch {
+			if ev.Rule == SwarmRule {
+				swarmBatch = append(swarmBatch, ev)
+				continue
+			}
+			rawBatch = append(rawBatch, ev)
+		}
+		// Raw P0 first: when the notify queue or a channel's hourly budget has
+		// room for only one batch, the real attack event must win over the digest.
+		if len(rawBatch) > 0 {
+			h.enqueueNotify(rawBatch)
+		}
+		if len(swarmBatch) > 0 {
+			h.enqueueNotify(swarmBatch)
+		}
 	}
 	if len(aiBatch) > 0 {
 		h.enqueueAutoAI(aiBatch)

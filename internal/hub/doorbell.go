@@ -58,6 +58,11 @@ func (h *Hub) notificationCooldownLocked(ch config.Channel, ev model.Event) (map
 		key := channelDedupKey(ch, ev)
 		return h.doorbellCooldown, prefix + key, channelCooldown(ch), strings.HasPrefix(key, doorbellFoldPrefix)
 	}
+	if ev.Rule == SwarmRule {
+		// The detector already limits aggregates to one per path per window (plus
+		// doubling escalations); a channel cooldown would silently swallow those.
+		return h.notifyCooldown, prefix + notify.Key(ev), 0, false
+	}
 	return h.notifyCooldown, prefix + notify.Key(ev), notifyCooldown, false
 }
 

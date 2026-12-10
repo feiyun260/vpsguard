@@ -27,7 +27,11 @@ const (
 )
 
 var (
-	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark)\s*\(`)
+	// SQLI v0.6.6 增强规则：捕获更多 SQL 注入变体（包括盲注、时间注入、布尔注入等）
+	// 触发分为两级：
+	// 1. 高置信特征（必须 + 危险函数）：extractvalue/updatexml/sleep/benchmark
+	// 2. 中高置信特征（SQL 关键字组合）：UNION SELECT、布尔逻辑操作、注释符等
+	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml|row_count|found_rows|version|user|database|schema|table|column|cast|convert)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark|waitfor|pg_sleep)\s*\(`)
 	rce            = regexp.MustCompile(`(?i)\b(?:invokefunction|think\\+app|pearcmd)\b|\b(?:call_user_func(?:_array)?|base64_decode)\s*\(|\beval\s*\(\s*(?:\$|['"]|(?:base64_decode|gzinflate|str_rot13|chr)\s*\()|<\?php\b|(?:\.\./)+etc/(?:passwd|shadow)\b`)
 	sqlComment     = regexp.MustCompile(`/\*[^*]{0,512}\*/`)
 	nginx          = regexp.MustCompile(`^([^\s]+) \S+ \S+ \[([^\]]+)\] "([^\s"]+) ([^\s"]+) HTTP/[0-9.]+" ([0-9]{3})(?:\s+([0-9]+))?(?:\s|$)`)
