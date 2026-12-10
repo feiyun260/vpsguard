@@ -138,6 +138,13 @@ type Hub struct {
 	AutoArchiveBanned           *bool             `json:"auto_archive_banned,omitempty"`
 	AutoArchiveVerifiedDeployP0 *bool             `json:"auto_archive_verified_deploy_p0,omitempty"`
 	AutoResolveBannedP0         *bool             `json:"auto_resolve_banned_p0,omitempty"`
+	SwarmDetect                 *bool             `json:"swarm_detect,omitempty"`
+	SwarmWindow                 string            `json:"swarm_window,omitempty"`
+	SwarmMinIPs                 int               `json:"swarm_min_ips,omitempty"`
+}
+
+func (h Hub) SwarmDetectEnabled() bool {
+	return h.SwarmDetect == nil || *h.SwarmDetect
 }
 
 func (h Hub) AutoArchiveScanNoiseEnabled() bool {
@@ -370,6 +377,14 @@ func (c Config) Validate() error {
 	}
 	if err := c.Hub.validateNodeTokens(); err != nil {
 		return err
+	}
+	if c.Hub.SwarmWindow != "" {
+		if d := Duration(c.Hub.SwarmWindow); d < time.Minute || d > 365*24*time.Hour {
+			return errors.New("hub.swarm_window must be between 1m and 8760h")
+		}
+	}
+	if c.Hub.SwarmMinIPs != 0 && (c.Hub.SwarmMinIPs < 2 || c.Hub.SwarmMinIPs > 1000) {
+		return errors.New("hub.swarm_min_ips must be between 2 and 1000")
 	}
 	if err := c.Hub.validateUI(); err != nil {
 		return err

@@ -42,10 +42,11 @@ type Node struct {
 }
 
 type data struct {
-	Nodes          map[string]Node   `json:"nodes"`
-	Events         []model.Event     `json:"events"`
-	OfflineSent    map[string]bool   `json:"offline_sent,omitempty"`
-	OfflineEventID map[string]string `json:"offline_event_id,omitempty"`
+	Nodes          map[string]Node        `json:"nodes"`
+	Events         []model.Event          `json:"events"`
+	Swarm          map[string]swarmBucket `json:"swarm,omitempty"`
+	OfflineSent    map[string]bool        `json:"offline_sent,omitempty"`
+	OfflineEventID map[string]string      `json:"offline_event_id,omitempty"`
 }
 
 type Overview struct {
@@ -457,10 +458,13 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	h.mu.Lock()
 	old := h.state.Events
+	oldSwarm := h.state.Swarm
 	startIdx := len(h.state.Events)
+	filtered = append(filtered, h.detectSwarmLocked(filtered, time.Now().UTC())...)
 	h.appendEvents(filtered)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
+		h.state.Swarm = oldSwarm
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return

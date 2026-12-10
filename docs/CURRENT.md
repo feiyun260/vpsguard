@@ -33,7 +33,8 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 
 | 检测 | 分级与动作 |
 | --- | --- |
-| `SQLI`、`RCE` | HTTP 请求目标 URL 解码后匹配明确特征，P0，可候选封禁。计时函数要求 SQL 上下文，eval 要求代码式参数，base64_decode 要求函数调用。 |
+| `SQLI`（v0.6.6+） | HTTP 请求目标 URL 解码后匹配 SQL 注入特征，P0，可候选封禁。高置信：UNION SELECT、INTO OUTFILE、extractvalue/updatexml + sleep/benchmark；中高置信：SQL 关键字（SELECT/CAST/CONVERT/ROW_COUNT）+ 时间函数（PostgreSQL WAITFOR）或布尔操作（AND/OR、`\|\|`、`&&`、`;`、`,`）。旧版规则 v0.6.5 仅捕获时间盲注；v0.6.6 扩展覆盖布尔盲注和多数据库方言（MySQL/PostgreSQL/SQLite）。 |
+| `RCE` | HTTP 请求目标 URL 解码后匹配明确特征，P0，可候选封禁。计时函数要求 SQL 上下文，eval 要求代码式参数，base64_decode 要求函数调用。 |
 | `ADMIN_BRUTE` | 单源 POST 到配置登录路径，5 分钟内默认 30 次，P1，可候选封禁 |
 | `SCAN_404`、`SENSITIVE_PROBE` | 单源 403/404 默认 60 次、敏感路径默认 5 次，P1，可候选封禁 |
 | `SSH_BRUTE` | 单源 OpenSSH 失败认证默认 20 次，P1，可候选封禁 |
@@ -45,6 +46,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 - 封禁 IP 经 `netip.ParseAddr` 校验后以参数方式传给系统命令。自动和手动入口共享回环、私网、链路本地、运营商级 NAT、IETF 保留网络、受限广播网段、静态 IP/CIDR、`SSH_CONNECTION`、`SSH_CLIENT` 和活跃会话豁免。实封前读取 `ss`，失败时保守豁免 proc TCP 表中的活动对端。无法读取时拒绝实封。SSH 会话快照与防火墙命令之间存在系统级时间差。
 - 默认 TTL 1 小时，手动或远程封禁支持 `permanent` 永久封禁（不自动过期，可随时 `unban` / 远程解封，且若命中白名单或活跃 SSH 会话仍自动撤销）。1 小时内达到 50 次实封尝试，或活跃封禁记录达到 512 条时，暂停新增封禁并记录一次 P0 `BAN_FUSE`。写入回滚记录后才调用后端。到期或出现豁免时，运行中的 agent 尝试解封，失败留记录重试。模拟记录可出现在告警，永不成为活跃规则。回滚针对登记过的规则，UFW 需避免同时外部改规则，iptables 保留专用空链及跳转。规则到期依赖 agent 持续运行。firewalld 后端依赖 rich rule 的 `priority="-100"`，需要上游 0.7.0 或已回移植该功能的发行版。探针对全部活跃 zone 下发并查验运行时规则。如果没有活跃 zone，则使用默认 zone。agent 对本次主机启动内的未过期规则补齐重载漂移，补齐前重新核实活跃 SSH。主机重启不恢复上一轮启动的 firewalld 封禁。iptables 的专用跳转若被放在 INPUT 的 ACCEPT 之后，将在下发时移到链首。
 - 免报警白名单：支持在探针配置 `ignore_ips`（IPv4 `≥/16`、IPv6 `≥/48`）及 Hub 看台集中管理免报警白名单（`StateDir/allowlist.json`），命中白名单的来源 IP 既不触发告警/通知、也不被封禁；Hub 侧即时过滤上报事件并通过心跳增量版本号（`allowlist_version`）同步至在线探针（持久化于 `StateDir/hub_allowlist.json`）。
+- 多源扫描聚合（Hub 侧，`hub.swarm_detect` 默认 `true`、`hub.swarm_window` 默认 `24h`、`hub.swarm_min_ips` 默认 `5`）：同一 `SQLI`/`RCE` 规则下同一请求路径（剥离查询参数后比较）在窗口内被 ≥N 个不同来源 IP 命中时，Hub 合成一条 `SCAN_SWARM` P0 事件，不携带单一目标 IP，证据保留原路径，正文写明来源 IP 数与命中节点数；同路径同规则每个窗口最多合成 1 条，不因单个 IP 反复命中而合成。分桶上限 64 个、单桶 IP 上限 64 个，过期桶自动清理，`SCAN_SWARM` 按 P0 永久安全留存。
 - 单轮最多 128 条告警，持久历史保留最近 512 条。按规则与 IP 去重，无源 IP 的文件和密钥事件区分各变动对象。检测规则、事件正文和命令均不得含实际业务域名、服务器 IP 或凭据。
 
 ## Hub HTTP

@@ -637,6 +637,8 @@ func feishuRuleLabel(rule string) string {
 	switch rule {
 	case "SQLI":
 		return "SQL 注入"
+	case "SCAN_SWARM":
+		return "多源扫描聚集"
 	case "RCE":
 		return "远程命令执行"
 	case "WEBSHELL_DROP":
