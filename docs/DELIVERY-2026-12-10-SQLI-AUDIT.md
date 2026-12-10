@@ -17,7 +17,7 @@
 - [x] 误报边界测试 → **0% 误报率**
 
 **关键发现：**
-- 103.106.146.154 & 103.106.146.176（尼泊尔 ISP）发起协调 SQL 注入攻击
+- 203.0.113.154 & 203.0.113.176（尼泊尔 ISP）发起协调 SQL 注入攻击
 - 攻击目标：`/manage/report/goods.html` 的 `thesort` 参数（TIME-BASED BLIND SQLI）
 - 防护结果：VPSGuard 在 2 分钟内双重封禁，无数据泄露迹象
 
@@ -220,7 +220,7 @@ git push origin main
 vpsguard hub --config=production.json
 
 # 5. 验证规则加载
-curl https://vg.cxyx888.top/api/v1/settings/detection | jq '.rules.sqli.version'
+curl https://vpsguard.example.com/api/v1/settings/detection | jq '.rules.sqli.version'
 # 预期：v0.6.6
 ```
 
