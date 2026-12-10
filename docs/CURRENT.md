@@ -1,4 +1,4 @@
-# VPSGuard v0.6.3 现行规格
+# VPSGuard v0.6.4 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -57,7 +57,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条；命中 Hub 免报警白名单的事件静默过滤不入库不通知；Web/封禁事件可附脱敏 `evidence`（请求方法、脱敏路径、HTTP 状态码、响应字节与本机封禁动作），成功返回 204 |
 | POST `/api/v1/commands/ack` | 节点或共享写令牌 | `{node_id, command_id, status, message, bans}`，节点执行远程封禁/解封后回执状态并刷新活跃封禁快照，记入永久 `security` 审计 `REMOTE_ACTION_ACK`，返回 204 |
 | POST `/api/v1/nodes/{id}/actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 向指定节点下发受控远程动作（仅限 `ban` / `unban`，`ttl` 支持 `5m`–`720h` 或 `permanent` 永久封禁），Hub 先拦截回环/私网/CGNAT 等受保护地址及 Hub 白名单 IP，节点端二次强制校验白名单与活跃 SSH 会话并尊重 `dry_run` 开关，持久化于 `StateDir/commands.json`（0600），记入永久 `security` 审计。目标 IP 已有活跃封禁时不再静默跳过：下发 `permanent` 且原记录非永久则就地升级为永久（三套后端的内核规则均不带 TTL、到期由 agent 回收，故只更新状态记录，不重复下发也不产生解封空窗；`dry_run` 节点只回报模拟结果不落盘；升级前复核活跃 SSH 与会话豁免），其余情况回执 `applied` + `IP is already banned until <RFC3339>` / `... permanently`（`dry_run` 节点回 `dry_run`），需先 `unban` 再下发才改变 TTL；已过期但尚未被 agent 回收的记录按不存在处理，重新下发真实规则；firewalld 记录在主机重启（boot ID 变化）后先按启动期清理再重新下发 |
-| POST `/api/v1/nodes/batch-actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 对多个节点下发相同的远程封禁/解封指令。请求体 `{node_ids?[], group_id?string, action, target_ip, ttl?, reason?}`（`node_ids` 与 `group_id` 二选一）。Hub 侧先校验回环/私网/白名单 IP，单节点 10s 顺序超时。已有活跃未过期封禁的 IP：若请求 `permanent` 返回 `already_banned` 状态含升级提示，其余返回新命令。返回 `{results: [{node_id, status ("queued"/"already_banned"/"error"/"skipped"), message, command?}], succeeded, failed, skipped}`，记入 `normal` 审计 `BATCH_ACTION_REQUESTED` 包含目标节点列表 |
+| POST `/api/v1/nodes/batch-actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 对多个节点下发相同的远程封禁/解封指令。请求体 `{node_ids?[], group_id?string, action, target_ip, ttl?, reason?}`（`node_ids` 与 `group_id` 二选一）。Hub 侧先校验回环/私网/白名单 IP，单节点 10s 顺序超时。已有活跃未过期封禁的 IP：若请求 `permanent` 返回 `already_banned` 状态含升级提示，其余返回新命令。返回 `{results: [{node_id, status ("queued"/"already_banned"/"error"/"skipped"), message, command?}], succeeded, failed, skipped}`，记入永久 `security` 审计 `BATCH_ACTION_REQUESTED` 包含目标节点列表 |
 | GET `/api/v1/settings/allowlist` | Cookie 会话或读令牌 Bearer | 返回全舰队免报警白名单条目 `{entries}`（持久化于 `StateDir/allowlist.json`，0600 原子写） |
 | POST `/api/v1/settings/allowlist` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增免报警白名单 IP/CIDR（严格校验 IPv4 `≥/16`、IPv6 `≥/48`，去重、上限 256），即时生效并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_ADDED` |
 | DELETE `/api/v1/settings/allowlist/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 移除白名单条目并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_DELETED` |
