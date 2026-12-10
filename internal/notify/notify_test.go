@@ -436,8 +436,21 @@ func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
 			t.Fatalf("sensitive or unsafe token %q leaked into card markdown: %q", leaked, firstEventMD)
 		}
 	}
-	if !strings.Contains(firstEventMD, "/api/v1/login") {
-		t.Fatalf("sanitized base path missing: %q", firstEventMD)
+	if !strings.Contains(firstEventMD, "路径：`/api/v1/login`（含查询参数，详情见看台）") {
+		t.Fatalf("sanitized base path with query hint missing: %q", firstEventMD)
+	}
+	// Plain path without query string must not carry the query hint.
+	plainCard := buildFeishuCard([]model.Event{{
+		At: at, NodeID: "node-1", Rule: "RCE", Severity: model.P0,
+		Message:  "Code execution signature in HTTP request",
+		Evidence: &model.EventEvidence{Method: "GET", Status: 200, Path: "/"},
+	}}, at, "")
+	plainMD := plainCard["body"].(map[string]any)["elements"].([]map[string]any)[2]["content"].(string)
+	if !strings.Contains(plainMD, "路径：`/`") || strings.Contains(plainMD, "含查询参数") {
+		t.Fatalf("plain path should not carry query hint: %q", plainMD)
+	}
+	if feishuPathHasQuery("/#frag?notquery") || feishuPathHasQuery("/?") || !feishuPathHasQuery("/?p=/&s=1") {
+		t.Fatalf("feishuPathHasQuery edge cases failed")
 	}
 
 	// 2. feishuSanitizePath strips URL userinfo/host, query, percent-encoded credentials, and JWT segments.

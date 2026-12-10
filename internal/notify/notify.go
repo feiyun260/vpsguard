@@ -751,6 +751,15 @@ func feishuSanitizePath(raw string, maxBytes int) string {
 	return feishuCleanInline(strings.Join(parts, "/"), maxBytes)
 }
 
+func feishuPathHasQuery(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if hash := strings.IndexByte(s, '#'); hash >= 0 {
+		s = s[:hash]
+	}
+	q := strings.IndexByte(s, '?')
+	return q >= 0 && q+1 < len(s)
+}
+
 func feishuSeverityRank(s model.Severity) int {
 	switch s {
 	case model.P0:
@@ -868,7 +877,11 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 				}
 			}
 			if path := feishuSanitizePath(ev.Evidence.Path, 96); path != "" {
-				metaParts = append(metaParts, fmt.Sprintf("路径：`%s`", path))
+				if feishuPathHasQuery(ev.Evidence.Path) {
+					metaParts = append(metaParts, fmt.Sprintf("路径：`%s`（含查询参数，详情见看台）", path))
+				} else {
+					metaParts = append(metaParts, fmt.Sprintf("路径：`%s`", path))
+				}
 			}
 			if ev.Evidence.DeployVerified && ev.Evidence.GitCommit != "" {
 				metaParts = append(metaParts, fmt.Sprintf("发版：`已验 git 干净 (%s · %s)`", feishuCleanInline(ev.Evidence.GitCommit, 16), feishuCleanInline(ev.Evidence.FileOwner, 24)))
