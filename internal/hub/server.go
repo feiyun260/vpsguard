@@ -207,6 +207,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/actions", h.protected(h.getNodeActions))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/records", h.protected(h.getNodeRecords))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/actions", h.adminWrite(h.createNodeAction))
+	mux.HandleFunc("POST /api/v1/nodes/batch-actions", h.adminWrite(h.handleBatchActions))
 	mux.HandleFunc("GET /api/v1/settings/allowlist", h.protected(h.getAllowlist))
 	mux.HandleFunc("POST /api/v1/settings/allowlist", h.adminWrite(h.addAllowlistEntry))
 	mux.HandleFunc("DELETE /api/v1/settings/allowlist/{id}", h.adminWrite(h.deleteAllowlistEntry))

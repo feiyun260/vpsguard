@@ -377,3 +377,324 @@ func (h *Hub) ackCommand(w http.ResponseWriter, r *http.Request, nodeID string) 
 		fmt.Sprintf("id=%s action=%s ip=%s msg=%s", cmd.ID, cmd.Action, cmd.TargetIP, cmd.Message))
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// BatchActionRequest represents a batch action request for multiple nodes.
+type BatchActionRequest struct {
+	NodeIDs  []string `json:"node_ids,omitempty"` // Explicit node list
+	GroupID  string   `json:"group_id,omitempty"` // Group ID (mutually exclusive with node_ids)
+	Action   string   `json:"action"`             // "ban" | "unban"
+	TargetIP string   `json:"target_ip"`
+	TTL      string   `json:"ttl,omitempty"` // For ban actions; "" for unban
+	Reason   string   `json:"reason,omitempty"`
+}
+
+// BatchActionResult is the result of a single node action in a batch.
+type BatchActionResult struct {
+	NodeID  string             `json:"node_id"`
+	Status  string             `json:"status"` // "queued" | "already_banned" | "already_banned_permanent" | "error"
+	Message string             `json:"message,omitempty"`
+	Command *model.NodeCommand `json:"command,omitempty"` // If status == "queued"
+}
+
+// BatchActionResponse aggregates results for all nodes.
+type BatchActionResponse struct {
+	Results   []BatchActionResult `json:"results"`
+	Succeeded int                 `json:"succeeded"`
+	Failed    int                 `json:"failed"`
+	Skipped   int                 `json:"skipped"`
+}
+
+// createBatchActions generates and queues multiple NodeCommand objects.
+// Returns BatchActionResponse with per-node results.
+// Called by: handlers_batch.go createBatchAction HTTP handler.
+func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
+	// Step 1: Validate action
+	action := strings.TrimSpace(req.Action)
+	if action != "ban" && action != "unban" {
+		return &BatchActionResponse{
+			Results: []BatchActionResult{
+				{Status: "error", Message: "action must be ban or unban"},
+			},
+		}
+	}
+
+	// Step 2: Validate target IP
+	ipRaw := strings.TrimSpace(req.TargetIP)
+	if !validIP(ipRaw) {
+		return &BatchActionResponse{
+			Results: []BatchActionResult{
+				{Status: "error", Message: "invalid target_ip"},
+			},
+		}
+	}
+	if action == "ban" && isHubProtectedIP(ipRaw) {
+		return &BatchActionResponse{
+			Results: []BatchActionResult{
+				{Status: "error", Message: "target_ip is protected (loopback/private/reserved)"},
+			},
+		}
+	}
+	if action == "ban" && h.isAllowlistedIP(ipRaw) {
+		return &BatchActionResponse{
+			Results: []BatchActionResult{
+				{Status: "error", Message: "target_ip is in Hub allowlist"},
+			},
+		}
+	}
+
+	// Step 3: Validate & normalize TTL (only for ban)
+	ttl := strings.TrimSpace(req.TTL)
+	if action == "ban" {
+		if ttl == "" {
+			ttl = "24h"
+		} else if strings.EqualFold(ttl, "permanent") {
+			ttl = "permanent"
+		} else {
+			// Try to parse as duration
+			d, err := time.ParseDuration(ttl)
+			if err != nil || d < 5*time.Minute || d > 720*time.Hour {
+				return &BatchActionResponse{
+					Results: []BatchActionResult{
+						{Status: "error", Message: "ttl must be between 5m and 720h, or permanent"},
+					},
+				}
+			}
+		}
+	} else {
+		ttl = ""
+	}
+
+	reason := sanitizeAudit(strings.TrimSpace(req.Reason), 200)
+
+	// Step 4: Resolve target nodes
+	nodes, err := h.resolveNodesForBatch(req.NodeIDs, req.GroupID)
+	if err != nil {
+		return &BatchActionResponse{
+			Results: []BatchActionResult{
+				{Status: "error", Message: err.Error()},
+			},
+		}
+	}
+
+	// Step 5: Prepare node snapshot for iteration
+	now := time.Now().UTC()
+	h.mu.Lock()
+	nodeMap := make(map[string]Node)
+	for k, v := range h.state.Nodes {
+		// Deep copy Bans slice to avoid race condition with concurrent modifications
+		v.Bans = append([]model.Ban{}, v.Bans...)
+		nodeMap[k] = v
+	}
+	h.mu.Unlock()
+
+	// Step 6: Process each node and collect results
+	var results []BatchActionResult
+	var succeeded, failed, skipped int
+
+	h.cmdMu.Lock()
+	h.expireCommandsLocked(now)
+
+	for _, nodeID := range nodes {
+		node, exists := nodeMap[nodeID]
+		if !exists {
+			results = append(results, BatchActionResult{
+				NodeID:  nodeID,
+				Status:  "error",
+				Message: "node not found",
+			})
+			failed++
+			continue
+		}
+
+		// Step 6a: Check for already-banned IP (only for ban action)
+		if action == "ban" {
+			existingBan := findBanForIP(node.Bans, ipRaw)
+			if existingBan != nil {
+				isPermanent := existingBan.ExpiresAt.IsZero()
+
+				// If requesting permanent and not already permanent, offer upgrade path
+				if strings.EqualFold(ttl, "permanent") && !isPermanent {
+					results = append(results, BatchActionResult{
+						NodeID:  nodeID,
+						Status:  "already_banned",
+						Message: fmt.Sprintf("IP is already banned until %s; request permanent to upgrade", existingBan.ExpiresAt.Format(time.RFC3339)),
+					})
+					skipped++
+					continue
+				}
+
+				// Already banned with same or stricter TTL
+				expiresStr := "permanently"
+				if !isPermanent {
+					expiresStr = fmt.Sprintf("until %s", existingBan.ExpiresAt.Format(time.RFC3339))
+				}
+				results = append(results, BatchActionResult{
+					NodeID:  nodeID,
+					Status:  "already_banned",
+					Message: fmt.Sprintf("IP is already banned %s", expiresStr),
+				})
+				skipped++
+				continue
+			}
+		}
+
+		// Step 6b: Check for duplicate pending command
+		hasPendingDupe := false
+		for _, existing := range h.commands {
+			if existing.NodeID == nodeID && existing.Action == action &&
+				existing.TargetIP == ipRaw && existing.Status == "pending" {
+				hasPendingDupe = true
+				break
+			}
+		}
+		if hasPendingDupe {
+			results = append(results, BatchActionResult{
+				NodeID:  nodeID,
+				Status:  "skipped",
+				Message: "pending command for same action/IP already exists",
+			})
+			skipped++
+			continue
+		}
+
+		// Step 6c: Generate new command
+		cmdID, err := newCommandID()
+		if err != nil {
+			results = append(results, BatchActionResult{
+				NodeID:  nodeID,
+				Status:  "error",
+				Message: fmt.Sprintf("cannot generate command id: %v", err),
+			})
+			failed++
+			continue
+		}
+		cmd := model.NodeCommand{
+			ID:          cmdID,
+			NodeID:      nodeID,
+			Action:      action,
+			TargetIP:    ipRaw,
+			TTL:         ttl,
+			Reason:      reason,
+			RequestedBy: "batch-action", // Will be overridden in HTTP handler with real actor
+			CreatedAt:   now,
+			ExpiresAt:   now.Add(commandTTLWindow),
+			Status:      "pending",
+		}
+		h.commands = append(h.commands, cmd)
+		if len(h.commands) > maxStoredCommands {
+			h.commands = h.commands[len(h.commands)-maxStoredCommands:]
+		}
+
+		results = append(results, BatchActionResult{
+			NodeID:  nodeID,
+			Status:  "queued",
+			Message: "",
+			Command: &cmd,
+		})
+		succeeded++
+	}
+
+	// Step 7: Persist commands
+	if err := h.atomicWriteJSON("commands", "commands.json", h.commands); err != nil {
+		h.cmdMu.Unlock()
+		// If persistence fails, we still return results but log the error
+		logError(fmt.Errorf("batch actions: persist commands failed: %w", err))
+	} else {
+		h.cmdMu.Unlock()
+	}
+
+	// Step 8: Record single audit entry for entire batch
+	nodeIDsList := strings.Join(nodes, ",")
+	h.appendAudit("security", "BATCH_ACTION_REQUESTED", "batch-action", "0.0.0.0",
+		"success", fmt.Sprintf("action=%s target_ip=%s nodes=%s", action, ipRaw, nodeIDsList))
+
+	return &BatchActionResponse{
+		Results:   results,
+		Succeeded: succeeded,
+		Failed:    failed,
+		Skipped:   skipped,
+	}
+}
+
+// findBanForIP searches node.Bans for a matching IP, returns nil if not found.
+func findBanForIP(bans []model.Ban, ip string) *model.Ban {
+	for i := range bans {
+		if bans[i].IP == ip {
+			return &bans[i]
+		}
+	}
+	return nil
+}
+
+// resolveNodesForBatch returns list of node IDs from explicit list or group.
+// If both node_ids and group_id are provided, returns error.
+// If group_id provided but not found, returns error.
+// If group_id is provided but contains no nodes, returns error.
+// Returned node IDs are sorted for deterministic ordering.
+func (h *Hub) resolveNodesForBatch(nodeIDs []string, groupID string) ([]string, error) {
+	hasNodeIDs := len(nodeIDs) > 0
+	hasGroupID := groupID != ""
+
+	// Validation: node_ids and group_id are mutually exclusive
+	if hasNodeIDs && hasGroupID {
+		return nil, errors.New("node_ids and group_id are mutually exclusive")
+	}
+
+	// Validation: at least one must be provided
+	if !hasNodeIDs && !hasGroupID {
+		return nil, errors.New("either node_ids or group_id must be provided")
+	}
+
+	if hasNodeIDs {
+		// Validate all node_ids exist in h.state.Nodes
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		for _, nid := range nodeIDs {
+			if _, exists := h.state.Nodes[nid]; !exists {
+				return nil, fmt.Errorf("node %q not found", nid)
+			}
+		}
+
+		// Return a sorted and deduplicated clone of the input node IDs
+		result := slices.Clone(nodeIDs)
+		slices.Sort(result)
+		result = slices.Compact(result)
+		return result, nil
+	}
+
+	// Query group_id for assigned nodes
+	h.groupsMu.Lock()
+	var groupFound bool
+	for _, g := range h.groups {
+		if g.ID == groupID {
+			groupFound = true
+			break
+		}
+	}
+	h.groupsMu.Unlock()
+
+	if !groupFound {
+		return nil, fmt.Errorf("group %q not found", groupID)
+	}
+
+	// Collect all nodes assigned to this group, verifying they exist in h.state.Nodes
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var result []string
+	for nid, gid := range h.nodeGroups {
+		if gid == groupID {
+			if _, exists := h.state.Nodes[nid]; exists {
+				result = append(result, nid)
+			}
+		}
+	}
+
+	if len(result) == 0 {
+		return nil, fmt.Errorf("group %q contains no nodes", groupID)
+	}
+
+	slices.Sort(result)
+	return result, nil
+}
