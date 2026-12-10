@@ -82,6 +82,7 @@ type Hub struct {
 	notifySource      string
 	channelState      map[string]*channelRuntime
 	notifyCooldown    map[string]time.Time
+	doorbellCooldown  map[string]time.Time // Non-P0 generic webhook cooldowns; guarded by notifyMu.
 	notifyCh          chan []model.Event
 	feishuNotifyCh    chan []model.Event
 	groupsMu          sync.Mutex

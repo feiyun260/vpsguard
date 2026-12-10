@@ -68,6 +68,23 @@ Set `notifications` to a list of channels. Keep the configuration file private. 
 
 SMS supports `{{message}}` in URL queries, header values and the body. For JSON templates put the placeholder inside a quoted string, for example `{"text":"{{message}}"}`. HTTP timeouts and redirects are handled locally. Delivery is best effort. Check service logs and use `vpsguard test-notify --config /etc/vpsguard/agent.json` to verify each provider.
 
+In v0.6.3, the Hub defaults to a five-minute notification cooldown. Generic webhooks (`type: "webhook"` with `format: "generic"` or no `format`) can set `cooldown_seconds` (0 for the five-minute default, or 300–86400 seconds for five minutes to 24 hours) and `dedup_by_node_ip` (default `false`) for non-P0 alerts. Folding groups only `SCAN_404` and `SENSITIVE_PROBE` with HTTP status 403, 404 or 444 from the same node and source IP. P0 alerts always use the original five-minute cooldown and are never folded, even on the example channel below. Feishu, SMS and all other non-generic channels also keep the original five-minute cooldown without folding. For `SENSITIVE_PROBE`, agent-direct and Hub delivery both key `2xx` separately from other unblocked responses, even without a source IP. Changing a generic webhook to another channel type or format in the dashboard automatically clears omitted doorbell options. Explicit unsupported options are rejected.
+
+Example entry in the Hub’s `notifications` array:
+
+```json
+{
+ "type": "webhook",
+ "format": "generic",
+ "url": "https://example.com/vpsguard-alerts",
+ "severities": ["P0", "P1"],
+ "dedup_by_node_ip": true,
+ "cooldown_seconds": 3600
+}
+```
+
+Before rolling back to an older binary, remove both new fields from the static JSON configuration.
+
 ## Optional fleet hub
 
 `vpsguard init --mode hub --config hub.json` generates distinct read/write tokens in a mode-0600 file. Run `vpsguard hub --config hub.json`, then open the configured local Hub address. The responsive dashboard defaults to Chinese, supports English, and follows the host color scheme unless you choose another theme. Sign in using a configured password account or the read token; login issues a strict HttpOnly session cookie. The UI stores only language and theme preferences in local storage. For each agent configure `hub.url` and `hub.write_token`. Use HTTPS through a trusted reverse proxy or a private tunnel for remote access. Keep the default loopback bind when using a local proxy.

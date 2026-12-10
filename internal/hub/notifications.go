@@ -1,12 +1,14 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -55,6 +57,10 @@ type channelView struct {
 	LastStatus    string            `json:"last_status"`
 	LastError     string            `json:"last_error,omitempty"`
 	SentThisHour  int               `json:"sent_this_hour"`
+
+	DedupByNodeIP            bool `json:"dedup_by_node_ip"`
+	CooldownSeconds          int  `json:"cooldown_seconds"`
+	CooldownEffectiveSeconds int  `json:"cooldown_effective_seconds"` // Non-P0 window; P0 uses the top-level default.
 }
 
 type channelPayload struct {
@@ -71,17 +77,26 @@ type channelPayload struct {
 	Body        string            `json:"body"`
 	Severities  []string          `json:"severities"`
 	MaxPerHour  *int              `json:"max_per_hour"`
+
+	DedupByNodeIP   *bool `json:"dedup_by_node_ip"` // Omission on PUT preserves the stored value.
+	CooldownSeconds *int  `json:"cooldown_seconds"`
 }
 
 func (h *Hub) loadNotifications() error {
 	h.channelState = make(map[string]*channelRuntime)
 	h.notifyCooldown = make(map[string]time.Time)
+	h.doorbellCooldown = make(map[string]time.Time)
 	p := filepath.Join(h.cfg.StateDir, "notifications.json")
 	b, err := os.ReadFile(p)
 	if err == nil {
 		var list []config.Channel
-		if err := json.Unmarshal(b, &list); err != nil {
-			return errors.New("invalid stored notifications")
+		decoder := json.NewDecoder(bytes.NewReader(b))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&list); err != nil {
+			return fmt.Errorf("invalid stored notifications: %w", err)
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			return errors.New("stored notifications must contain only one JSON array")
 		}
 		if len(list) > maxNotifyChannels {
 			return errors.New("too many stored notification channels")
@@ -260,6 +275,10 @@ func (h *Hub) channelViewsLocked(now time.Time) []channelView {
 			BodySet:       ch.Body != "",
 			Severities:    slices.Clone(sevs),
 			MaxPerHour:    maxH,
+
+			DedupByNodeIP:            ch.DedupByNodeIP,
+			CooldownSeconds:          ch.CooldownSeconds,
+			CooldownEffectiveSeconds: int(channelCooldown(ch).Seconds()),
 		}
 		if st := h.channelState[ch.ID]; st != nil {
 			if !st.lastSent.IsZero() {
@@ -397,6 +416,8 @@ func buildChannel(req channelPayload, existing *config.Channel) config.Channel {
 		ch.Enabled = existing.Enabled
 		ch.Severities = slices.Clone(existing.Severities)
 		ch.MaxPerHour = existing.MaxPerHour
+		ch.DedupByNodeIP = existing.DedupByNodeIP
+		ch.CooldownSeconds = existing.CooldownSeconds
 	}
 	ch.Name = strings.TrimSpace(req.Name)
 	ch.Type = strings.TrimSpace(req.Type)
@@ -469,6 +490,18 @@ func buildChannel(req channelPayload, existing *config.Channel) config.Channel {
 	} else if existing == nil || ch.MaxPerHour == 0 {
 		ch.MaxPerHour = config.DefaultMaxPerHour(ch.Type)
 	}
+	// A type/format change clears only omitted options that no longer apply.
+	// Explicit values still go through Channel.Validate.
+	if req.DedupByNodeIP != nil {
+		ch.DedupByNodeIP = *req.DedupByNodeIP
+	} else if !ch.AllowsDoorbellDedup() {
+		ch.DedupByNodeIP = false
+	}
+	if req.CooldownSeconds != nil {
+		ch.CooldownSeconds = *req.CooldownSeconds
+	} else if !ch.AllowsDoorbellDedup() {
+		ch.CooldownSeconds = 0
+	}
 	if ch.Name == "" {
 		ch.Name = ch.Type
 	}
@@ -528,7 +561,7 @@ func (h *Hub) createNotification(w http.ResponseWriter, r *http.Request) {
 	h.channels = next
 	h.notifySource = "dynamic"
 	h.notifyMu.Unlock()
-	h.appendAudit("security", "NOTIFY_CHANNEL_CREATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", fmt.Sprintf("id=%s name=%s type=%s severities=%s", ch.ID, ch.Name, ch.Type, strings.Join(ch.Severities, ",")))
+	h.appendAudit("security", "NOTIFY_CHANNEL_CREATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", fmt.Sprintf("id=%s name=%s type=%s severities=%s dedup_by_node_ip=%t cooldown_seconds=%d", ch.ID, ch.Name, ch.Type, strings.Join(ch.Severities, ","), ch.DedupByNodeIP, ch.CooldownSeconds))
 	h.getNotifications(w, r)
 }
 
@@ -577,7 +610,7 @@ func (h *Hub) updateNotification(w http.ResponseWriter, r *http.Request) {
 	h.channels = next
 	h.notifySource = "dynamic"
 	h.notifyMu.Unlock()
-	h.appendAudit("security", "NOTIFY_CHANNEL_UPDATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", fmt.Sprintf("id=%s name=%s type=%s enabled=%t severities=%s", updated.ID, updated.Name, updated.Type, updated.IsEnabled(), strings.Join(updated.Severities, ",")))
+	h.appendAudit("security", "NOTIFY_CHANNEL_UPDATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success", fmt.Sprintf("id=%s name=%s type=%s enabled=%t severities=%s dedup_by_node_ip=%t cooldown_seconds=%d", updated.ID, updated.Name, updated.Type, updated.IsEnabled(), strings.Join(updated.Severities, ","), updated.DedupByNodeIP, updated.CooldownSeconds))
 	h.getNotifications(w, r)
 }
 
@@ -793,6 +826,9 @@ func (h *Hub) dispatchFilteredNotifications(ctx context.Context, events []model.
 			delete(h.notifyCooldown, k)
 		}
 	}
+	if filter != notifyFeishuOnly {
+		h.evictDoorbellCooldownLocked(now)
+	}
 	type task struct {
 		ch     config.Channel
 		events []model.Event
@@ -809,13 +845,24 @@ func (h *Hub) dispatchFilteredNotifications(ctx context.Context, events []model.
 			continue
 		}
 		var matched []model.Event
+		var folded map[string]bool
 		for _, ev := range events {
 			if !ch.AcceptsSeverity(string(ev.Severity)) {
 				continue
 			}
-			key := ch.ID + "\x00" + ev.NodeID + "\x00" + notify.Key(ev)
-			if t, ok := h.notifyCooldown[key]; ok && now.Sub(t) < notifyCooldown {
+			table, key, window, fold := h.notificationCooldownLocked(ch, ev)
+			if sentAt, ok := table[key]; ok && now.Sub(sentAt) < window {
 				continue
+			}
+			// Fold eligible scans in the same delivery without changing legacy batches.
+			if fold {
+				if folded[key] {
+					continue
+				}
+				if folded == nil {
+					folded = make(map[string]bool)
+				}
+				folded[key] = true
 			}
 			matched = append(matched, ev)
 		}
@@ -916,17 +963,14 @@ func (h *Hub) dispatchFilteredNotifications(ctx context.Context, events []model.
 			st.lastStatus = "ok"
 			st.lastError = ""
 			for _, ev := range t.events {
-				if len(h.notifyCooldown) >= 4096 {
-					var oldest string
-					var at time.Time
-					for k, ts := range h.notifyCooldown {
-						if oldest == "" || ts.Before(at) {
-							oldest, at = k, ts
-						}
+				table, key, _, _ := h.notificationCooldownLocked(t.ch, ev)
+				if len(table) >= maxNotifyCooldownEntries {
+					_, exists := table[key]
+					if !exists || ev.Severity == model.P0 || !channelUsesOwnCooldown(t.ch) {
+						evictOldestCooldown(table)
 					}
-					delete(h.notifyCooldown, oldest)
 				}
-				h.notifyCooldown[t.ch.ID+"\x00"+ev.NodeID+"\x00"+notify.Key(ev)] = now
+				table[key] = now
 				if ev.Severity == model.P0 && ev.ID != "" && !deliveredP0Seen[ev.ID] {
 					deliveredP0Seen[ev.ID] = true
 					deliveredP0 = append(deliveredP0, ev)

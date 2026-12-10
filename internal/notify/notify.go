@@ -272,6 +272,9 @@ func Key(event model.Event) string {
 		return event.Rule + "|" + event.Message
 	}
 	if event.Rule == "SENSITIVE_PROBE" && (event.Evidence == nil || !model.IsBlockedHTTPStatus(event.Evidence.Status)) {
+		if event.Evidence != nil && 200 <= event.Evidence.Status && event.Evidence.Status < 300 {
+			return "SENSITIVE_PROBE|2xx|" + event.TargetIP
+		}
 		return "SENSITIVE_PROBE|unblocked|" + event.TargetIP
 	}
 	return event.Rule + "|" + event.TargetIP

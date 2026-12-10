@@ -24,6 +24,33 @@ import (
 	"vpsguard/internal/model"
 )
 
+func TestSensitiveProbeCooldownSeparatesSuccessfulResponses(t *testing.T) {
+	now := time.Now()
+	for _, ip := range []string{"198.51.100.1", ""} {
+		for _, status := range []int{500, 0} {
+			t.Run(fmt.Sprintf("ip=%t/status=%d", ip != "", status), func(t *testing.T) {
+				failed := model.Event{Rule: "SENSITIVE_PROBE", TargetIP: ip, Evidence: &model.EventEvidence{Status: status}}
+				success := failed
+				success.Evidence = &model.EventEvidence{Status: 200}
+				if got := Key(failed); got != "SENSITIVE_PROBE|unblocked|"+ip {
+					t.Fatalf("failed response key: %q", got)
+				}
+				if got := Key(success); got != "SENSITIVE_PROBE|2xx|"+ip {
+					t.Errorf("successful response key: %q", got)
+				}
+				last := make(map[string]time.Time)
+				if got := Filter([]model.Event{failed}, last, time.Minute, now); len(got) != 1 {
+					t.Fatal("first failed probe was filtered")
+				}
+				got := Filter([]model.Event{failed, success, success}, last, time.Minute, now.Add(time.Second))
+				if len(got) != 1 || got[0].Evidence.Status != 200 {
+					t.Fatalf("only the first 2xx probe should pass: %+v", got)
+				}
+			})
+		}
+	}
+}
+
 func TestCooldownAndMergedDelivery(t *testing.T) {
 	now := time.Now()
 	last := make(map[string]time.Time)

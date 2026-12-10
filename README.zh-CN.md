@@ -68,6 +68,23 @@ sudo vpsguard cleanup --config /etc/vpsguard/agent.json
 
 短信通道的 URL 查询参数、请求头值和请求体支持 `{{message}}`。JSON 请求体内放在字符串引号里面，例如 `{"text":"{{message}}"}`。消息发送设有超时且拒绝重定向，发送失败会报错，历史告警仍保留在本地。
 
+从 v0.6.3 起，Hub代发默认冷却 5 分钟。仅 `type: "webhook"` 且 `format` 为 `generic` 或未填写的渠道，可为非 P0 告警配置 `cooldown_seconds`（0 表示默认 5 分钟，或填写 300–86400 秒（5 分钟到 24 小时））和 `dedup_by_node_ip`（默认 `false`）。后者仅合并同节点、同来源 IP 且响应为 403、404 或 444 的 `SCAN_404` 和 `SENSITIVE_PROBE`。即使同一渠道同时接收 P0/P1，P0仍沿用原有 5 分钟冷却，不参与合并。飞书、短信和其他非通用 Webhook 渠道也固定为 5 分钟、不参与合并。探针直发和 Hub代发都会将 `SENSITIVE_PROBE` 的 `2xx` 响应与其他未拦截响应分开去重，即使没有来源 IP也不会混用。后台将通用 Webhook 改为其他类型或格式时，未提交的门铃选项会自动清零；显式提交不适用的选项仍会报错。
+
+Hub 的 `notifications` 数组示例项：
+
+```json
+{
+ "type": "webhook",
+ "format": "generic",
+ "url": "https://example.com/vpsguard-alerts",
+ "severities": ["P0", "P1"],
+ "dedup_by_node_ip": true,
+ "cooldown_seconds": 3600
+}
+```
+
+回滚旧版二进制前，先从静态 JSON 配置中删除这两个新字段。
+
 ## 多机只读看板
 
 运行 `vpsguard init --mode hub --config hub.json` 生成独立读写令牌和权限为 0600 的配置。启动 `vpsguard hub --config hub.json` 后，打开配置中指定的本机 Hub 地址。看板默认中文，支持切换英文；主题默认跟随主机深浅色设置，也可固定为浅色或深色。可用已配置账号密码或只读令牌登录，登录后使用严格策略的 HttpOnly 会话 Cookie；本地存储仅保存语言和主题偏好，不保存密码、令牌或会话标识。每台探针配置 `hub.url` 和 `hub.write_token`。远程访问请使用可信 HTTPS 反向代理或专用隧道；使用本地代理时保持默认回环监听。

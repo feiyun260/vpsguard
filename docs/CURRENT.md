@@ -1,4 +1,4 @@
-# VPSGuard v0.6.2 现行规格
+# VPSGuard v0.6.3 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -120,5 +120,7 @@ v0.6.1 在 v0.6.0 的宿主真相与 Hub 确定性自动处置引擎基础上，
 
 Hub 收到节点上报事件与离线事件后，通过有界异步队列统一按渠道勾选的严重级别（`P0`/`P1`/`P2`，短信默认 `P0`，其余默认 `P0`+`P1`）分流代发，内置 5 分钟「渠道+节点+规则+目标 IP」冷却去重与单渠道每小时发送上限熔断（短信默认 20/h，其余默认 60/h）。对于不含危险函数的普通脚本变动（`WEBSHELL_DROP` 非 `P0`），探针与 Hub 均按 `P2` 归档展示（兼容旧版探针上报的 `P1 WEBSHELL_DROP` 亦自动降级为 `P2`），仅含危险函数的疑似木马（`P0`）触发高危告警与永久安全留痕，避免正常发版刷屏。动态渠道持久化于 `StateDir/notifications.json`（0600，跨进程 `notifications` 锁），若文件不存在则回退读取只读配置中的 `notifications`。安全护栏：默认仅允许公网 `https://` 目标并在拨号阶段复验解析 IP（严格按 IANA 排除回环、私网、CGNAT、广播/组播、保留与 `169.254.0.0/16` 云元数据 SSRF），仅当只读配置 `hub.allow_local_notify_urls` 显式放行字面回环或私网 IP 前缀时才允许对应本地目标（如本地短信中转服务）；启用管理员密码登录后，通知渠道增删改测仅允许密码会话操作（拒绝携带 `Authorization` 读令牌）且所有变更记入永久 `security` 审计日志。
 
+- **Optional generic webhook cooldown (v0.6.3):** Hub only, for `type: "webhook"` with an empty or `generic` format. `cooldown_seconds` accepts 0 for the five-minute default, or an integer from 300 to 86400 (five minutes to 24 hours). `dedup_by_node_ip` defaults to `false`; when enabled it folds non-P0 `SCAN_404` / `SENSITIVE_PROBE` with HTTP status 403, 404 or 444 and the same node and source IP. An opted-in channel uses a separate in-memory table (4096 entries shared across opted-in channels). For `SENSITIVE_PROBE`, both the agent and every Hub channel key `2xx` separately from other unblocked responses, including when no source IP is available. P0 always uses the original key and five-minute table, even on mixed-severity webhooks. Feishu, SMS and all other non-generic channels always keep the original five-minute window with no folding. The opt-in Hub options do not change agent-direct cooldown windows, auto-disposition or hourly channel limits.
+- Both options can be set in static `notifications` or via the notification settings API. Static and dynamic files and the settings API reject unknown fields, invalid values and non-default options on ineligible channels. On `PUT`, omitted options are preserved if the target remains a generic webhook and cleared if the target no longer supports them. Explicit unsupported values are rejected; `false` and `0` clear the options. The per-channel `cooldown_effective_seconds` reports the non-P0 window; the top-level `cooldown_seconds` still reports the five-minute default. Before rolling back to an older binary, remove `dedup_by_node_ip` and `cooldown_seconds` from every static JSON notification entry: older versions reject unknown static fields.
 - SMS 支持 `hmac-json`：以 JSON 对象模板构造请求，每次发送强制生成时间戳与随机防重放字段，并使用 Secret 对规范化 JSON 执行 HMAC-SHA256 签名；只读访问不返回短信模板正文。
 - 后台异步自动 AI 研判的单次上游请求超时为 90 秒；同步单条与连通性测试仍为 30 秒，批量软预算 35 秒、硬上限 48 秒。

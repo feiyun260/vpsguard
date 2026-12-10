@@ -18,6 +18,13 @@ import (
 
 const BaotaConfig = "/www/server/panel/config/config.json"
 
+const (
+	// MinChannelCooldownSeconds keeps an override at least as long as the default.
+	MinChannelCooldownSeconds = 300
+	// MaxChannelCooldownSeconds caps the configurable window at one day.
+	MaxChannelCooldownSeconds = 86400
+)
+
 type Config struct {
 	NodeID             string    `json:"node_id"`
 	Alias              string    `json:"alias,omitempty"`
@@ -70,6 +77,16 @@ type Channel struct {
 	Body       string            `json:"body,omitempty"`
 	Severities []string          `json:"severities,omitempty"`
 	MaxPerHour int               `json:"max_per_hour,omitempty"`
+	// DedupByNodeIP folds blocked non-P0 scans by node and source IP on generic webhooks.
+	DedupByNodeIP bool `json:"dedup_by_node_ip,omitempty"`
+	// CooldownSeconds overrides non-P0 Hub cooldowns on generic webhooks; zero uses five minutes.
+	CooldownSeconds int `json:"cooldown_seconds,omitempty"`
+}
+
+// AllowsDoorbellDedup reports whether the channel is a generic webhook.
+// P0 is exempt at dispatch time, not at channel configuration time.
+func (ch Channel) AllowsDoorbellDedup() bool {
+	return ch.Type == "webhook" && (ch.Format == "" || ch.Format == "generic")
 }
 
 func (ch Channel) IsEnabled() bool {
@@ -385,6 +402,12 @@ func (ch Channel) Validate() error {
 	}
 	if ch.MaxPerHour < 0 || ch.MaxPerHour > 1000 {
 		return errors.New("channel max_per_hour must be 0..1000")
+	}
+	if ch.CooldownSeconds != 0 && (ch.CooldownSeconds < MinChannelCooldownSeconds || ch.CooldownSeconds > MaxChannelCooldownSeconds) {
+		return fmt.Errorf("channel cooldown_seconds must be 0 or %d..%d", MinChannelCooldownSeconds, MaxChannelCooldownSeconds)
+	}
+	if (ch.DedupByNodeIP || ch.CooldownSeconds != 0) && !ch.AllowsDoorbellDedup() {
+		return errors.New("dedup_by_node_ip/cooldown_seconds require a generic webhook")
 	}
 	seenSev := map[string]bool{}
 	for _, s := range ch.Severities {
