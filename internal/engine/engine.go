@@ -330,7 +330,7 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 			continue
 		}
 		ban, transition, err := manager.Ban(ctx, event.TargetIP, event.Rule, event.Message, config.Duration(cfg.Firewall.TTL), now)
-		if err != nil && !errors.Is(err, firewall.ErrProtected) {
+		if err != nil && !errors.Is(err, firewall.ErrProtected) && !errors.Is(err, firewall.ErrAlreadyBanned) {
 			result = errors.Join(result, fmt.Errorf("ban %s: %w", event.TargetIP, err))
 		}
 		event.Ban = ban

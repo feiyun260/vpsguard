@@ -105,14 +105,58 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	if err != nil {
 		return nil, nil, err
 	}
-	if existing, exists := m.state.Active[ip.String()]; exists {
-		if rule == "MANUAL_BAN" {
-			if existing.Permanent {
-				return nil, nil, fmt.Errorf("%w permanently", ErrAlreadyBanned)
+	// Every caller (automatic rules, manual CLI and remote Hub commands) learns
+	// the real state of an existing active ban. Silently returning no record
+	// would make the remote ack report an unrelated fuse/back-end failure.
+	// A host reboot drops firewalld rules, so refresh that boot marker before
+	// trusting a stored record; otherwise a dead rule would be promoted.
+	existing, exists := m.state.Active[ip.String()]
+	if !m.dry && exists && existing.Backend == "firewalld" {
+		if err := m.syncFirewalldBoot(); err != nil {
+			return nil, nil, err
+		}
+		existing, exists = m.state.Active[ip.String()]
+	}
+	// Records past their expiry that the agent has not reaped yet are treated as
+	// absent, so a later request re-applies a real kernel rule instead of
+	// promoting a stale record into a rule-less permanent ban.
+	if exists && (existing.Permanent || existing.ExpiresAt.After(now)) {
+		switch {
+		case permanent && !existing.Permanent && m.dry:
+			// A simulation never touches the state file; report the widened result
+			// without persisting it.
+			if !m.previewChecked {
+				m.previewChecked = true
+				m.previewPeers, _ = m.guard.Peers(ctx)
 			}
+			if m.previewPeers[ip] {
+				return nil, nil, ErrProtected
+			}
+			simulated := existing
+			simulated.Permanent, simulated.ExpiresAt, simulated.DryRun = true, time.Time{}, true
+			return &simulated, nil, nil
+		case permanent && !existing.Permanent:
+			// Widening a live ban is a new, durable commitment: re-verify active SSH
+			// peers before making it irreversible.
+			if _, err := m.guard.Check(ctx, ip.String(), true); err != nil {
+				return nil, nil, err
+			}
+			// Backend rules carry no TTL (expiry is reaped by the running agent),
+			// so widening a live ban to permanent only needs the state record:
+			// no duplicate kernel rule and no unban window.
+			upgraded := existing
+			upgraded.Permanent, upgraded.ExpiresAt = true, time.Time{}
+			m.state.Active[ip.String()] = upgraded
+			if err := store.Write(m.path, m.state); err != nil {
+				m.state.Active[ip.String()] = existing
+				return nil, nil, err
+			}
+			return &upgraded, nil, nil
+		case existing.Permanent:
+			return nil, nil, fmt.Errorf("%w permanently", ErrAlreadyBanned)
+		default:
 			return nil, nil, fmt.Errorf("%w until %s", ErrAlreadyBanned, existing.ExpiresAt.UTC().Format(time.RFC3339))
 		}
-		return nil, nil, nil
 	}
 	ban := model.Ban{IP: ip.String(), Rule: rule, Reason: reason, CreatedAt: now, Permanent: permanent, Backend: "noop", DryRun: m.dry}
 	if !permanent {

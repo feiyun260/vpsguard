@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/model"
 )
 
 func TestGuardProtectsPrivateLocalCIDRAndSSH(t *testing.T) {
@@ -46,6 +47,7 @@ func TestGuardProtectsPrivateLocalCIDRAndSSH(t *testing.T) {
 type memoryFirewall struct {
 	active    map[netip.Addr]bool
 	failUnban bool
+	bans      int
 }
 
 func (*memoryFirewall) Name() string { return "iptables" }
@@ -54,6 +56,7 @@ func (f *memoryFirewall) ban(_ context.Context, ip netip.Addr, before func() err
 	if err := before(); err != nil {
 		return err
 	}
+	f.bans++
 	f.active[ip] = true
 	return nil
 }
@@ -242,6 +245,178 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 	}
 }
 
+func TestRemoteBanOnActiveBanReportsExistingTTL(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	m, err := Open(t.TempDir(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.selectBackend = func(context.Context, string) (Firewall, error) { return mem, nil }
+	m.resolve = func(string) (Firewall, error) { return mem, nil }
+
+	now := time.Now().UTC()
+	first, _, err := m.Ban(ctx, "198.51.100.88", "REMOTE_BAN", "scanner", time.Hour, now)
+	if err != nil || first == nil || first.Permanent || first.ExpiresAt.IsZero() {
+		t.Fatalf("seed hourly ban failed: %+v %v", first, err)
+	}
+	// A repeat non-permanent ban must report the real state instead of a silent
+	// nil that surfaces as a fuse failure, and must not silently extend the TTL.
+	ban, fuse, err := m.Ban(ctx, "198.51.100.88", "REMOTE_BAN", "scanner", time.Hour, now.Add(10*time.Minute))
+	if ban != nil || fuse != nil || !errors.Is(err, ErrAlreadyBanned) {
+		t.Fatalf("expected ErrAlreadyBanned with no ban record, got ban=%+v fuse=%+v err=%v", ban, fuse, err)
+	}
+	if !strings.Contains(err.Error(), "until") || !strings.Contains(err.Error(), first.ExpiresAt.UTC().Format(time.RFC3339)) {
+		t.Fatalf("expected the original expiry in the error, got %v", err)
+	}
+	if active := m.Active(); len(active) != 1 || !active[0].ExpiresAt.Equal(first.ExpiresAt) || mem.bans != 1 {
+		t.Fatalf("existing ban must keep its TTL and kernel rule: %+v bans=%d", active, mem.bans)
+	}
+}
+
+func TestRemotePermanentUpgradesLiveBanWithoutDuplicateRule(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
+	open := func() *Manager {
+		t.Helper()
+		m, err := Open(dir, cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+		m.selectBackend = func(context.Context, string) (Firewall, error) { return mem, nil }
+		m.resolve = func(string) (Firewall, error) { return mem, nil }
+		return m
+	}
+	m := open()
+	now := time.Now().UTC()
+	if _, _, err := m.Ban(ctx, "198.51.100.91", "REMOTE_BAN", "scanner", time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	// Remote permanent over a live hourly ban is a real upgrade: the state record
+	// becomes permanent without re-applying the (TTL-less) kernel rule.
+	upgraded, _, err := m.Ban(ctx, "198.51.100.91", "REMOTE_BAN", "scanner", PermanentTTL, now.Add(time.Minute))
+	if err != nil || upgraded == nil || !upgraded.Permanent || !upgraded.ExpiresAt.IsZero() {
+		t.Fatalf("expected permanent upgrade, got ban=%+v err=%v", upgraded, err)
+	}
+	if mem.bans != 1 || !mem.active[netip.MustParseAddr("198.51.100.91")] {
+		t.Fatalf("upgrade must not re-apply the kernel rule: bans=%d active=%v", mem.bans, mem.active)
+	}
+	// The upgrade must survive a restart and never be reaped by TTL.
+	m2 := open()
+	if err := m2.Reap(ctx, now.Add(10*365*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if active := m2.Active(); len(active) != 1 || !active[0].Permanent {
+		t.Fatalf("permanent upgrade was not persisted: %+v", active)
+	}
+	if _, _, err := m2.Ban(ctx, "198.51.100.91", "REMOTE_BAN", "dup", PermanentTTL, now); !errors.Is(err, ErrAlreadyBanned) || !strings.Contains(err.Error(), "permanently") {
+		t.Fatalf("repeat permanent ban must report ErrAlreadyBanned permanently, got %v", err)
+	}
+}
+
+func TestDryRunUpgradeKeepsStateUntouched(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = true
+	cfg.Backend = "iptables"
+	dir := t.TempDir()
+	m, err := Open(dir, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+
+	now := time.Now().UTC()
+	// Seed a live record left over from an earlier real-ban period.
+	live := model.Ban{IP: "198.51.100.92", Rule: "REMOTE_BAN", CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(30 * time.Minute), Backend: "iptables"}
+	m.state.Active[live.IP] = live
+
+	upgraded, _, err := m.Ban(ctx, live.IP, "REMOTE_BAN", "scanner", PermanentTTL, now)
+	if err != nil || upgraded == nil || !upgraded.Permanent || !upgraded.DryRun {
+		t.Fatalf("dry-run upgrade must report a simulated permanent ban, got ban=%+v err=%v", upgraded, err)
+	}
+	if got := m.state.Active[live.IP]; got.Permanent || !got.ExpiresAt.Equal(live.ExpiresAt) {
+		t.Fatalf("dry-run upgrade must not mutate the record, state=%+v", got)
+	}
+	reopened, err := Open(dir, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.state.Active) != 0 {
+		t.Fatalf("dry-run upgrade must never write the state file, got %+v", reopened.state.Active)
+	}
+}
+
+func TestStaleRecordIsReappliedInsteadOfPromoted(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
+	m, err := Open(t.TempDir(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.selectBackend = func(context.Context, string) (Firewall, error) { return mem, nil }
+	m.resolve = func(string) (Firewall, error) { return mem, nil }
+
+	now := time.Now().UTC()
+	// A record whose TTL ran out while the agent was down has no kernel rule left.
+	stale := model.Ban{IP: "198.51.100.93", Rule: "REMOTE_BAN", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Hour), Backend: "iptables"}
+	m.state.Active[stale.IP] = stale
+
+	upgraded, _, err := m.Ban(ctx, stale.IP, "REMOTE_BAN", "scanner", PermanentTTL, now)
+	if err != nil || upgraded == nil || !upgraded.Permanent {
+		t.Fatalf("stale record must be re-applied as a real permanent ban, got ban=%+v err=%v", upgraded, err)
+	}
+	if mem.bans != 1 || !mem.active[netip.MustParseAddr(stale.IP)] {
+		t.Fatalf("stale record promotion must install a kernel rule: bans=%d active=%v", mem.bans, mem.active)
+	}
+}
+
+func TestFirewalldRebootDropsStaleRecordBeforePermanentUpgrade(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
+	m, err := Open(t.TempDir(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.selectBackend = func(context.Context, string) (Firewall, error) { return mem, nil }
+	m.resolve = func(string) (Firewall, error) { return mem, nil }
+	m.bootID = func() (string, error) { return "boot-new", nil }
+
+	now := time.Now().UTC()
+	// A firewalld ban recorded before the host rebooted: the kernel rule is gone.
+	stale := model.Ban{IP: "198.51.100.94", Rule: "REMOTE_BAN", CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(30 * time.Minute), Backend: "firewalld"}
+	m.state.Active[stale.IP] = stale
+	m.state.FirewalldBoot = "boot-old"
+
+	upgraded, _, err := m.Ban(ctx, stale.IP, "REMOTE_BAN", "scanner", PermanentTTL, now)
+	if err != nil || upgraded == nil || !upgraded.Permanent {
+		t.Fatalf("expected a real permanent ban after reboot, got ban=%+v err=%v", upgraded, err)
+	}
+	if upgraded.Backend == "firewalld" {
+		t.Fatalf("stale firewalld record must be re-applied through a live backend, got %+v", upgraded)
+	}
+	if mem.bans != 1 || !mem.active[netip.MustParseAddr(stale.IP)] {
+		t.Fatalf("rebooted record must install a fresh kernel rule: bans=%d active=%v", mem.bans, mem.active)
+	}
+}
+
 func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -266,6 +441,10 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	if _, _, err := m.Ban(ctx, "198.51.100.77", "MANUAL_BAN", "dup", time.Hour, now); !errors.Is(err, ErrAlreadyBanned) || !strings.Contains(err.Error(), "permanently") {
 		t.Fatalf("expected permanent duplicate error, got %v", err)
 	}
+	// Duplicate remote command must report the existing ban instead of a silent nil.
+	if _, _, err := m.Ban(ctx, "198.51.100.77", "REMOTE_BAN", "dup", PermanentTTL, now); !errors.Is(err, ErrAlreadyBanned) || !strings.Contains(err.Error(), "permanently") {
+		t.Fatalf("duplicate remote ban over a permanent ban must report ErrAlreadyBanned, got %v", err)
+	}
 	// Permanent ban MUST survive Reap even far in the future.
 	if err := m.Reap(ctx, now.Add(10*365*24*time.Hour)); err != nil {
 		t.Fatal(err)
@@ -286,5 +465,34 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	}
 	if len(m2.Active()) != 0 || mem.active[netip.MustParseAddr("198.51.100.77")] {
 		t.Fatalf("allowlisted permanent ban should have been revoked: %+v", m2.Active())
+	}
+}
+
+func TestDryRunNeverSyncsFirewalldBoot(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = true
+	cfg.Backend = "iptables"
+	dir := t.TempDir()
+	m, err := Open(dir, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.bootID = func() (string, error) { return "", errors.New("cannot verify Linux boot ID") }
+
+	now := time.Now().UTC()
+	// A stored firewalld record must not make the dry-run path write state (or
+	// fail on platforms without a boot ID).
+	stale := model.Ban{IP: "198.51.100.95", Rule: "REMOTE_BAN", CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(30 * time.Minute), Backend: "firewalld"}
+	m.state.Active[stale.IP] = stale
+	m.state.FirewalldBoot = "boot-old"
+
+	upgraded, _, err := m.Ban(ctx, stale.IP, "REMOTE_BAN", "scanner", PermanentTTL, now)
+	if err != nil || upgraded == nil || !upgraded.Permanent || !upgraded.DryRun {
+		t.Fatalf("dry-run upgrade must simulate without touching boot state, got ban=%+v err=%v", upgraded, err)
+	}
+	if m.state.FirewalldBoot != "boot-old" || m.state.Active[stale.IP].Permanent {
+		t.Fatalf("dry-run must not write state: %+v", m.state)
 	}
 }

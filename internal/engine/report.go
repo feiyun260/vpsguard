@@ -132,6 +132,16 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 			case errors.Is(berr, firewall.ErrProtected):
 				ack.Status = "failed"
 				ack.Message = "IP is protected by node allowlist or active SSH session"
+			case errors.Is(berr, firewall.ErrAlreadyBanned):
+				// The requested end state already holds; report the truth (existing
+				// TTL or dry-run simulation) instead of a misleading fuse/back-end
+				// failure.
+				if manager.Dry() {
+					ack.Status = "dry_run"
+				} else {
+					ack.Status = "applied"
+				}
+				ack.Message = berr.Error()
 			case berr != nil:
 				ack.Status = "failed"
 				ack.Message = berr.Error()
