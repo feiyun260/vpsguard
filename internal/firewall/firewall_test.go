@@ -211,6 +211,7 @@ func TestManagerPersistenceTTLAndRateFuse(t *testing.T) {
 func TestNewBansNeverInstallAnAllow(t *testing.T) {
 	for _, backendName := range []string{"ufw", "firewalld", "iptables"} {
 		t.Run(backendName, func(t *testing.T) {
+			var rules []string
 			b := backend{name: backendName, run: func(_ context.Context, bin string, args ...string) (string, error) {
 				cmd := strings.Join(args, " ")
 				if strings.Contains(cmd, "insert") && strings.Contains(cmd, "allow") || strings.Contains(cmd, "--add-rich-rule") && strings.HasSuffix(cmd, " accept") || strings.Contains(cmd, "-I VPSGUARD") && strings.HasSuffix(cmd, " ACCEPT") {
@@ -222,14 +223,29 @@ func TestNewBansNeverInstallAnAllow(t *testing.T) {
 				case cmd == "--get-active-zones", cmd == "--get-zones":
 					return "public\n", nil
 				case strings.Contains(cmd, "--query-rich-rule"):
+					for _, rule := range rules {
+						if rule == args[len(args)-1] {
+							return "yes\n", nil
+						}
+					}
 					return "no\n", commandStatus(1)
 				case strings.Contains(cmd, "-C VPSGUARD"):
 					return "", commandStatus(1)
 				default:
+					if strings.Contains(cmd, "--add-rich-rule") {
+						rules = append(rules, args[len(args)-1])
+					} else if strings.Contains(cmd, "insert") || strings.Contains(cmd, "-A VPSGUARD") {
+						rules = append(rules, cmd)
+					}
 					return "", nil
 				}
 			}}
-			_ = b.ban(context.Background(), netip.MustParseAddr("192.0.2.49"), func() error { return nil })
+			if err := b.ban(context.Background(), netip.MustParseAddr("192.0.2.49"), func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if len(rules) != 1 || (!strings.Contains(strings.ToLower(rules[0]), "drop") && !strings.Contains(strings.ToLower(rules[0]), "deny")) || strings.Contains(strings.ToLower(rules[0]), "accept") || strings.Contains(strings.ToLower(rules[0]), "allow") {
+				t.Fatalf("want one drop or deny and no allow: %v", rules)
+			}
 		})
 	}
 }
@@ -245,8 +261,8 @@ func TestUFWOwnershipAndArguments(t *testing.T) {
 			return status, nil
 		}
 		mutations = append(mutations, args)
-		if len(args) > 2 && args[1] == "delete" && args[2] == "allow" {
-			status = strings.ReplaceAll(status, "[ 2] 22/tcp ALLOW IN 192.0.2.21 # VPSGUARD\n", "")
+		if len(args) == 3 && args[1] == "delete" && args[2] == "2" {
+			status = strings.ReplaceAll(status, "[ 2] 22/tcp ALLOW IN 192.0.2.22 # VPSGUARD\n", "")
 		}
 		return "", nil
 	}}
@@ -259,13 +275,13 @@ func TestUFWOwnershipAndArguments(t *testing.T) {
 	if err := b.unban(ctx, ip); err == nil || len(mutations) != 1 {
 		t.Fatal("unowned rule was actionable")
 	}
-	status = "Status: active\n[ 3] Anywhere DENY IN 192.0.2.21 # VPSGUARD\n[ 2] 22/tcp ALLOW IN 192.0.2.21 # VPSGUARD\n"
+	status = "Status: active\n[ 3] Anywhere DENY IN 192.0.2.21 # VPSGUARD\n[ 2] 22/tcp ALLOW IN 192.0.2.22 # VPSGUARD\n[ 1] 22/tcp ALLOW IN 192.0.2.21 # unrelated\n"
 	if err := b.unban(ctx, ip); err != nil {
 		t.Fatal(err)
 	}
 	want := [][]string{
 		{"insert", "1", "deny", "from", "192.0.2.21", "comment", "VPSGUARD"},
-		{"--force", "delete", "allow", "from", "192.0.2.21", "to", "any", "port", "22", "proto", "tcp", "comment", "VPSGUARD"},
+		{"--force", "delete", "2"},
 		{"--force", "delete", "deny", "from", "192.0.2.21", "comment", "VPSGUARD"},
 	}
 	if !reflect.DeepEqual(mutations, want) {
@@ -325,6 +341,9 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 		case "-D":
 			commands = append(commands, strings.Join(args[2:], " "))
 			delete(rules, ruleKey(args))
+			if strings.HasSuffix(strings.Join(args, " "), " -j ACCEPT") {
+				current = strings.ReplaceAll(current, "-A "+strings.Join(args[3:], " ")+"\n", "")
+			}
 		default:
 			t.Fatalf("unexpected iptables action %q", args[2])
 		}
@@ -338,6 +357,7 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	current = strings.Replace(current, "-A INPUT", "-A INPUT -p tcp -j ACCEPT\n-A INPUT", 1)
+	current += "-A VPSGUARD -s 2001:db8::50 -p tcp -m tcp --dport 22 -m comment --comment VPSGUARD -j ACCEPT\n"
 	if err := ipt.ban(ctx, ip, before); err != nil {
 		t.Fatal(err)
 	}
@@ -348,8 +368,9 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 		"-N VPSGUARD",
 		"-I INPUT 1 -m comment --comment VPSGUARD -j VPSGUARD",
 		"-A VPSGUARD -s 2001:db8::123 -m comment --comment VPSGUARD -j DROP",
-		"-D INPUT -m comment --comment VPSGUARD -j VPSGUARD",
+		"-D VPSGUARD -s 2001:db8::50 -p tcp -m tcp --dport 22 -m comment --comment VPSGUARD -j ACCEPT",
 		"-I INPUT 1 -m comment --comment VPSGUARD -j VPSGUARD",
+		"-D INPUT 3",
 		"-D VPSGUARD -s 2001:db8::123 -m comment --comment VPSGUARD -j DROP",
 	}
 	if !reflect.DeepEqual(commands, want) {
@@ -359,11 +380,56 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 	if err := ipt.ban(ctx, ip, before); err == nil || len(commands) != len(want) {
 		t.Fatal("mutated a chain with an unowned rule")
 	}
-	// The escape rule this package writes is recognised as owned, including the
-	// implicit -m tcp match iptables adds when it renders the chain.
+	// The exact historical allow is removed even for an unrelated, untracked IP.
 	current = chainAndHook + "-A VPSGUARD -s 2001:db8::50 -p tcp -m tcp --dport 22 -m comment --comment VPSGUARD -j ACCEPT\n"
 	if err := ipt.ban(ctx, ip, before); err != nil {
-		t.Fatalf("owned escape rule was rejected: %v", err)
+		t.Fatalf("legacy allow sweep failed: %v", err)
+	}
+	if strings.Contains(current, " -j ACCEPT") {
+		t.Fatal("untracked historical allow survived")
+	}
+}
+
+func TestIPTablesHookMoveFailsSafely(t *testing.T) {
+	const jump = "-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n"
+	const prior = "-A INPUT -p tcp -j ACCEPT\n"
+	const legacy = "-A VPSGUARD -s 192.0.2.50 -p tcp --dport 22 -m comment --comment VPSGUARD -j ACCEPT\n"
+	for _, retainLegacy := range []bool{true, false} {
+		input := prior + jump
+		var changes []string
+		b := backend{name: "iptables", run: func(_ context.Context, _ string, args ...string) (string, error) {
+			cmd := strings.Join(args[2:], " ")
+			switch {
+			case cmd == "-S":
+				out := "-N VPSGUARD\n" + input
+				if retainLegacy {
+					out += legacy
+				}
+				return out, nil
+			case cmd == "-S INPUT":
+				return input, nil
+			case strings.HasPrefix(cmd, "-C "):
+				return "", commandStatus(1)
+			case strings.HasPrefix(cmd, "-I INPUT 1 "):
+				input = jump + input
+			case cmd == "-D INPUT 3":
+				changes = append(changes, cmd)
+				return "", errors.New("old hook delete failed")
+			case cmd == "-D INPUT 1":
+				input = strings.TrimPrefix(input, jump)
+			}
+			changes = append(changes, cmd)
+			return "", nil
+		}}
+		if err := b.ban(context.Background(), netip.MustParseAddr("192.0.2.51"), func() error { return nil }); err == nil || input != prior+jump {
+			t.Fatalf("original hook must stay in place: %v; %v", err, changes)
+		}
+		if retainLegacy && (len(changes) != 1 || !strings.HasPrefix(changes[0], "-D VPSGUARD ")) {
+			t.Fatalf("unverified sweep must prevent any hook move: %v", changes)
+		}
+		if !retainLegacy && (len(changes) != 3 || changes[1] != "-D INPUT 3" || changes[2] != "-D INPUT 1") {
+			t.Fatalf("failed move must remove only the new hook: %v", changes)
+		}
 	}
 }
 
@@ -593,6 +659,7 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	}
 	m2.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
 	m2.resolve = func(string) (Firewall, error) { return mem, nil }
+	m2.selectBackend = func(context.Context, string) (Firewall, error) { return mem, nil }
 	if err := m2.Reap(ctx, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}

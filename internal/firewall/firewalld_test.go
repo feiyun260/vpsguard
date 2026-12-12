@@ -143,14 +143,15 @@ func TestFirewalldUnbanRemovesOnlyExactTrackedRules(t *testing.T) {
 	fw := backend{name: "firewalld", run: mock.run}
 	ip := netip.MustParseAddr("192.0.2.31")
 	legacy, deny := legacyRichSSH(ip), richRule(ip)
-	unrelated := legacyRichSSH(netip.MustParseAddr("192.0.2.32"))
-	mock.rules["public"] = map[string]bool{legacy: true, deny: true, unrelated: true}
+	orphan := legacyRichSSH(netip.MustParseAddr("192.0.2.32"))
+	unrelated := strings.Replace(legacy, `priority="-101"`, `priority="-102"`, 1)
+	mock.rules["public"] = map[string]bool{legacy: true, deny: true, unrelated: true, orphan: true}
 	mock.failRemove = legacy
-	if err := fw.unban(context.Background(), ip); err == nil || !mock.rules["public"][deny] {
-		t.Fatalf("failed legacy removal must leave the deny intact: %v", err)
+	if err := fw.unban(context.Background(), ip); err == nil || mock.rules["public"][deny] {
+		t.Fatalf("legacy removal failure must surface but not block deletion of the owned deny: %v", err)
 	}
 	mock.failRemove = ""
-	if err := fw.unban(context.Background(), ip); err != nil || mock.rules["public"][legacy] || mock.rules["public"][deny] || !mock.rules["public"][unrelated] {
+	if err := fw.unban(context.Background(), ip); err != nil || mock.rules["public"][legacy] || mock.rules["public"][deny] || !mock.rules["public"][unrelated] || mock.rules["public"][orphan] {
 		t.Fatalf("unban must remove both tracked rules and leave another source alone: %v", err)
 	}
 }
@@ -221,14 +222,15 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	mock.rules["inactive"] = map[string]bool{legacy: true}
 	mock.rules["external"][legacy] = true
 	mock.failRemove = legacy
+	drop()
 	if err := manager.Reap(ctx, now.Add(time.Minute)); err == nil || !mock.rules["external"][legacy] || !present() {
 		t.Fatalf("failed legacy cleanup must surface and retain the drop: %v", err)
 	}
 	mock.failRemove = ""
 	other := strings.Replace(legacy, `priority="-101"`, `priority="-102"`, 1)
 	mock.rules["external"][other] = true
-	if err := manager.Reap(ctx, now.Add(time.Minute)); err == nil || !mock.rules["external"][other] || !mock.rules["external"][legacy] || !present() {
-		t.Fatalf("non-legacy allow must block cleanup without modifying the zone: %v", err)
+	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil || !mock.rules["external"][other] || mock.rules["external"][legacy] || !present() {
+		t.Fatalf("unrelated allow must survive without blocking cleanup or drop repair: %v", err)
 	}
 	delete(mock.rules["external"], other)
 	clear(mock.queried)

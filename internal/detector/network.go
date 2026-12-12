@@ -28,9 +28,9 @@ const (
 )
 
 var (
-	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark|pg_sleep)\s*\(|(?:^|[='";?])\s*select\s+(?:row_count|found_rows|version|user|database|schema|column|cast|convert)\s*\(|\btable\s*\(\s*[0-9]*\s*\)|(?:^|[='";?])\s*waitfor\s+delay\b`)
+	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[0-9\x27\x22)]\s*[;,]|[;,]\s*[0-9]+\s*|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark|pg_sleep)\s*\(|(?:^|[='";?])\s*select\s+(?:(?:row_count|found_rows)\s*\(|(?:version|user|database|schema|column|cast|convert)\s*\(\s*\))|(?:^|[='";?])\s*waitfor\s+delay\b`)
 	rce            = regexp.MustCompile(`(?i)\b(?:invokefunction|think\\+app|pearcmd)\b|\b(?:call_user_func(?:_array)?|base64_decode)\s*\(|\beval\s*\(\s*(?:\$|['"]|(?:base64_decode|gzinflate|str_rot13|chr)\s*\()|<\?php\b|(?:\.\./)+etc/(?:passwd|shadow)\b`)
-	sqlComment     = regexp.MustCompile(`/\*[^*]{0,512}\*/`)
+	sqlComment     = regexp.MustCompile(`/\*[\s\S]{0,512}?\*/`)
 	nginx          = regexp.MustCompile(`^([^\s]+) \S+ \S+ \[([^\]]+)\] "([^\s"]+) ([^\s"]+) HTTP/[0-9.]+" ([0-9]{3})(?:\s+([0-9]+))?(?:\s|$)`)
 	sensitiveQuery = regexp.MustCompile(`(?i)([?&](?:token|access_token|auth|authorization|password|passwd|pwd|secret|api_key|apikey|cookie|session|sid)=)[^&#]*`)
 	ssh            = regexp.MustCompile(`(?:^|\s)sshd(?:-session|-auth)?(?:\[[0-9]+\])?: (Failed (?:password|publickey|keyboard-interactive[/a-z]*)|Accepted (?:password|publickey))\b[^\r\n]*\bfrom ([0-9a-fA-F:.]+) port [0-9]+\b(.*)$`)

@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -126,15 +128,14 @@ func (b backend) change(ctx context.Context, ip netip.Addr, add bool, before fun
 	case "firewalld":
 		return b.firewalld(ctx, ip, add, before)
 	case "iptables":
-		return b.iptables(ctx, ip, add, false, before)
+		return b.iptables(ctx, ip, add, before)
 	default:
 		return errors.New("invalid firewall backend")
 	}
 }
 
 // ufwRule reports whether a numbered UFW status line is one of the rules this
-// package owns for ip: the drop rule, or the TCP/22 escape rule that keeps the
-// operator from being locked out of the node.
+// package recognizes: the deny or the historical TCP/22 allow (removal only).
 func ufwRule(fields []string, comment string, ip netip.Addr) (kind string, owned, match bool) {
 	if len(fields) == 5 && fields[1] == "(v6)" {
 		fields = []string{fields[0], fields[2], fields[3], fields[4]}
@@ -152,7 +153,7 @@ func ufwRule(fields []string, comment string, ip netip.Addr) (kind string, owned
 		}
 		found = prefix.Addr().Unmap()
 	}
-	if found != ip {
+	if ip.IsValid() && found != ip {
 		return "", false, false
 	}
 	switch {
@@ -164,7 +165,7 @@ func ufwRule(fields []string, comment string, ip netip.Addr) (kind string, owned
 	return "", false, false
 }
 
-func (b backend) ufwRules(ctx context.Context, ip netip.Addr) (deny, ssh bool, err error) {
+func (b backend) ufwRules(ctx context.Context, ip netip.Addr, strict bool) (deny, ssh bool, err error) {
 	out, err := b.run(ctx, "ufw", "status", "numbered")
 	if err != nil || !strings.Contains(out, "Status: active") {
 		return false, false, errors.Join(err, errors.New("cannot inspect active UFW rules"))
@@ -184,6 +185,8 @@ func (b backend) ufwRules(ctx context.Context, ip netip.Addr) (deny, ssh bool, e
 			deny = true
 		case kind == "ssh" && owned && !ssh:
 			ssh = true
+		case !strict && !owned && kind == "ssh":
+			log.Print("skipping unowned equivalent UFW rule")
 		default:
 			return false, false, errors.New("duplicate or unowned equivalent UFW rule")
 		}
@@ -191,29 +194,61 @@ func (b backend) ufwRules(ctx context.Context, ip netip.Addr) (deny, ssh bool, e
 	return deny, ssh, nil
 }
 
-func (b backend) ufwRemoveLegacySSH(ctx context.Context, ip netip.Addr) error {
-	if _, err := b.run(ctx, "ufw", "--force", "delete", "allow", "from", ip.String(), "to", "any", "port", "22", "proto", "tcp", "comment", tag); err != nil {
+func (b backend) sweepUFW(ctx context.Context) error {
+	list := func() ([]int, error) {
+		out, err := b.run(ctx, "ufw", "status", "numbered")
+		if err != nil || !strings.Contains(out, "Status: active") {
+			return nil, errors.Join(err, errors.New("cannot inspect active UFW rules"))
+		}
+		var positions []int
+		for _, line := range strings.Split(out, "\n") {
+			n, rule, ok := strings.Cut(strings.TrimSpace(line), "]")
+			if !ok || !strings.HasPrefix(n, "[") {
+				continue
+			}
+			body, comment, _ := strings.Cut(rule, "#")
+			kind, owned, _ := ufwRule(strings.Fields(body), comment, netip.Addr{})
+			if kind != "ssh" || !owned {
+				continue
+			}
+			pos, err := strconv.Atoi(strings.TrimSpace(n[1:]))
+			if err != nil || pos <= 0 {
+				return nil, errors.New("invalid UFW rule number")
+			}
+			positions = append(positions, pos)
+		}
+		return positions, nil
+	}
+	positions, err := list()
+	if err != nil || len(positions) == 0 {
 		return err
 	}
-	if _, present, err := b.ufwRules(ctx, ip); err != nil || present {
-		return errors.Join(err, errors.New("legacy UFW TCP/22 allow removal not verified"))
-	}
-	return nil
-}
-
-func (b backend) ufw(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
-	deny, ssh, err := b.ufwRules(ctx, ip)
-	if err != nil {
-		return err
-	}
-	if ssh {
-		if err := b.ufwRemoveLegacySSH(ctx, ip); err != nil {
+	slices.Sort(positions)
+	var result error
+	for i := len(positions) - 1; i >= 0; i-- {
+		if _, err := b.run(ctx, "ufw", "--force", "delete", strconv.Itoa(positions[i])); err != nil {
 			return fmt.Errorf("remove legacy UFW TCP/22 allow: %w", err)
 		}
 	}
+	remaining, err := list()
+	if len(remaining) > 0 {
+		result = errors.New("legacy UFW TCP/22 allow removal not verified")
+	}
+	return errors.Join(err, result)
+}
+
+func (b backend) ufw(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
+	legacyErr := b.sweepUFW(ctx)
+	if legacyErr != nil && add {
+		return legacyErr
+	}
+	deny, _, err := b.ufwRules(ctx, ip, add)
+	if err != nil {
+		return errors.Join(legacyErr, err)
+	}
 	if !add && deny {
 		_, err := b.run(ctx, "ufw", "--force", "delete", "deny", "from", ip.String(), "comment", tag)
-		return err
+		return errors.Join(legacyErr, err)
 	}
 	if add && !deny {
 		if err := before(); err != nil {
@@ -222,7 +257,7 @@ func (b backend) ufw(ctx context.Context, ip netip.Addr, add bool, before func()
 		_, err := b.run(ctx, "ufw", "insert", "1", "deny", "from", ip.String(), "comment", tag)
 		return err
 	}
-	return nil
+	return legacyErr
 }
 
 // ownedChainRule reports whether a VPSGUARD chain rule is one this package
@@ -250,39 +285,82 @@ func ownedChainRule(line string) bool {
 	}
 }
 
-func legacyIPTablesSSH(ip netip.Addr) []string {
-	return []string{tag, "-s", ip.String(), "-p", "tcp", "--dport", "22", "-m", "comment", "--comment", tag, "-j", "ACCEPT"}
+func (b backend) iptablesRunner(ctx context.Context, bin string) func(...string) (string, error) {
+	return func(args ...string) (string, error) {
+		return b.run(ctx, bin, append([]string{"-w", "2"}, args...)...)
+	}
 }
 
-// removeLegacySSH only removes the old allow and never changes a drop or jump.
-func (b backend) removeLegacySSH(ctx context.Context, ip netip.Addr) error {
+// Sweep only exact historical rules and verify that none remain before moving a hook.
+func sweepIPTablesSSH(run func(...string) (string, error), out string) (string, error) {
+	var changed bool
+	for _, line := range strings.Split(out, "\n") {
+		if ownedChainRule(line) && strings.HasSuffix(line, " -j ACCEPT") {
+			args := strings.Fields(line)
+			args[0] = "-D"
+			if _, err := run(args...); err != nil {
+				return "", fmt.Errorf("remove legacy iptables TCP/22 ACCEPT: %w", err)
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return out, nil
+	}
+	out, err := run("-S")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if ownedChainRule(line) && strings.HasSuffix(line, " -j ACCEPT") {
+			return "", errors.New("legacy iptables TCP/22 ACCEPT removal not verified")
+		}
+	}
+	return out, nil
+}
+
+func (b backend) sweepLegacySSH(ctx context.Context, strictIP netip.Addr) error {
 	switch b.name {
 	case "ufw":
-		_, ssh, err := b.ufwRules(ctx, ip)
-		if err != nil || !ssh {
-			return err
-		}
-		return b.ufwRemoveLegacySSH(ctx, ip)
+		return b.sweepUFW(ctx)
 	case "iptables":
-		return b.iptables(ctx, ip, false, true, nil)
+		var result error
+		for _, bin := range []string{"iptables", "ip6tables"} {
+			if strictIP.IsValid() && strictIP.Is4() != (bin == "iptables") {
+				continue
+			}
+			run := b.iptablesRunner(ctx, bin)
+			out, err := run("-S")
+			if err == nil {
+				_, err = sweepIPTablesSSH(run, out)
+			}
+			result = errors.Join(result, err)
+		}
+		return result
 	case "firewalld":
-		return b.firewalldRemove(ctx, ip, true)
+		return b.sweepRichSSH(ctx, strictIP)
 	}
 	return nil
 }
 
-func (b backend) iptables(ctx context.Context, ip netip.Addr, add, legacyOnly bool, before func() error) error {
+func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
 	bin := "ip6tables"
 	if ip.Is4() {
 		bin = "iptables"
 	}
-	run := func(args ...string) (string, error) {
-		return b.run(ctx, bin, append([]string{"-w", "2"}, args...)...)
-	}
+	run := b.iptablesRunner(ctx, bin)
 	const owner = "-m comment --comment VPSGUARD"
 	out, err := run("-S")
 	if err != nil {
 		return err
+	}
+	out, legacyErr := sweepIPTablesSSH(run, out)
+	if add && legacyErr != nil {
+		return legacyErr
+	}
+	if legacyErr != nil {
+		// The drop is an exact match; unrelated rules cannot prevent unban.
+		return errors.Join(legacyErr, removeIPTablesDrop(run, ip))
 	}
 	chain, priorAccept := false, false
 	hook, inputPosition := 0, 0
@@ -294,6 +372,9 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add, legacyOnly bo
 		case line == "-N "+tag:
 			chain = true
 		case strings.HasPrefix(line, "-A INPUT ") && strings.HasSuffix(line, " -j "+tag):
+			if !add {
+				continue
+			}
 			if line != "-A INPUT "+owner+" -j "+tag {
 				return errors.New("iptables INPUT has an unowned VPSGUARD jump")
 			}
@@ -303,8 +384,11 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add, legacyOnly bo
 			hook = inputPosition
 		case hook == 0 && strings.HasPrefix(line, "-A INPUT ") && strings.Contains(line+" ", " -j ACCEPT "):
 			priorAccept = true
-		case strings.HasPrefix(line, "-A "+tag+" ") && !ownedChainRule(line):
-			return errors.New("iptables VPSGUARD chain contains an unowned rule")
+		case strings.HasPrefix(line, "-A "+tag+" ") && (!ownedChainRule(line) || strings.HasSuffix(line, " -j ACCEPT")):
+			if add {
+				return errors.New("iptables VPSGUARD chain contains an unowned rule")
+			}
+			log.Print("skipping unowned rule in iptables VPSGUARD chain during unban")
 		}
 	}
 	if !chain {
@@ -315,58 +399,43 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add, legacyOnly bo
 			return err
 		}
 	}
-	// Recognize the exact rule emitted by the old implementation for removal only.
-	accept := legacyIPTablesSSH(ip)
-	drop := []string{tag, "-s", ip.String(), "-m", "comment", "--comment", tag, "-j", "DROP"}
-	present := func(rule []string) (bool, error) {
-		_, err := run(append([]string{"-C"}, rule...)...)
-		if err != nil && !exitOne(err) {
-			return false, err
-		}
-		return err == nil, nil
-	}
-	acceptPresent, err := present(accept)
-	if err != nil {
-		return err
-	}
-	if acceptPresent {
-		if _, err := run(append([]string{"-D"}, accept...)...); err != nil {
-			return fmt.Errorf("remove legacy iptables TCP/22 ACCEPT: %w", err)
-		}
-		if stillPresent, err := present(accept); err != nil || stillPresent {
-			return errors.Join(err, errors.New("legacy iptables TCP/22 ACCEPT removal not verified"))
-		}
-	}
-	if legacyOnly {
-		return nil
-	}
-	dropPresent, err := present(drop)
-	if err != nil {
-		return err
-	}
 	if !add {
-		if dropPresent {
-			_, err := run(append([]string{"-D"}, drop...)...)
-			return err
-		}
-		return nil
+		return removeIPTablesDrop(run, ip)
+	}
+	drop := iptablesDrop(ip)
+	dropPresent, err := iptablesPresent(run, drop)
+	if err != nil {
+		return err
 	}
 	if hook == 0 || priorAccept {
 		jump := []string{"-m", "comment", "--comment", tag, "-j", tag}
-		if hook != 0 {
-			if err := before(); err != nil {
-				return err
-			}
-			if _, err := run(append([]string{"-D", "INPUT"}, jump...)...); err != nil {
-				return err
-			}
+		if err := before(); err != nil {
+			return err
 		}
 		if _, err := run(append([]string{"-I", "INPUT", "1"}, jump...)...); err != nil {
-			if hook != 0 {
-				_, restoreErr := run(append([]string{"-I", "INPUT", strconv.Itoa(hook)}, jump...)...)
-				return errors.Join(err, restoreErr)
-			}
 			return err
+		}
+		if hook != 0 {
+			if _, err := run("-D", "INPUT", strconv.Itoa(hook+1)); err != nil {
+				// Delete the newly inserted jump only if readback shows both copies.
+				rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				retry := b.iptablesRunner(rollback, bin)
+				listed, inspectErr := retry("-S", "INPUT")
+				var input []string
+				for _, line := range strings.Split(listed, "\n") {
+					if strings.HasPrefix(line, "-A INPUT ") {
+						input = append(input, line)
+					}
+				}
+				want := "-A INPUT " + owner + " -j " + tag
+				if inspectErr == nil && len(input) > hook && input[0] == want && input[hook] == want {
+					_, inspectErr = retry("-D", "INPUT", "1")
+				} else if inspectErr == nil {
+					inspectErr = errors.New("cannot verify both jumps for safe rollback")
+				}
+				return errors.Join(err, inspectErr)
+			}
 		}
 	}
 	if !dropPresent {
@@ -378,6 +447,28 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add, legacyOnly bo
 		}
 	}
 	return nil
+}
+
+func iptablesDrop(ip netip.Addr) []string {
+	return []string{tag, "-s", ip.String(), "-m", "comment", "--comment", tag, "-j", "DROP"}
+}
+
+func iptablesPresent(run func(...string) (string, error), rule []string) (bool, error) {
+	_, err := run(append([]string{"-C"}, rule...)...)
+	if err != nil && !exitOne(err) {
+		return false, err
+	}
+	return err == nil, nil
+}
+
+func removeIPTablesDrop(run func(...string) (string, error), ip netip.Addr) error {
+	drop := iptablesDrop(ip)
+	present, err := iptablesPresent(run, drop)
+	if err != nil || !present {
+		return err
+	}
+	_, err = run(append([]string{"-D"}, drop...)...)
+	return err
 }
 
 func exitOne(err error) bool {

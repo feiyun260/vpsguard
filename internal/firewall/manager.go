@@ -268,21 +268,50 @@ func (m *Manager) removeLegacySSH(ctx context.Context, ip netip.Addr, backend st
 		return err
 	}
 	if cleaner, ok := target.(interface {
-		removeLegacySSH(context.Context, netip.Addr) error
+		sweepLegacySSH(context.Context, netip.Addr) error
 	}); ok {
-		return cleaner.removeLegacySSH(ctx, ip)
+		return cleaner.sweepLegacySSH(ctx, ip)
 	}
 	return nil
 }
 
+// Sweep once per recorded backend, plus the selected backend even with an empty registry.
+func (m *Manager) sweepLegacySSH(ctx context.Context) error {
+	names := make(map[string]bool)
+	for _, ban := range m.state.Active {
+		if !ban.DryRun {
+			names[ban.Backend] = true
+		}
+	}
+	if !m.selected {
+		m.selected = true
+		m.backend, m.backendErr = m.selectBackend(ctx, m.cfg.Backend)
+	}
+	var result error
+	if m.backendErr != nil {
+		result = m.backendErr
+	} else if m.backend != nil {
+		names[m.backend.Name()] = true
+	}
+	for name := range names {
+		if err := m.removeLegacySSH(ctx, netip.Addr{}, name); err != nil {
+			result = errors.Join(result, fmt.Errorf("sweep legacy TCP/22 rules via %s: %w", name, err))
+		}
+	}
+	return result
+}
+
 func (m *Manager) Reap(ctx context.Context, now time.Time) error {
-	if m.dry || len(m.state.Active) == 0 {
+	if m.dry {
 		return nil
 	}
+	result := m.sweepLegacySSH(ctx)
+	if len(m.state.Active) == 0 {
+		return result
+	}
 	peers, inspectErr := m.guard.Peers(ctx)
-	var result error
 	if inspectErr != nil {
-		result = fmt.Errorf("inspect SSH sessions: %w", inspectErr)
+		result = errors.Join(result, fmt.Errorf("inspect SSH sessions: %w", inspectErr))
 	}
 	var candidates []netip.Addr
 	for _, ban := range m.Active() {
@@ -293,10 +322,6 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 			continue
 		}
 		if ban.DryRun || !ip.IsValid() {
-			continue
-		}
-		if cleanErr := m.removeLegacySSH(ctx, ip, ban.Backend); cleanErr != nil {
-			result = errors.Join(result, fmt.Errorf("check legacy TCP/22 rule for %s via %s: %w", ip, ban.Backend, cleanErr))
 			continue
 		}
 		if err == nil && ban.Backend == "firewalld" && inspectErr == nil {
@@ -374,7 +399,7 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 	if m.dry {
 		return ErrDryRun
 	}
-	var result error
+	result := m.sweepLegacySSH(ctx)
 	for _, ban := range m.Active() {
 		result = errors.Join(result, m.Unban(ctx, ban.IP))
 	}

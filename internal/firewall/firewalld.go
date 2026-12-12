@@ -69,9 +69,9 @@ func (b backend) hasRichRule(ctx context.Context, zone, rule string) (bool, erro
 
 func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
 	if !add {
-		return b.firewalldRemove(ctx, ip, false)
+		return b.firewalldRemove(ctx, ip)
 	}
-	if err := b.firewalldRemove(ctx, ip, true); err != nil {
+	if err := b.sweepRichSSH(ctx, ip); err != nil {
 		return err
 	}
 	zones, err := b.activeZones(ctx)
@@ -83,62 +83,80 @@ func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before 
 
 var richSourceAddress = regexp.MustCompile(`(?:^| )source address="([^"]+)"(?: |$)`)
 
-func (b backend) firewalldRemove(ctx context.Context, ip netip.Addr, legacyOnly bool) error {
+func (b backend) configuredZones(ctx context.Context) ([]string, error) {
 	zones, err := b.activeZones(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// A zone can become inactive after the ban was applied. Clean up owned
 	// rules there as well so bringing the interface back cannot revive a ban.
 	out, err := b.run(ctx, "firewall-cmd", "--get-zones")
 	if err != nil {
-		return fmt.Errorf("list firewalld zones for removal: %w", err)
+		return nil, fmt.Errorf("list firewalld zones for removal: %w", err)
 	}
 	if configured := strings.Fields(out); len(configured) != 0 {
 		zones = configured
 	}
-	legacy := legacyRichSSH(ip)
-	var legacyZones []string
+	return zones, nil
+}
+
+func (b backend) sweepRichSSH(ctx context.Context, strictIP netip.Addr) error {
+	zones, err := b.configuredZones(ctx)
+	if err != nil {
+		return err
+	}
+	var result error
 	for _, zone := range zones {
 		out, err := b.zoneCommand(ctx, zone, "--list-rich-rules")
 		if err != nil {
-			return fmt.Errorf("inspect firewalld TCP/22 rules in zone %q: %w", zone, err)
+			result = errors.Join(result, err)
+			continue
 		}
 		for _, line := range strings.Split(out, "\n") {
 			line = strings.TrimSpace(line)
-			if line == legacy {
-				legacyZones = append(legacyZones, zone)
-				continue
-			}
 			if !strings.Contains(line, `port port="22" protocol="tcp"`) || !strings.Contains(" "+line+" ", " accept ") {
 				continue
 			}
-			if m := richSourceAddress.FindStringSubmatch(line); m != nil {
-				addr, err := netip.ParseAddr(m[1])
-				if err != nil {
-					if prefix, prefixErr := netip.ParsePrefix(m[1]); prefixErr == nil && prefix.Bits() == prefix.Addr().BitLen() {
-						addr = prefix.Addr()
-					}
+			m := richSourceAddress.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			addr, err := netip.ParseAddr(m[1])
+			if err == nil && line == legacyRichSSH(addr) {
+				if _, err := b.zoneCommand(ctx, zone, "--remove-rich-rule", line); err != nil {
+					result = errors.Join(result, fmt.Errorf("remove legacy firewalld TCP/22 accept in zone %q: %w", zone, err))
+					continue
 				}
-				if addr.Unmap() == ip {
-					return fmt.Errorf("non-legacy TCP/22 firewalld accept for %s in zone %q; manual verification required", ip, zone)
+				if present, err := b.hasRichRule(ctx, zone, line); err != nil || present {
+					result = errors.Join(result, err, fmt.Errorf("legacy firewalld TCP/22 accept removal not verified in zone %q", zone))
+					continue
 				}
+				log.Printf("removed legacy VPSGuard TCP/22 accept for %s in firewalld zone %q", addr, zone)
+				continue
+			}
+			if err != nil {
+				if prefix, err := netip.ParsePrefix(m[1]); err == nil && prefix.Bits() == prefix.Addr().BitLen() {
+					addr = prefix.Addr()
+				}
+			}
+			msg := fmt.Sprintf("skipping non-legacy TCP/22 firewalld accept for %s in zone %q", addr, zone)
+			if strictIP.IsValid() && addr.Unmap() == strictIP {
+				result = errors.Join(result, errors.New(msg))
+			} else {
+				log.Print(msg)
 			}
 		}
 	}
-	for _, zone := range legacyZones {
-		if _, err := b.zoneCommand(ctx, zone, "--remove-rich-rule", legacy); err != nil {
-			return fmt.Errorf("remove legacy firewalld TCP/22 accept in zone %q: %w", zone, err)
-		}
-		if present, err := b.hasRichRule(ctx, zone, legacy); err != nil || present {
-			return errors.Join(err, fmt.Errorf("legacy firewalld TCP/22 accept removal not verified in zone %q", zone))
-		}
-		log.Printf("removed legacy VPSGuard TCP/22 accept for %s in firewalld zone %q", ip, zone)
+	return result
+}
+
+func (b backend) firewalldRemove(ctx context.Context, ip netip.Addr) error {
+	legacyErr := b.sweepRichSSH(ctx, netip.Addr{})
+	zones, err := b.configuredZones(ctx)
+	if err != nil {
+		return errors.Join(legacyErr, err)
 	}
-	if legacyOnly {
-		return nil
-	}
-	var result error
+	result := legacyErr
 	for _, zone := range zones {
 		rule := richRule(ip)
 		present, err := b.hasRichRule(ctx, zone, rule)
