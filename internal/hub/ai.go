@@ -666,7 +666,7 @@ func (h *Hub) listAIModels(w http.ResponseWriter, r *http.Request) {
 	}
 	protocol := strings.TrimSpace(req.Protocol)
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	apiKey := strings.TrimSpace(req.APIKey)
+	providerCredential := strings.TrimSpace(req.APIKey)
 	providerID := strings.TrimSpace(req.ProviderID)
 
 	h.aiMu.Lock()
@@ -686,8 +686,8 @@ func (h *Hub) listAIModels(w http.ResponseWriter, r *http.Request) {
 					baseURL = p.BaseURL
 				}
 				// Only reuse stored API key when targeting the same origin to prevent cross-origin key leakage.
-				if apiKey == "" && sameOriginURL(baseURL, p.BaseURL) {
-					apiKey = p.APIKey
+				if providerCredential == "" && sameOriginURL(baseURL, p.BaseURL) {
+					providerCredential = p.APIKey
 				}
 				break
 			}
@@ -708,7 +708,7 @@ func (h *Hub) listAIModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("base_url rejected: %v", err), http.StatusBadRequest)
 		return
 	}
-	if len(apiKey) > 512 || strings.ContainsAny(apiKey, "\r\n") {
+	if len(providerCredential) > 512 || strings.ContainsAny(providerCredential, "\r\n") {
 		http.Error(w, "invalid api_key", http.StatusBadRequest)
 		return
 	}
@@ -717,10 +717,10 @@ func (h *Hub) listAIModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), aiModelsTimeout)
 	defer cancel()
 
-	models, suggestedBase, err := h.fetchAIModels(ctx, protocol, baseURL, apiKey)
+	models, suggestedBase, err := h.fetchAIModels(ctx, protocol, baseURL, providerCredential)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
-		safeErr := sanitizeAudit(redactSecret(err.Error(), apiKey), 220)
+		safeErr := sanitizeAudit(redactSecret(err.Error(), providerCredential), 220)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "models": []string{}, "error": safeErr})
 		return
 	}

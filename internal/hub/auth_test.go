@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -42,6 +43,7 @@ func TestLoginRateLimitLocksAfterFiveFailures(t *testing.T) {
 }
 
 func TestAuditAllIncludesFailedAndLockedLoginAttempts(t *testing.T) {
+	wrongPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
@@ -51,7 +53,7 @@ func TestAuditAllIncludesFailedAndLockedLoginAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 5; i++ {
-		r := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"operator","password":"incorrect"}`))
+		r := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "operator", Credential: wrongPass})))
 		w := httptest.NewRecorder()
 		h.Handler().ServeHTTP(w, r)
 	}
@@ -207,4 +209,21 @@ func TestLockedRateTableFailsClosedInsteadOfEvicting(t *testing.T) {
 	if retry := h.locked("198.51.0.0", "", now.Add(time.Second)); retry <= 0 {
 		t.Fatalf("existing locked IP was evicted: retry=%d", retry)
 	}
+}
+
+// syntheticTestCredential returns an independent fixture of the requested length (at most26).
+func syntheticTestCredential(length int) string { return rand.Text()[:length] }
+
+func testRequestJSON(t *testing.T, payload any) string {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal("cannot encode test request")
+	}
+	return string(b)
+}
+
+type testLoginPayload struct {
+	Username   string `json:"username"`
+	Credential string `json:"password"`
 }

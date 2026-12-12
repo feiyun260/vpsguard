@@ -18,7 +18,7 @@ func TestDetectorEvidenceAndSanitization(t *testing.T) {
 	now := time.Date(2026, 12, 4, 2, 49, 0, 0, time.FixedZone("CST", 8*3600))
 	net := detector.Network{Config: cfg, Counters: map[string]detector.Counter{}}
 
-	line := `198.51.100.44 - - [04/Dec/2026:02:48:55 +0800] "GET /index.php?token=secretvalue123&s=1%27%20UNION%20SELECT%201 HTTP/2.0" 200 86 "-" "curl/8.0"`
+	line := `198.51.100.44 - - [04/Dec/2026:02:48:55 +0800] "GET /index.php?token=fake-query-token&s=1%27%20UNION%20SELECT%201 HTTP/2.0" 200 86 "-" "curl/8.0"`
 	evs := net.Web(line, now)
 	if len(evs) != 1 || evs[0].Rule != detector.SQLI {
 		t.Fatalf("expected 1 SQLI event, got %+v", evs)
@@ -29,12 +29,13 @@ func TestDetectorEvidenceAndSanitization(t *testing.T) {
 	if evs[0].Evidence.Method != "GET" || evs[0].Evidence.Status != 200 || evs[0].Evidence.Bytes != 86 {
 		t.Fatalf("unexpected evidence metadata: %+v", evs[0].Evidence)
 	}
-	if strings.Contains(evs[0].Evidence.Path, "secretvalue123") || !strings.Contains(evs[0].Evidence.Path, "token=[REDACTED]") {
+	if strings.Contains(evs[0].Evidence.Path, "fake-query-token") || !strings.Contains(evs[0].Evidence.Path, "token=[REDACTED]") {
 		t.Fatalf("token was not redacted in evidence path: %q", evs[0].Evidence.Path)
 	}
 }
 
 func TestRemoteNodeActionsHeartbeatCompatibilityAndAck(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
@@ -43,7 +44,7 @@ func TestRemoteNodeActionsHeartbeatCompatibilityAndAck(t *testing.T) {
 		"node-1": strings.Repeat("a", 32),
 		"node-2": strings.Repeat("b", 32),
 	}
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -62,7 +63,7 @@ func TestRemoteNodeActionsHeartbeatCompatibilityAndAck(t *testing.T) {
 
 	// Admin login.
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	cookie := loginW.Result().Cookies()[0]
 
 	// 1. Read token cannot queue remote actions.

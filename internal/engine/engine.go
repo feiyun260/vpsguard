@@ -19,13 +19,14 @@ import (
 )
 
 type state struct {
-	Offsets  map[string]detector.Offset     `json:"offsets"`
-	Counters map[string]detector.Counter    `json:"counters"`
-	Probes   map[string]detector.ProbeTrack `json:"probes,omitempty"`
-	Keys     map[string][]string            `json:"keys"`
-	Files    map[string]detector.FileMark   `json:"files"`
-	Cooldown map[string]time.Time           `json:"cooldown"`
-	Events   []model.Event                  `json:"events"`
+	Offsets        map[string]detector.Offset     `json:"offsets"`
+	Counters       map[string]detector.Counter    `json:"counters"`
+	Probes         map[string]detector.ProbeTrack `json:"probes,omitempty"`
+	Keys           map[string][]string            `json:"keys"`
+	Files          map[string]detector.FileMark   `json:"files"`
+	StaticCooldown map[string]time.Time           `json:"static_cooldown,omitempty"`
+	Cooldown       map[string]time.Time           `json:"cooldown"`
+	Events         []model.Event                  `json:"events"`
 }
 
 func readState(dir string) (state, error) {
@@ -200,11 +201,17 @@ func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]
 			delete(s.Files, key)
 		}
 	}
+	// The dedicated static scan emits record-only evidence; do not also send
+	// general Web findings containing the same private paths.
+	owned := map[string]bool{}
+	for _, t := range cfg.QuarantineTargets {
+		owned[t.StaticDir] = true
+	}
 	for _, path := range cfg.WebRoots {
 		if ctx.Err() != nil {
 			break
 		}
-		if err := detector.ScanWeb(ctx, path, window, now, s.Files, cfg.WebExcludeDirs, f.add); err != nil {
+		if err := detector.ScanWebRedacted(ctx, path, window, now, s.Files, cfg.WebExcludeDirs, owned, f.add); err != nil {
 			result = errors.Join(result, fmt.Errorf("scan web root %s: %w", path, err))
 		}
 	}
@@ -214,8 +221,16 @@ func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]
 	return f.events, errors.Join(result, ctx.Err())
 }
 
+func agentLock(cfg config.Config) (*os.File, error) {
+	if len(cfg.QuarantineTargets) > 0 {
+		if e := qTrustState(cfg); e != nil {
+			return nil, e
+		}
+	}
+	return store.Lock(cfg.StateDir, "agent")
+}
 func Round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
-	lock, err := store.Lock(cfg.StateDir, "agent")
+	lock, err := agentLock(cfg)
 	if err != nil {
 		return Report{}, err
 	}
@@ -315,7 +330,13 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 	events, err := collect(ctx, cfg, s, now)
 	result = errors.Join(result, err)
 	events = filterIgnoredEvents(events, compileIgnorePrefixes(cfg, hubAllow.Entries))
-	events = notify.Filter(events, s.Cooldown, config.Duration(cfg.Cooldown), now)
+	qEvents, qErr := quarantineRound(ctx, cfg, forceDry || cfg.Firewall.DryRun, now)
+	result = errors.Join(result, qErr)
+	if s.StaticCooldown == nil {
+		s.StaticCooldown = map[string]time.Time{}
+	}
+	qEvents = notify.Filter(qEvents, s.StaticCooldown, config.Duration(cfg.Cooldown), now)
+	events = append(notify.Filter(events, s.Cooldown, config.Duration(cfg.Cooldown), now), qEvents...)
 	var fuse *model.Event
 	if ctx.Err() != nil {
 		return Report{}, result
@@ -362,7 +383,7 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 }
 
 func Status(cfg config.Config) (Report, error) {
-	lock, err := store.Lock(cfg.StateDir, "agent")
+	lock, err := agentLock(cfg)
 	if err != nil {
 		return Report{}, err
 	}
@@ -382,7 +403,7 @@ func Status(cfg config.Config) (Report, error) {
 }
 
 func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, ttl time.Duration) (*model.Ban, error) {
-	lock, err := store.Lock(cfg.StateDir, "agent")
+	lock, err := agentLock(cfg)
 	if err != nil {
 		return nil, err
 	}

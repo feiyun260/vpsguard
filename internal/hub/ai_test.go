@@ -16,12 +16,16 @@ import (
 )
 
 func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
+	openAIKey := syntheticTestCredential(15)
+	anthropicKey := syntheticTestCredential(18)
+	geminiKey := syntheticTestCredential(15)
 	// Spin up local mock endpoints for OpenAI, Anthropic, and Gemini protocols.
 	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			if r.Header.Get("Authorization") != "Bearer testkey01" {
+			if r.Header.Get("Authorization") != "Bearer "+openAIKey {
 				http.Error(w, "bad auth", http.StatusUnauthorized)
 				return
 			}
@@ -35,13 +39,13 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"true_positive\",\"confidence\":\"high\",\"summary\":\"Confirmed SQL injection probe against API endpoint.\",\"suggested_resolution\":\"blocked_ip\",\"suggested_status\":\"resolved\",\"steps\":[\"Verify firewall ban\",\"Inspect web access logs\"]}"}}]}`))
 		case strings.HasSuffix(r.URL.Path, "/messages"):
-			if r.Header.Get("x-api-key") != "antkey01" || r.Header.Get("anthropic-version") == "" {
+			if r.Header.Get("x-api-key") != anthropicKey || r.Header.Get("anthropic-version") == "" {
 				http.Error(w, "bad auth", http.StatusUnauthorized)
 				return
 			}
 			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"{\"verdict\":\"likely_false_positive\",\"confidence\":\"medium\",\"summary\":\"Routine deploy update.\",\"suggested_resolution\":\"normal_deploy\",\"suggested_status\":\"resolved\",\"steps\":[\"Confirm release commit\"]}"}]}`))
 		case strings.Contains(r.URL.Path, ":generateContent"):
-			if r.URL.RawQuery != "" || r.Header.Get("x-goog-api-key") != "gemkey01" {
+			if r.URL.RawQuery != "" || r.Header.Get("x-goog-api-key") != geminiKey {
 				http.Error(w, "gemini key must be header-only", http.StatusUnauthorized)
 				return
 			}
@@ -56,7 +60,7 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
 	// Keep scan fixtures open so these tests exercise the AI path.
 	cfg.Hub.AutoArchiveScanNoise = new(bool)
@@ -94,7 +98,7 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 
 	// Admin login.
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	if loginW.Code != http.StatusOK {
 		t.Fatalf("login failed: %d", loginW.Code)
 	}
@@ -153,11 +157,11 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 	}
 
 	// Create OpenAI, Anthropic, and Gemini providers against allowlisted mock server.
-	w1 := adminJSON("POST", "/api/v1/settings/ai/providers", map[string]any{
-		"name": "OpenAI Mock", "preset": "openai", "protocol": "openai",
-		"base_url": mockAI.URL + "/v1", "api_key": "testkey01", "model": "gpt-4o-mini",
+	w1 := adminJSON("POST", "/api/v1/settings/ai/providers", testAIRequest{
+		Name: "OpenAI Mock", Preset: "openai", Protocol: "openai",
+		BaseURL: mockAI.URL + "/v1", Credential: openAIKey, Model: "gpt-4o-mini",
 	}, http.StatusCreated)
-	if strings.Contains(w1.Body.String(), "testkey01") {
+	if strings.Contains(w1.Body.String(), openAIKey) {
 		t.Fatal("API key plaintext leaked in response")
 	}
 	var cfgResp struct {
@@ -166,16 +170,16 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 	_ = json.Unmarshal(w1.Body.Bytes(), &cfgResp)
 	oaiID := cfgResp.Providers[0].ID
 
-	w2 := adminJSON("POST", "/api/v1/settings/ai/providers", map[string]any{
-		"name": "Anthropic Mock", "preset": "anthropic", "protocol": "anthropic",
-		"base_url": mockAI.URL + "/v1", "api_key": "antkey01", "model": "claude-3-5-haiku-latest",
+	w2 := adminJSON("POST", "/api/v1/settings/ai/providers", testAIRequest{
+		Name: "Anthropic Mock", Preset: "anthropic", Protocol: "anthropic",
+		BaseURL: mockAI.URL + "/v1", Credential: anthropicKey, Model: "claude-3-5-haiku-latest",
 	}, http.StatusCreated)
 	_ = json.Unmarshal(w2.Body.Bytes(), &cfgResp)
 	antID := cfgResp.Providers[1].ID
 
-	w3 := adminJSON("POST", "/api/v1/settings/ai/providers", map[string]any{
-		"name": "Gemini Mock", "preset": "gemini", "protocol": "gemini",
-		"base_url": mockAI.URL + "/v1beta", "api_key": "gemkey01", "model": "gemini-2.0-flash",
+	w3 := adminJSON("POST", "/api/v1/settings/ai/providers", testAIRequest{
+		Name: "Gemini Mock", Preset: "gemini", Protocol: "gemini",
+		BaseURL: mockAI.URL + "/v1beta", Credential: geminiKey, Model: "gemini-2.0-flash",
 	}, http.StatusCreated)
 	_ = json.Unmarshal(w3.Body.Bytes(), &cfgResp)
 	gemID := cfgResp.Providers[2].ID
@@ -251,14 +255,18 @@ func TestAIProvidersSSRFProtocolsTriageAndBudget(t *testing.T) {
 }
 
 func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
+	openAIKey := syntheticTestCredential(15)
+	anthropicKey := syntheticTestCredential(18)
+	geminiKey := syntheticTestCredential(15)
 	mockA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "Bearer testkey01":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "Bearer "+openAIKey:
 			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o-mini"},{"id":"deepseek-chat"},{"id":"gpt-4o-mini"}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("x-api-key") == "antkey01":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("x-api-key") == anthropicKey:
 			_, _ = w.Write([]byte(`{"data":[{"id":"claude-3-5-sonnet-latest"},{"id":"claude-3-5-haiku-latest"}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1beta/models" && r.Header.Get("x-goog-api-key") == "gemkey01":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1beta/models" && r.Header.Get("x-goog-api-key") == geminiKey:
 			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}`))
 		default:
 			http.Error(w, "unauthorized or not found", http.StatusUnauthorized)
@@ -278,7 +286,7 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockA.URL, mockB.URL}
 
 	h, err := Open(cfg)
@@ -287,7 +295,7 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	}
 	handler := h.Handler()
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	if loginW.Code != http.StatusOK || len(loginW.Result().Cookies()) == 0 {
 		t.Fatalf("login failed: %d", loginW.Code)
 	}
@@ -307,7 +315,7 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	}
 
 	// 1. Read-only bearer token must be rejected.
-	roReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/models", strings.NewReader(`{"protocol":"openai","base_url":"`+mockA.URL+`","api_key":"testkey01"}`))
+	roReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/models", strings.NewReader(testRequestJSON(t, testAIRequest{Protocol: "openai", BaseURL: mockA.URL, Credential: openAIKey})))
 	roReq.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
 	roReq.Header.Set("X-VPSGuard-Action", "1")
 	roRec := httptest.NewRecorder()
@@ -317,13 +325,13 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	}
 
 	// 2. SSRF private/loopback URL outside allow_local_ai_urls must be rejected.
-	ssrfRec := postModels(`{"protocol":"openai","base_url":"http://169.254.169.254/latest","api_key":"testkey01"}`)
+	ssrfRec := postModels(testRequestJSON(t, testAIRequest{Protocol: "openai", BaseURL: "http://169.254.169.254/latest", Credential: openAIKey}))
 	if ssrfRec.Code != http.StatusBadRequest {
 		t.Fatalf("ssrf expected 400, got %d: %s", ssrfRec.Code, ssrfRec.Body.String())
 	}
 
 	// 3. Bare OpenAI host auto-discovers /v1/models and returns suggested_base_url + deduped sorted models.
-	rec := postModels(`{"protocol":"openai","base_url":"` + mockA.URL + `","api_key":"testkey01"}`)
+	rec := postModels(testRequestJSON(t, testAIRequest{Protocol: "openai", BaseURL: mockA.URL, Credential: openAIKey}))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("openai models status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -343,13 +351,13 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	}
 
 	// 4. Anthropic /v1/models works.
-	antRec := postModels(`{"protocol":"anthropic","base_url":"` + mockA.URL + `","api_key":"antkey01"}`)
+	antRec := postModels(testRequestJSON(t, testAIRequest{Protocol: "anthropic", BaseURL: mockA.URL, Credential: anthropicKey}))
 	if antRec.Code != http.StatusOK || !strings.Contains(antRec.Body.String(), "claude-3-5-sonnet-latest") {
 		t.Fatalf("anthropic models failed: %d %s", antRec.Code, antRec.Body.String())
 	}
 
 	// 5. Gemini filters generateContent models and strips models/ prefix.
-	gemRec := postModels(`{"protocol":"gemini","base_url":"` + mockA.URL + `","api_key":"gemkey01"}`)
+	gemRec := postModels(testRequestJSON(t, testAIRequest{Protocol: "gemini", BaseURL: mockA.URL, Credential: geminiKey}))
 	if gemRec.Code != http.StatusOK {
 		t.Fatalf("gemini models status=%d body=%s", gemRec.Code, gemRec.Body.String())
 	}
@@ -364,7 +372,7 @@ func TestAIListModelsProtocolsAutoV1AndSecurity(t *testing.T) {
 	}
 
 	// 6. Create provider on mockA; verify same-origin key reuse works, while cross-origin to mockB NEVER leaks stored key.
-	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"MockA","preset":"custom","protocol":"openai","base_url":"`+mockA.URL+`/v1","api_key":"testkey01","model":"gpt-4o-mini","enabled":true}`))
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(testRequestJSON(t, testAIRequest{Name: "MockA", Preset: "custom", Protocol: "openai", BaseURL: mockA.URL + "/v1", Credential: openAIKey, Model: "gpt-4o-mini", Enabled: true})))
 	createReq.Header.Set("Content-Type", "application/json")
 	createReq.Header.Set("X-VPSGuard-Action", "1")
 	createReq.AddCookie(cookie)
@@ -420,6 +428,8 @@ func TestAIAutoDismissRequiresBlockedEvidenceForSensitiveProbes(t *testing.T) {
 }
 
 func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
+	openAIKey := syntheticTestCredential(15)
 	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body struct {
@@ -450,7 +460,7 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
 	// Keep scan fixtures open so these tests exercise the AI path.
 	cfg.Hub.AutoArchiveScanNoise = new(bool)
@@ -481,11 +491,11 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), reqEv)
 
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	cookie := loginW.Result().Cookies()[0]
 
 	// Add provider + enable auto_resolve_low_risk.
-	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"MockAI","preset":"custom","protocol":"openai","base_url":"`+mockAI.URL+`","api_key":"testkey01","model":"mock-1","enabled":true}`))
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(testRequestJSON(t, testAIRequest{Name: "MockAI", Preset: "custom", Protocol: "openai", BaseURL: mockAI.URL, Credential: openAIKey, Model: "mock-1", Enabled: true})))
 	pReq.Header.Set("X-VPSGuard-Action", "1")
 	pReq.AddCookie(cookie)
 	pRec := httptest.NewRecorder()
@@ -553,6 +563,8 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 }
 
 func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
+	openAIKey := syntheticTestCredential(15)
 	nginx504 := "<html>\r\n<head><title>504 Gateway Time-out</title></head>\r\n<body>\r\n<center><h1>504 Gateway Time-out</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->"
 	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -565,7 +577,7 @@ func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
 	// Keep scan fixtures open so these tests exercise the AI path.
 	cfg.Hub.AutoArchiveScanNoise = new(bool)
@@ -593,10 +605,10 @@ func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), reqEv)
 
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	cookie := loginW.Result().Cookies()[0]
 
-	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"Mock504","preset":"custom","protocol":"openai","base_url":"`+mockAI.URL+`","api_key":"testkey01","model":"mock-1","enabled":true}`))
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(testRequestJSON(t, testAIRequest{Name: "Mock504", Preset: "custom", Protocol: "openai", BaseURL: mockAI.URL, Credential: openAIKey, Model: "mock-1", Enabled: true})))
 	pReq.Header.Set("X-VPSGuard-Action", "1")
 	pReq.AddCookie(cookie)
 	pRec := httptest.NewRecorder()
@@ -632,6 +644,8 @@ func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
 }
 
 func TestAIBatchRespectsSoftBudgetAndReturnsPartial(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
+	openAIKey := syntheticTestCredential(15)
 	origSoft, origHard := aiBatchSoftBudget, aiBatchHardTimeout
 	aiBatchSoftBudget = 80 * time.Millisecond
 	aiBatchHardTimeout = 400 * time.Millisecond
@@ -655,7 +669,7 @@ func TestAIBatchRespectsSoftBudgetAndReturnsPartial(t *testing.T) {
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	cfg.Hub.AllowLocalAIURLs = []string{mockAI.URL}
 	// Keep scan fixtures open so these tests exercise the AI path.
 	cfg.Hub.AutoArchiveScanNoise = new(bool)
@@ -688,10 +702,10 @@ func TestAIBatchRespectsSoftBudgetAndReturnsPartial(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), reqEv)
 
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	cookie := loginW.Result().Cookies()[0]
 
-	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(`{"name":"SlowMock","preset":"custom","protocol":"openai","base_url":"`+mockAI.URL+`","api_key":"testkey01","model":"mock-1","enabled":true}`))
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/settings/ai/providers", strings.NewReader(testRequestJSON(t, testAIRequest{Name: "SlowMock", Preset: "custom", Protocol: "openai", BaseURL: mockAI.URL, Credential: openAIKey, Model: "mock-1", Enabled: true})))
 	pReq.Header.Set("X-VPSGuard-Action", "1")
 	pReq.AddCookie(cookie)
 	pRec := httptest.NewRecorder()
@@ -807,4 +821,14 @@ func TestAutoAITimeoutIsolation(t *testing.T) {
 			t.Fatal("server did not observe cancellation")
 		}
 	}
+}
+
+type testAIRequest struct {
+	Name       string `json:"name,omitempty"`
+	Preset     string `json:"preset,omitempty"`
+	Protocol   string `json:"protocol"`
+	BaseURL    string `json:"base_url"`
+	Credential string `json:"api_key"`
+	Model      string `json:"model,omitempty"`
+	Enabled    bool   `json:"enabled,omitempty"`
 }

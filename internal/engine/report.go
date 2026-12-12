@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +18,6 @@ import (
 	"vpsguard/internal/firewall"
 	"vpsguard/internal/model"
 	"vpsguard/internal/notify"
-	"vpsguard/internal/store"
 )
 
 func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Time) error {
@@ -41,15 +41,16 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		})
 		hubErr = errors.Join(hubErr, err)
 		if err == nil && hbResp.SyncAllowlist {
-			if lock, lerr := store.Lock(cfg.StateDir, "agent"); lerr == nil {
+			if lock, lerr := agentLock(cfg); lerr == nil {
 				hubErr = errors.Join(hubErr, saveHubAllowlist(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist), lock.Close())
 			} else {
 				hubErr = errors.Join(hubErr, lerr)
 			}
 		}
-		if len(report.Events) != 0 {
+		// 普通检测与只读巡检同轮累加时仍遵守 Hub 每批上限。
+		for batch := range slices.Chunk(report.Events, 128) {
 			hubErr = errors.Join(hubErr, post(ctx, client, cfg.Hub, "/api/v1/events", model.EventBatch{
-				NodeID: cfg.NodeID, Events: report.Events,
+				NodeID: cfg.NodeID, Events: batch,
 			}))
 		}
 		if len(hbResp.Commands) > 0 && ctx.Err() == nil {
@@ -95,7 +96,7 @@ func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb 
 func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.Config, forceDry bool, cmds []model.NodeCommand, now time.Time) error {
 	var acks []model.CommandAck
 	var execErr error
-	lock, err := store.Lock(cfg.StateDir, "agent")
+	lock, err := agentLock(cfg)
 	if err != nil {
 		return err
 	}

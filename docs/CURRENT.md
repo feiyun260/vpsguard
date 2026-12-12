@@ -1,6 +1,18 @@
-# VPSGuard v0.6.3 现行规格
+# VPSGuard v0.7.0 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
+
+## 纯静态路径阻断与本机隔离（默认关闭）
+
+`deploy/nginx/static-guard.conf`只用于确认不允许运行任何脚本的单站 `/static/`：允许受信发布的 JS、CSS、字体和图片，包括 `app.min.js` 等多点文件；拒绝脚本扩展段、点文件和动态回落。不得用于用户上传 JS 的目录。`deploy/nginx/static-images.conf` 是单独的纯图片目录示例，不要把它直接套到整个混合静态目录。应用前逐站检查 alias、其他入口、rewrite、error_page 和继承配置；探针不改动或重载 Nginx。Web 拒绝不是防止本地包含，不会禁用 `.user.ini`，也不能证明此前没有代码执行。
+
+`web_roots` 保持字符串数组；可选顶层 `quarantine_targets` 中每项含 `root`（已登记站根）、`static_dir`（绝对静态子目录）、`service_uid`（非零）、`vault`（站外同设备专属 root:root0700 空目录）、`manifest` 和 `manifest_sha256`。节点状态目录须为绝对路径、root:root0700。只允许 Linux amd64/arm64、内核 5.6+ 且目标文件系统支持 openat2、租约和无覆盖重命名。受信任祖先不可由服务账户改写；静态文件所在直接父目录可允许写入，但该目录自身不可被服务账号替换。跨挂载不处理。
+
+发布清单由管理员在站外生成，root:root0444，配置固定其完整原始字节 SHA-256。JSON 必填 `schema:1`、递增整数 `generation`、RFC3339 `published`、`root`、`static_dir` 和 `files` 数组；每项 `path` 相对于静态目录，`sha256` 为小写十六进制。发布前暂停并确认旧探针已停止，以一致的文件、清单和配置重启；不以 Git失败作为移动证据。`quarantine_paused:true` 后管理员先执行 `vpsguard quarantine-init -config PATH` 显式初始化，再用 dry-run 和无害样本演练。撤回时先暂停并停原进程；逐条复核后才能用 `vpsguard quarantine-restore -config PATH RECORD_ID` 从私有副本原位无覆盖恢复。恢复不添加执行位、不恢复特殊权限；原件和取证记录不删除。无远程移动或恢复 API。
+
+独立复查不依赖 mtime、访客 IP 或通知冷却；最多每轮5 次、滚动一小时10 次，单文件16 MiB，双份内容累计预留256 MiB。点配置 `.user.ini`只报告。同路径复发仍须满足全部安全条件，重新隔离后以新 ID 报 P0。冲突、限额或状态不可用只停止隔离，正常文件检测与网络策略继续。冻结后仍从可信目录描述符做有界只读巡检，不依赖 mtime，不修改隔离账本；命中脚本名即报 P0 待复核，不代表已确认恶意或已隔离。文件观察以不含原路径的摘要 `observation_id` 区分文件与变更，不能用于恢复；恢复只认 `record_id`。共享状态目录失信则拒绝使用。时钟小幅回拨等到追平，不改冻结位。dry-run 不写隔离账本或清单固定值。
+
+处置中断后先暂停策略、停旧进程；对每个未决 ID 执行 `vpsguard quarantine-verify -config PATH RECORD_ID`，在无写者、身份与摘要相符时核对实物。只有预留尚未创建证据目录且原件未动，才允许无目录核销。其他已移项目仍可单独恢复。恢复重试使用新的独占私有文件，旧证据保留。核清所有未决项后显式 `vpsguard quarantine-resume -config PATH`复核账本、库清单与内核能力，再取消暂停重启；未知冲突不自动解冻，禁止删除状态或覆盖证据。生产启用、现存文件处置须另行授权；隔离不替代查明写入来源。
 
 ## 部署形态与模块边界
 
@@ -57,7 +69,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | POST `/api/v1/events` | 节点或共享写令牌 | `{node_id, events}`，每批 1–128 条；命中 Hub 免报警白名单的事件静默过滤不入库不通知；Web/封禁事件可附脱敏 `evidence`（请求方法、脱敏路径、HTTP 状态码、响应字节与本机封禁动作），成功返回 204 |
 | POST `/api/v1/commands/ack` | 节点或共享写令牌 | `{node_id, command_id, status, message, bans}`，节点执行远程封禁/解封后回执状态并刷新活跃封禁快照，记入永久 `security` 审计 `REMOTE_ACTION_ACK`，返回 204 |
 | POST `/api/v1/nodes/{id}/actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 向指定节点下发受控远程动作（仅限 `ban` / `unban`，`ttl` 支持 `5m`–`720h` 或 `permanent` 永久封禁），Hub 先拦截回环/私网/CGNAT 等受保护地址及 Hub 白名单 IP，节点端二次强制校验白名单与活跃 SSH 会话并尊重 `dry_run` 开关，持久化于 `StateDir/commands.json`（0600），记入永久 `security` 审计。目标 IP 已有活跃封禁时不再静默跳过：下发 `permanent` 且原记录非永久则就地升级为永久（三套后端的内核规则均不带 TTL、到期由 agent 回收，故只更新状态记录，不重复下发也不产生解封空窗；`dry_run` 节点只回报模拟结果不落盘；升级前复核活跃 SSH 与会话豁免），其余情况回执 `applied` + `IP is already banned until <RFC3339>` / `... permanently`（`dry_run` 节点回 `dry_run`），需先 `unban` 再下发才改变 TTL；已过期但尚未被 agent 回收的记录按不存在处理，重新下发真实规则；firewalld 记录在主机重启（boot ID 变化）后先按启动期清理再重新下发 |
-| POST `/api/v1/nodes/batch-actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 对多个节点下发相同的远程封禁/解封指令。请求体 `{node_ids?[], group_id?string, action, target_ip, ttl?, reason?}`（`node_ids` 与 `group_id` 二选一）。Hub 侧先校验回环/私网/白名单 IP，单节点 10s 顺序超时。已有活跃未过期封禁的 IP：若请求 `permanent` 返回 `already_banned` 状态含升级提示，其余返回新命令。返回 `{results: [{node_id, status ("queued"/"already_banned"/"error"/"skipped"), message, command?}], succeeded, failed, skipped}`，记入 `normal` 审计 `BATCH_ACTION_REQUESTED` 包含目标节点列表 |
+| POST `/api/v1/nodes/batch-actions` | 管理员会话 + `X-VPSGuard-Action: 1` | 对多个节点下发相同的远程封禁/解封指令。请求体 `{node_ids?[], group_id?string, action, target_ip, ttl?, reason?}`（`node_ids` 与 `group_id` 二选一）。Hub 侧先校验回环/私网/白名单 IP，单节点 10s 顺序超时。已有活跃未过期封禁的 IP：若请求 `permanent` 返回 `already_banned` 状态含升级提示，其余返回新命令。返回 `{results: [{node_id, status ("queued"/"already_banned"/"error"/"skipped"), message, command?}], succeeded, failed, skipped}`，记入永久 `security` 审计 `BATCH_ACTION_REQUESTED` 包含目标节点列表 |
 | GET `/api/v1/settings/allowlist` | Cookie 会话或读令牌 Bearer | 返回全舰队免报警白名单条目 `{entries}`（持久化于 `StateDir/allowlist.json`，0600 原子写） |
 | POST `/api/v1/settings/allowlist` | 管理员会话 + `X-VPSGuard-Action: 1` | 新增免报警白名单 IP/CIDR（严格校验 IPv4 `≥/16`、IPv6 `≥/48`，去重、上限 256），即时生效并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_ADDED` |
 | DELETE `/api/v1/settings/allowlist/{id}` | 管理员会话 + `X-VPSGuard-Action: 1` | 移除白名单条目并随心跳同步至在线节点，记入永久 `security` 审计 `ALLOWLIST_DELETED` |

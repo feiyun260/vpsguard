@@ -435,7 +435,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		event.ID = ""
 		if !config.ValidNode(event.Rule) || len(event.Message) > 2048 || event.At.IsZero() ||
 			(event.TargetIP != "" && !validIP(event.TargetIP)) || (event.Ban != nil && !validBan(*event.Ban)) ||
-			!validEventEvidence(event.Evidence) ||
+			!validEventEvidence(event.Rule, event.Evidence) ||
 			!slices.Contains([]model.Severity{model.P0, model.P1, model.P2}, event.Severity) {
 			http.Error(w, "invalid event", http.StatusBadRequest)
 			return

@@ -4,6 +4,7 @@ VPSGuard monitors Nginx, OpenSSH and web roots on a Linux server. One statically
 
 | Component | What it does |
 | --- | --- |
+| Static directory quarantine (v0.7.0) | Off by default. Retains evidence and supports local recovery in explicitly script-free directories. Upgrade the hub first and check [permissions and manifest requirements](docs/CURRENT.md). |
 | Nginx and OpenSSH logs | Detects suspicious requests and repeated authentication failures. Reads incrementally with bounded per-poll I/O. |
 | File checks | Detects new SSH keys and recently changed executable files in selected web roots. |
 | Local response | Can temporarily deny source IPs through UFW, firewalld or iptables. |

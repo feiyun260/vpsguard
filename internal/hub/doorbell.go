@@ -58,6 +58,9 @@ func (h *Hub) notificationCooldownLocked(ch config.Channel, ev model.Event) (map
 		key := channelDedupKey(ch, ev)
 		return h.doorbellCooldown, prefix + key, channelCooldown(ch), strings.HasPrefix(key, doorbellFoldPrefix)
 	}
+	if ev.Rule == model.StaticQuarantine && ev.Severity == model.P0 {
+		return h.notifyCooldown, prefix + notify.Key(ev), 0, false
+	}
 	return h.notifyCooldown, prefix + notify.Key(ev), notifyCooldown, false
 }
 

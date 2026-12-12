@@ -70,7 +70,7 @@ func TestSendChannelSafeAndSMSPlaceholders(t *testing.T) {
 		Type:    "sms",
 		Format:  "json",
 		URL:     srv.URL + "/sms",
-		Headers: map[string]string{"X-Api-Key": "secret-123"},
+		Headers: map[string]string{"X-Api-Key": "fake-header-key"},
 		Body:    `{"node":"{{node}}","sev":"{{severity}}","rule":"{{rule}}","msg":"{{message}}"}`,
 	}
 	ev := model.Event{At: time.Now(), NodeID: "edge-1", Rule: "SQLI", Severity: model.P0, TargetIP: "198.51.100.7", Message: "union probe"}
@@ -83,7 +83,7 @@ func TestSendChannelSafeAndSMSPlaceholders(t *testing.T) {
 	if err := SendChannelSafe(context.Background(), ch, []model.Event{ev}, time.Now(), []string{srv.URL + "/"}); err != nil {
 		t.Fatalf("allowlisted local delivery failed: %v", err)
 	}
-	if gotKey != "secret-123" || !strings.Contains(gotBody, `"node":"edge-1"`) || !strings.Contains(gotBody, `"sev":"P0"`) || !strings.Contains(gotBody, `"rule":"SQLI"`) {
+	if gotKey != "fake-header-key" || !strings.Contains(gotBody, `"node":"edge-1"`) || !strings.Contains(gotBody, `"sev":"P0"`) || !strings.Contains(gotBody, `"rule":"SQLI"`) {
 		t.Fatalf("unexpected payload key=%q body=%s", gotKey, gotBody)
 	}
 }
@@ -114,8 +114,8 @@ func TestSendFeishuAppTwoStepDelivery(t *testing.T) {
 	ch := config.Channel{
 		Type:   "feishu",
 		Format: "app",
-		Token:  "cli_demo1234",
-		Secret: "sec_demo",
+		Token:  "fake-app-id",
+		Secret: "fake-app-secret",
 		ChatID: "oc_demo_chat_1",
 	}
 	ev := model.Event{At: time.Now(), NodeID: "edge-1", Rule: "SQLI", Severity: model.P0, TargetIP: "198.51.100.7", Message: "probe"}

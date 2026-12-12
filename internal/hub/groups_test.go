@@ -26,11 +26,12 @@ func makeTestPasswordHash(t *testing.T, password string) string {
 }
 
 func TestGroupsCRUDAssignPersistenceAndFallback(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -75,7 +76,7 @@ func TestGroupsCRUDAssignPersistenceAndFallback(t *testing.T) {
 	}
 
 	// Sign in as admin to obtain session cookie.
-	loginReq := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`))
+	loginReq := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass})))
 	loginW := httptest.NewRecorder()
 	handler.ServeHTTP(loginW, loginReq)
 	if loginW.Code != http.StatusOK {

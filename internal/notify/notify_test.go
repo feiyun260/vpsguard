@@ -388,7 +388,7 @@ func TestFeishuCardSchemaSemanticsAndAppDelivery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ch := config.Channel{Type: "feishu", Format: "app", Token: "cli_test", Secret: "sec-demo", ChatID: "oc_testroom"}
+	ch := config.Channel{Type: "feishu", Format: "app", Token: "fake-app-id", Secret: "fake-app-secret", ChatID: "oc_testroom"}
 	if err := sendWithBase(context.Background(), srv.Client(), srv.URL, ch, []model.Event{{Severity: model.P0, Rule: "RCE", NodeID: "node-1", Message: "shell probe"}}, at, "https://hub.example.com"); err != nil {
 		t.Fatalf("feishu app interactive send failed: %v", err)
 	}
@@ -436,8 +436,21 @@ func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
 			t.Fatalf("sensitive or unsafe token %q leaked into card markdown: %q", leaked, firstEventMD)
 		}
 	}
-	if !strings.Contains(firstEventMD, "/api/v1/login") {
-		t.Fatalf("sanitized base path missing: %q", firstEventMD)
+	if !strings.Contains(firstEventMD, "路径：`/api/v1/login`（含查询参数，详情见看台）") {
+		t.Fatalf("sanitized base path with query hint missing: %q", firstEventMD)
+	}
+	// Plain path without query string must not carry the query hint.
+	plainCard := buildFeishuCard([]model.Event{{
+		At: at, NodeID: "node-1", Rule: "RCE", Severity: model.P0,
+		Message:  "Code execution signature in HTTP request",
+		Evidence: &model.EventEvidence{Method: "GET", Status: 200, Path: "/"},
+	}}, at, "")
+	plainMD := plainCard["body"].(map[string]any)["elements"].([]map[string]any)[2]["content"].(string)
+	if !strings.Contains(plainMD, "路径：`/`") || strings.Contains(plainMD, "含查询参数") {
+		t.Fatalf("plain path should not carry query hint: %q", plainMD)
+	}
+	if feishuPathHasQuery("/#frag?notquery") || feishuPathHasQuery("/?") || !feishuPathHasQuery("/?p=/&s=1") {
+		t.Fatalf("feishuPathHasQuery edge cases failed")
 	}
 
 	// 2. feishuSanitizePath strips URL userinfo/host, query, percent-encoded credentials, and JWT segments.
@@ -470,8 +483,8 @@ func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"/api/v1/auth/password=demo123/next", "/api/v1/auth/[redacted]/next"},
-		{"/api/v1/auth/password%3Ddemo123/next", "/api/v1/auth/[redacted]/next"},
+		{"/api/v1/auth/password=fake-path-pass/next", "/api/v1/auth/[redacted]/next"},
+		{"/api/v1/auth/password%3Dfake-path-pass/next", "/api/v1/auth/[redacted]/next"},
 		{"/api/v1/u%40example.com/profile", "/api/v1/[redacted]/profile"},
 		{"/api/v1/reset/eyJaaa%2Ebbb%2Eccc", "/api/v1/reset/[redacted]"},
 		{"/api/v1/reset/eyJtruncatedpayload...", "/api/v1/reset/[redacted]"},
@@ -564,7 +577,7 @@ func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ch := config.Channel{Type: "feishu", Format: "app", Token: "cli_test", Secret: "sec-demo", ChatID: "oc_testroom"}
+	ch := config.Channel{Type: "feishu", Format: "app", Token: "fake-app-id", Secret: "fake-app-secret", ChatID: "oc_testroom"}
 	if err := sendWithBase(context.Background(), srv.Client(), srv.URL, ch, eight, at, "https://hub.example.com"); err != nil {
 		t.Fatalf("feishu app send failed on large (>12 KiB) echo response: %v", err)
 	}

@@ -20,9 +20,10 @@ import (
 )
 
 func makeAdminHub(t *testing.T, allowLocal []string) (*Hub, *http.Cookie, config.Config) {
+	adminPass := syntheticTestCredential(12)
 	t.Helper()
 	salt := []byte("0123456789abcdef")
-	dk, err := pbkdf2.Key(sha256.New, "TestPass9!", salt, 100000, 32)
+	dk, err := pbkdf2.Key(sha256.New, adminPass, salt, 100000, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func makeAdminHub(t *testing.T, allowLocal []string) (*Hub, *http.Cookie, config
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"username":"admin","password":"TestPass9!"}`))
+	req := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass})))
 	req.RemoteAddr = "198.51.100.10:1234"
 	w := httptest.NewRecorder()
 	h.Handler().ServeHTTP(w, req)
@@ -59,6 +60,8 @@ func makeAdminHub(t *testing.T, allowLocal []string) (*Hub, *http.Cookie, config
 }
 
 func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
+	hookSigningKey := syntheticTestCredential(17)
+	hookPath := syntheticTestCredential(21)
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -71,7 +74,7 @@ func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
 	handler := h.Handler()
 
 	// 1. Read-token Bearer cannot create a channel when password login is enabled.
-	denyReq := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(`{"name":"Ops","type":"feishu","url":"`+srv.URL+`/hook/supersecretvalue12345"}`))
+	denyReq := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(testRequestJSON(t, map[string]any{"name": "Ops", "type": "feishu", "url": srv.URL + "/hook/" + hookPath})))
 	denyReq.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
 	denyReq.Header.Set("X-VPSGuard-Action", "1")
 	dw := httptest.NewRecorder()
@@ -91,7 +94,7 @@ func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
 	}
 
 	// 3. Create allowlisted Feishu channel with signing secret.
-	createReq := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(`{"name":"Ops Feishu","type":"feishu","url":"`+srv.URL+`/hook/supersecretvalue12345","secret":"sign-demo","severities":["P0","P1"],"max_per_hour":30}`))
+	createReq := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(testRequestJSON(t, testNotificationRequest{Name: "Ops Feishu", Type: "feishu", URL: srv.URL + "/hook/" + hookPath, Credential: hookSigningKey, Severities: []string{"P0", "P1"}, MaxPerHour: 30})))
 	createReq.AddCookie(cookie)
 	createReq.Header.Set("X-VPSGuard-Action", "1")
 	cw := httptest.NewRecorder()
@@ -99,8 +102,8 @@ func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
 	if cw.Code != 200 {
 		t.Fatalf("create failed: %d %s", cw.Code, cw.Body.String())
 	}
-	if strings.Contains(cw.Body.String(), "supersecretvalue12345") || strings.Contains(cw.Body.String(), "sign-demo") {
-		t.Fatalf("secret leaked in GET/POST response: %s", cw.Body.String())
+	if strings.Contains(cw.Body.String(), hookPath) || strings.Contains(cw.Body.String(), hookSigningKey) {
+		t.Fatal("secret leaked in GET/POST response")
 	}
 	var resp struct {
 		Channels []channelView `json:"channels"`
@@ -119,7 +122,7 @@ func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
 		t.Fatalf("notifications.json stat err=%v mode=%v", err, st)
 	}
 	reopened, err := Open(cfg)
-	if err != nil || len(reopened.channels) != 1 || reopened.channels[0].Secret != "sign-demo" {
+	if err != nil || len(reopened.channels) != 1 || reopened.channels[0].Secret != hookSigningKey {
 		t.Fatalf("reopen failed: err=%v channels=%+v", err, reopened)
 	}
 
@@ -132,7 +135,7 @@ func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
 	if uw.Code != 200 {
 		t.Fatalf("update failed: %d %s", uw.Code, uw.Body.String())
 	}
-	if h.channels[0].URL != srv.URL+"/hook/supersecretvalue12345" || h.channels[0].Secret != "sign-demo" {
+	if h.channels[0].URL != srv.URL+"/hook/"+hookPath || h.channels[0].Secret != hookSigningKey {
 		t.Fatalf("update lost preserved secrets: %+v", h.channels[0])
 	}
 
@@ -170,8 +173,8 @@ func TestNotificationsCRUDMaskingRBACAndAudit(t *testing.T) {
 			t.Fatalf("missing security audit action %s in %s", act, auditText)
 		}
 	}
-	if strings.Contains(auditText, "supersecretvalue12345") || strings.Contains(auditText, "sign-demo") {
-		t.Fatalf("secret leaked into audit log: %s", auditText)
+	if strings.Contains(auditText, hookPath) || strings.Contains(auditText, hookSigningKey) {
+		t.Fatal("secret leaked into audit log")
 	}
 }
 
@@ -221,9 +224,11 @@ func TestHubDispatchSeverityCooldownAndHourlyFuse(t *testing.T) {
 }
 
 func TestFeishuAppChannelCRUDAndMasking(t *testing.T) {
+	appID := syntheticTestCredential(11)
+	appCredential := syntheticTestCredential(15)
 	h, cookie, _ := makeAdminHub(t, nil)
 	handler := h.Handler()
-	req := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(`{"name":"Air App","type":"feishu","format":"app","token":"cli_demo1234","secret":"appsec01","chat_id":"oc_testchat123","severities":["P0","P1"],"max_per_hour":60}`))
+	req := httptest.NewRequest("POST", "/api/v1/settings/notifications", strings.NewReader(testRequestJSON(t, testNotificationRequest{Name: "Air App", Type: "feishu", Format: "app", AppID: appID, Credential: appCredential, ChatID: "oc_testchat123", Severities: []string{"P0", "P1"}, MaxPerHour: 60})))
 	req.AddCookie(cookie)
 	req.Header.Set("X-VPSGuard-Action", "1")
 	w := httptest.NewRecorder()
@@ -232,8 +237,8 @@ func TestFeishuAppChannelCRUDAndMasking(t *testing.T) {
 		t.Fatalf("create feishu app failed: %d %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	if strings.Contains(body, "cli_demo1234") || strings.Contains(body, "appsec01") || !strings.Contains(body, `"token_set":true`) || !strings.Contains(body, `"secret_set":true`) {
-		t.Fatalf("bad masking in response: %s", body)
+	if strings.Contains(body, appID) || strings.Contains(body, appCredential) || !strings.Contains(body, `"token_set":true`) || !strings.Contains(body, `"secret_set":true`) {
+		t.Fatal("bad masking in response")
 	}
 	id := h.channels[0].ID
 	// Update severities leaving token & secret blank preserves both credentials.
@@ -242,7 +247,7 @@ func TestFeishuAppChannelCRUDAndMasking(t *testing.T) {
 	upd.Header.Set("X-VPSGuard-Action", "1")
 	uw := httptest.NewRecorder()
 	handler.ServeHTTP(uw, upd)
-	if uw.Code != 200 || h.channels[0].Token != "cli_demo1234" || h.channels[0].Secret != "appsec01" {
+	if uw.Code != 200 || h.channels[0].Token != appID || h.channels[0].Secret != appCredential {
 		t.Fatalf("update failed or dropped creds: code=%d ch=%+v", uw.Code, h.channels[0])
 	}
 }
@@ -481,4 +486,16 @@ func TestSMSNotDelayedWhenFeishuGeoIPBlocks(t *testing.T) {
 			t.Fatalf("feishu channel did not finish batch %d after GeoIP unblocked", i+1)
 		}
 	}
+}
+
+type testNotificationRequest struct {
+	Name       string   `json:"name"`
+	Type       string   `json:"type"`
+	Format     string   `json:"format,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	Credential string   `json:"secret"`
+	AppID      string   `json:"token,omitempty"`
+	ChatID     string   `json:"chat_id,omitempty"`
+	Severities []string `json:"severities"`
+	MaxPerHour int      `json:"max_per_hour"`
 }

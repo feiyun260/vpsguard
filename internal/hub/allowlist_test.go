@@ -13,11 +13,12 @@ import (
 )
 
 func TestAllowlistSuppressionSyncAndPermanentBan(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -37,7 +38,7 @@ func TestAllowlistSuppressionSyncAndPermanentBan(t *testing.T) {
 
 	// Admin login.
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	cookie := loginW.Result().Cookies()[0]
 
 	// Overly broad CIDR MUST be rejected.

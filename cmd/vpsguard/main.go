@@ -30,7 +30,7 @@ import (
 
 const version = model.Version
 
-const usage = "usage: vpsguard <agent|hub|init|doctor|ban|unban|cleanup|status|test-notify|hash-password|version> [options]"
+const usage = "usage: vpsguard <agent|hub|init|quarantine-init|quarantine-restore|quarantine-verify|quarantine-resume|doctor|ban|unban|cleanup|status|test-notify|hash-password|version> [options]"
 
 func hashPassword(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("hash-password", flag.ContinueOnError)
@@ -41,14 +41,7 @@ func hashPassword(args []string, out io.Writer) error {
 	if flags.NArg() != 0 {
 		return errors.New("hash-password accepts no positional arguments")
 	}
-	var password string
-	if *stdin {
-		line, err := io.ReadAll(io.LimitReader(os.Stdin, 258))
-		if err != nil {
-			return err
-		}
-		password = strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
-	} else {
+	if !*stdin {
 		if fi, err := os.Stdin.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
 			return errors.New("stdin is not a terminal; use --stdin")
 		}
@@ -63,20 +56,20 @@ func hashPassword(args []string, out io.Writer) error {
 		}
 		defer exec.Command("stty", "echo").Run()
 		defer fmt.Fprintln(os.Stderr)
-		line, err := io.ReadAll(io.LimitReader(os.Stdin, 258))
-		if err != nil {
-			return err
-		}
-		password = strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
 	}
-	if len(password) < 8 || len(password) > 256 {
+	line, err := io.ReadAll(io.LimitReader(os.Stdin, 258))
+	if err != nil {
+		return err
+	}
+	passwordInput := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	if len(passwordInput) < 8 || len(passwordInput) > 256 {
 		return errors.New("password must be 8..256 bytes")
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return err
 	}
-	key, err := pbkdf2.Key(sha256.New, password, salt, 600000, 32)
+	key, err := pbkdf2.Key(sha256.New, passwordInput, salt, 600000, 32)
 	if err != nil {
 		return err
 	}
@@ -121,7 +114,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	switch command {
 	case "agent":
 		flags.BoolVar(&once, "once", false, "run one poll and exit")
-		flags.BoolVar(&dry, "dry-run", false, "do not modify firewall rules")
+		flags.BoolVar(&dry, "dry-run", false, "do not modify firewall rules or move files")
 	case "init", "doctor":
 		flags.StringVar(&mode, "mode", "agent", "agent or hub")
 	case "ban", "unban":
@@ -132,7 +125,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			flags.StringVar(&ttlText, "ttl", "", "duration, defaults to firewall.ttl")
 			flags.StringVar(&reason, "reason", "Operator-requested ban", "audit reason")
 		}
-	case "hub", "status", "cleanup", "test-notify":
+	case "hub", "status", "cleanup", "test-notify", "quarantine-init", "quarantine-restore", "quarantine-verify", "quarantine-resume":
 	default:
 		return errors.New(usage)
 	}
@@ -146,7 +139,12 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			return errors.New("exactly one IP address is required")
 		}
 	} else if flags.NArg() != 0 {
-		return errors.New("unexpected positional arguments")
+		if (command != "quarantine-restore" && command != "quarantine-verify") || flags.NArg() != 1 {
+			return errors.New("unexpected positional arguments")
+		}
+	}
+	if (command == "quarantine-restore" || command == "quarantine-verify") && flags.NArg() != 1 {
+		return errors.New("exactly one record ID is required")
 	}
 	if command == "init" {
 		if err := config.Init(*path, mode); err != nil {
@@ -162,6 +160,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	switch command {
 	case "agent":
 		return agent(ctx, cfg, once, dry, out, stderr)
+	case "quarantine-init", "quarantine-restore", "quarantine-verify", "quarantine-resume":
+		return engine.QuarantineAdmin(cfg, command, flags.Arg(0))
 	case "hub":
 		lock, err := store.Lock(cfg.StateDir, "hub")
 		if err != nil {

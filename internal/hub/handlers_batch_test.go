@@ -1187,11 +1187,12 @@ func TestCreateBatchActionsDefaultTTL(t *testing.T) {
 
 // TestBatchActionsHTTP tests the HTTP endpoint POST /api/v1/nodes/batch-actions.
 func TestBatchActionsHTTP(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 
 	h, err := Open(cfg)
 	if err != nil {
@@ -1231,7 +1232,7 @@ func TestBatchActionsHTTP(t *testing.T) {
 
 	// Admin login to get session cookie
 	loginW := httptest.NewRecorder()
-	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"admin","password":"testpass"}`)))
+	handler.ServeHTTP(loginW, httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(testRequestJSON(t, testLoginPayload{Username: "admin", Credential: adminPass}))))
 	cookie := loginW.Result().Cookies()[0]
 
 	// Create HTTP request body

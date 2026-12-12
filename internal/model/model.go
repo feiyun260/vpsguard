@@ -3,7 +3,7 @@ package model
 import "time"
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.6.3"
+const Version = "0.7.0"
 
 type LogLevel string
 
@@ -30,7 +30,13 @@ func IsBlockedHTTPStatus(status int) bool {
 	}
 }
 
+const StaticQuarantine = "STATIC_QUARANTINE"
+
 type EventEvidence struct {
+	ObservationID   string `json:"observation_id,omitempty"`
+	RecordID        string `json:"record_id,omitempty"`
+	Result          string `json:"result,omitempty"`
+	Count           int    `json:"count,omitempty"`
 	Method          string `json:"method,omitempty"`
 	Path            string `json:"path,omitempty"`
 	Status          int    `json:"status,omitempty"`

@@ -18,11 +18,12 @@ import (
 )
 
 func TestNodeRecordsEndpointAndIsolation(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	off := false
 	cfg.Hub.AutoArchiveScanNoise = &off
 	cfg.Hub.AutoArchiveVerifiedDeploy = &off
@@ -155,7 +156,7 @@ func TestNodeRecordsEndpointAndIsolation(t *testing.T) {
 	_ = f.Close()
 
 	// Admin cookie session for alert resolution & remote action commands.
-	loginBody, _ := json.Marshal(map[string]any{"username": "admin", "password": "testpass"})
+	loginBody, _ := json.Marshal(testLoginPayload{Username: "admin", Credential: adminPass})
 	loginResp, err := srv.Client().Post(srv.URL+"/api/v1/login", "application/json", bytes.NewReader(loginBody))
 	if err != nil {
 		t.Fatal(err)
@@ -522,11 +523,12 @@ func TestNodeRecordsAuditSpoofGuardOversizedJSONLAndReadOnlyGet(t *testing.T) {
 }
 
 func TestNodeRecordsMultiNodeBatchAuditAndIndependentDispositions(t *testing.T) {
+	adminPass := syntheticTestCredential(15)
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
-	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, "testpass")}}
+	cfg.Hub.UIUsers = []config.UIUser{{Username: "admin", PasswordHash: makeTestPasswordHash(t, adminPass)}}
 	off := false
 	cfg.Hub.AutoArchiveScanNoise = &off
 	cfg.Hub.AutoArchiveVerifiedDeploy = &off
@@ -572,7 +574,7 @@ func TestNodeRecordsMultiNodeBatchAuditAndIndependentDispositions(t *testing.T) 
 	}
 
 	// Login and batch-resolve ALL 12 P2 alerts in one call.
-	loginBody, _ := json.Marshal(map[string]any{"username": "admin", "password": "testpass"})
+	loginBody, _ := json.Marshal(testLoginPayload{Username: "admin", Credential: adminPass})
 	loginResp, err := srv.Client().Post(srv.URL+"/api/v1/login", "application/json", bytes.NewReader(loginBody))
 	if err != nil {
 		t.Fatal(err)

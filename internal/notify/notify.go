@@ -267,6 +267,16 @@ func Client() *http.Client {
 }
 
 func Key(event model.Event) string {
+	if event.Rule == model.StaticQuarantine && event.Evidence != nil {
+		key := event.Rule + "|" + string(event.Severity) + "|" + event.Evidence.RecordID + "|" + event.Evidence.Action + "|" + event.Evidence.Result
+		if event.Evidence.Action != "stop" && event.Evidence.ObservationID != "" {
+			key += "|" + event.Evidence.ObservationID
+		}
+		return key
+	}
+	if event.Rule == "WEBSHELL_DROP" && event.Evidence != nil && event.Evidence.ObservationID != "" {
+		return event.Rule + "|" + event.Evidence.ObservationID
+	}
 	if event.Rule == "WEBSHELL_DROP" || event.Rule == "SSH_KEY_ADDED" {
 		// File and local key events have no source IP; distinct findings remain visible.
 		return event.Rule + "|" + event.Message
@@ -751,6 +761,15 @@ func feishuSanitizePath(raw string, maxBytes int) string {
 	return feishuCleanInline(strings.Join(parts, "/"), maxBytes)
 }
 
+func feishuPathHasQuery(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if hash := strings.IndexByte(s, '#'); hash >= 0 {
+		s = s[:hash]
+	}
+	q := strings.IndexByte(s, '?')
+	return q >= 0 && q+1 < len(s)
+}
+
 func feishuSeverityRank(s model.Severity) int {
 	switch s {
 	case model.P0:
@@ -868,7 +887,11 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 				}
 			}
 			if path := feishuSanitizePath(ev.Evidence.Path, 96); path != "" {
-				metaParts = append(metaParts, fmt.Sprintf("路径：`%s`", path))
+				if feishuPathHasQuery(ev.Evidence.Path) {
+					metaParts = append(metaParts, fmt.Sprintf("路径：`%s`（含查询参数，详情见看台）", path))
+				} else {
+					metaParts = append(metaParts, fmt.Sprintf("路径：`%s`", path))
+				}
 			}
 			if ev.Evidence.DeployVerified && ev.Evidence.GitCommit != "" {
 				metaParts = append(metaParts, fmt.Sprintf("发版：`已验 git 干净 (%s · %s)`", feishuCleanInline(ev.Evidence.GitCommit, 16), feishuCleanInline(ev.Evidence.FileOwner, 24)))
@@ -946,7 +969,10 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 }
 
 func sendFeishuApp(ctx context.Context, client *http.Client, base string, ch config.Channel, card map[string]any) error {
-	authBody, err := json.Marshal(map[string]string{"app_id": ch.Token, "app_secret": ch.Secret})
+	authBody, err := json.Marshal(struct {
+		AppID            string `json:"app_id"`
+		ClientCredential string `json:"app_secret"`
+	}{AppID: ch.Token, ClientCredential: ch.Secret})
 	if err != nil {
 		return err
 	}

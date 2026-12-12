@@ -77,14 +77,27 @@ func validGitCommitHex(raw string) bool {
 	return true
 }
 
-func validEventEvidence(ev *model.EventEvidence) bool {
+func validEventEvidence(rule string, ev *model.EventEvidence) bool {
 	if ev == nil {
-		return true
+		return rule != model.StaticQuarantine
 	}
 	if len(ev.Method) > 16 || len(ev.Path) > 256 || ev.Status < 0 || ev.Status > 599 || ev.Bytes < 0 {
 		return false
 	}
-	if !slices.Contains([]string{"", "banned", "dry_run", "protected", "alert_only"}, ev.Action) {
+	if ev.ObservationID != "" {
+		b, e := hex.DecodeString(ev.ObservationID)
+		if (rule != model.StaticQuarantine && rule != "WEBSHELL_DROP") || e != nil || len(b) != 16 || hex.EncodeToString(b) != ev.ObservationID {
+			return false
+		}
+	}
+	if rule == model.StaticQuarantine {
+		if (ev.Action != "stop" && ev.Action != "inspect") ||
+			(ev.RecordID != "-" && (len(ev.RecordID) != 32 || strings.Trim(ev.RecordID, "0123456789abcdef") != "")) ||
+			len(ev.Result) == 0 || len(ev.Result) > 32 || strings.Trim(ev.Result, "abcdefghijklmnopqrstuvwxyz_") != "" ||
+			ev.Count < 1 || ev.Count > 1000 {
+			return false
+		}
+	} else if ev.RecordID != "" || ev.Result != "" || ev.Count != 0 || !slices.Contains([]string{"", "banned", "dry_run", "protected", "alert_only"}, ev.Action) {
 		return false
 	}
 	if !validFileOwner(ev.FileOwner) || !validGitCommitHex(ev.GitCommit) {

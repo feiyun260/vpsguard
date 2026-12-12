@@ -26,32 +26,34 @@ const (
 )
 
 type Config struct {
-	NodeID             string    `json:"node_id"`
-	Alias              string    `json:"alias,omitempty"`
-	Group              string    `json:"group,omitempty"`
-	BaotaAlias         bool      `json:"baota_alias,omitempty"`
-	StateDir           string    `json:"state_dir"`
-	PollInterval       string    `json:"poll_interval"`
-	MaxLogBytes        int       `json:"max_log_bytes"`
-	NginxLogs          []string  `json:"nginx_logs"`
-	SSHLogs            []string  `json:"ssh_logs"`
-	SSHKeyOnly         bool      `json:"ssh_key_only"`
-	SSHKeyAllow        []string  `json:"ssh_key_allow"`
-	AuthorizedKeys     []string  `json:"authorized_keys"`
-	WebRoots           []string  `json:"web_roots"`
-	WebExcludeDirs     []string  `json:"web_exclude_dirs,omitempty"`
-	WebWindow          string    `json:"web_window"`
-	AdminPaths         []string  `json:"admin_paths"`
-	Window             string    `json:"window"`
-	AdminThreshold     int       `json:"admin_threshold"`
-	ScanThreshold      int       `json:"scan_threshold"`
-	SensitiveThreshold int       `json:"sensitive_threshold"`
-	SSHThreshold       int       `json:"ssh_threshold"`
-	IgnoreIPs          []string  `json:"ignore_ips,omitempty"`
-	Firewall           Firewall  `json:"firewall"`
-	Cooldown           string    `json:"cooldown"`
-	Notifications      []Channel `json:"notifications"`
-	Hub                Hub       `json:"hub"`
+	NodeID             string             `json:"node_id"`
+	Alias              string             `json:"alias,omitempty"`
+	Group              string             `json:"group,omitempty"`
+	BaotaAlias         bool               `json:"baota_alias,omitempty"`
+	StateDir           string             `json:"state_dir"`
+	PollInterval       string             `json:"poll_interval"`
+	MaxLogBytes        int                `json:"max_log_bytes"`
+	NginxLogs          []string           `json:"nginx_logs"`
+	SSHLogs            []string           `json:"ssh_logs"`
+	SSHKeyOnly         bool               `json:"ssh_key_only"`
+	SSHKeyAllow        []string           `json:"ssh_key_allow"`
+	AuthorizedKeys     []string           `json:"authorized_keys"`
+	WebRoots           []string           `json:"web_roots"`
+	QuarantineTargets  []QuarantineTarget `json:"quarantine_targets,omitempty"`
+	QuarantinePaused   bool               `json:"quarantine_paused,omitempty"`
+	WebExcludeDirs     []string           `json:"web_exclude_dirs,omitempty"`
+	WebWindow          string             `json:"web_window"`
+	AdminPaths         []string           `json:"admin_paths"`
+	Window             string             `json:"window"`
+	AdminThreshold     int                `json:"admin_threshold"`
+	ScanThreshold      int                `json:"scan_threshold"`
+	SensitiveThreshold int                `json:"sensitive_threshold"`
+	SSHThreshold       int                `json:"ssh_threshold"`
+	IgnoreIPs          []string           `json:"ignore_ips,omitempty"`
+	Firewall           Firewall           `json:"firewall"`
+	Cooldown           string             `json:"cooldown"`
+	Notifications      []Channel          `json:"notifications"`
+	Hub                Hub                `json:"hub"`
 }
 
 type Firewall struct {
@@ -266,6 +268,11 @@ func Load(path string) (Config, error) {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return cfg, errors.New("configuration must contain one JSON object")
 	}
+	if len(cfg.QuarantineTargets) > 0 {
+		if err := trustedQuarantineConfig(path, info); err != nil {
+			return cfg, err
+		}
+	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -298,6 +305,9 @@ func HTTPURL(value string) bool {
 }
 
 func (c Config) Validate() error {
+	if err := c.validateTargets(); err != nil {
+		return err
+	}
 	if !ValidNode(c.NodeID) || len(c.Alias) > 256 || (c.Group != "" && !ValidGroupName(c.Group)) || strings.TrimSpace(c.StateDir) == "" {
 		return errors.New("invalid node_id, alias, group or state_dir")
 	}

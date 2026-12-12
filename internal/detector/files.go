@@ -129,6 +129,12 @@ type fileID struct {
 	ino uint64
 }
 
+// ObservationID separates directory entries (including hard links) and revisions.
+// Only the truncated digest is sent; no path, content or credential leaves the node.
+func ObservationID(local string, dev, ino uint64, change, size int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%x:%x:%d:%d:%s", dev, ino, change, size, local)))
+	return fmt.Sprintf("%x", sum[:16])
+}
 func fileIdentity(info os.FileInfo) (fileID, bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -138,6 +144,11 @@ func fileIdentity(info os.FileInfo) (fileID, bool) {
 }
 
 func ScanWeb(ctx context.Context, rootName string, window time.Duration, now time.Time, previous map[string]FileMark, excludeDirs []string, emit func(model.Event)) error {
+	return ScanWebRedacted(ctx, rootName, window, now, previous, excludeDirs, nil, emit)
+}
+
+// ScanWebRedacted retains normal inspection while hiding private static-tree paths.
+func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration, now time.Time, previous map[string]FileMark, excludeDirs []string, dedicated map[string]bool, emit func(model.Event)) error {
 	root, err := os.OpenRoot(rootName)
 	if err != nil {
 		return err
@@ -262,6 +273,19 @@ func ScanWeb(ctx context.Context, rootName string, window time.Duration, now tim
 					level, detail = model.P0, "Recently changed executable script contains a dangerous function"
 				}
 				ev := Event(now, WebshellDrop, level, "", fmt.Sprintf("%s: %q", detail, name))
+				private := false
+				for tree := range dedicated {
+					if strings.HasPrefix(filepath.Join(cleanRoot, name), tree+string(filepath.Separator)) {
+						private = true
+						break
+					}
+				}
+				if private {
+					ev.Message = "Changed executable in private static tree"
+					ev.Evidence = &model.EventEvidence{ObservationID: ObservationID(key+"\x00"+mark.Digest, mark.Dev, mark.Ino, mark.MTime, mark.Size)}
+					emit(ev)
+					continue
+				}
 				owner, verified, commit := verifyGitCleanDeploy(ctx, root, cleanRoot, name, fileInfo, gitBlobSHA, complete, uidCache, repoCache, &totalBlobs)
 				ev.Evidence = &model.EventEvidence{
 					FileOwner:      owner,
