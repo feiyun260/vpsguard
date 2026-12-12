@@ -34,7 +34,10 @@ type channelRuntime struct {
 	lastStatus string
 	lastError  string
 	sentTimes  []time.Time
-	lastTest   time.Time
+	// swarmSentTimes is a separate budget for synthesized SCAN_SWARM digests so an
+	// aggregate can never spend a slot that a raw P0 notification needs.
+	swarmSentTimes []time.Time
+	lastTest       time.Time
 }
 
 type channelView struct {
@@ -57,6 +60,9 @@ type channelView struct {
 	LastStatus    string            `json:"last_status"`
 	LastError     string            `json:"last_error,omitempty"`
 	SentThisHour  int               `json:"sent_this_hour"`
+	// SwarmSentThisHour reports the separate aggregate budget, so the channel's
+	// total can reach up to 2x max_per_hour by design.
+	SwarmSentThisHour int `json:"swarm_sent_this_hour,omitempty"`
 
 	DedupByNodeIP            bool `json:"dedup_by_node_ip"`
 	CooldownSeconds          int  `json:"cooldown_seconds"`
@@ -294,6 +300,13 @@ func (h *Hub) channelViewsLocked(now time.Time) []channelView {
 				}
 			}
 			v.SentThisHour = count
+			swarmCount := 0
+			for _, t := range st.swarmSentTimes {
+				if now.Sub(t) < time.Hour {
+					swarmCount++
+				}
+			}
+			v.SwarmSentThisHour = swarmCount
 		}
 		out = append(out, v)
 	}
@@ -752,7 +765,11 @@ func isFeishuChannelType(t string) bool {
 }
 
 func (h *Hub) enqueueNotify(events []model.Event) {
-	if len(events) == 0 || (h.notifyCh == nil && h.feishuNotifyCh == nil) {
+	if len(events) == 0 {
+		return
+	}
+	swarmOnly := isSwarmOnlyBatch(events) && h.swarmNotifyCh != nil && h.swarmFeishuNotifyCh != nil
+	if !swarmOnly && h.notifyCh == nil && h.feishuNotifyCh == nil {
 		return
 	}
 	cloned := make([]model.Event, len(events))
@@ -764,17 +781,21 @@ func (h *Hub) enqueueNotify(events []model.Event) {
 		cloned[i] = ev
 	}
 	h.mu.Unlock()
-	if h.notifyCh != nil {
+	plainCh, feishuCh := h.notifyCh, h.feishuNotifyCh
+	if swarmOnly {
+		plainCh, feishuCh = h.swarmNotifyCh, h.swarmFeishuNotifyCh
+	}
+	if plainCh != nil {
 		select {
-		case h.notifyCh <- cloned:
+		case plainCh <- cloned:
 		default:
 			logError(errors.New("notification queue full; dropping event batch"))
 		}
 	}
-	if h.feishuNotifyCh != nil {
+	if feishuCh != nil {
 		feishuCopy := append([]model.Event(nil), cloned...)
 		select {
-		case h.feishuNotifyCh <- feishuCopy:
+		case feishuCh <- feishuCopy:
 		default:
 			logError(errors.New("feishu notification queue full; dropping event batch"))
 		}
@@ -788,6 +809,8 @@ func (h *Hub) notifyWorker(ctx context.Context, logFn func(error)) {
 			return
 		case batch := <-h.notifyCh:
 			h.dispatchFilteredNotifications(ctx, batch, time.Now().UTC(), logFn, notifyNonFeishuOnly)
+		case batch := <-h.swarmNotifyCh:
+			h.dispatchFilteredNotifications(ctx, batch, time.Now().UTC(), logFn, notifyNonFeishuOnly)
 		}
 	}
 }
@@ -798,6 +821,8 @@ func (h *Hub) feishuNotifyWorker(ctx context.Context, logFn func(error)) {
 		case <-ctx.Done():
 			return
 		case batch := <-h.feishuNotifyCh:
+			h.dispatchFilteredNotifications(ctx, batch, time.Now().UTC(), logFn, notifyFeishuOnly)
+		case batch := <-h.swarmFeishuNotifyCh:
 			h.dispatchFilteredNotifications(ctx, batch, time.Now().UTC(), logFn, notifyFeishuOnly)
 		}
 	}
@@ -810,6 +835,20 @@ const (
 	notifyNonFeishuOnly
 	notifyFeishuOnly
 )
+
+// isSwarmOnlyBatch reports whether every event in the batch is a synthesized
+// aggregate, which is charged to the channel's separate swarm budget.
+func isSwarmOnlyBatch(events []model.Event) bool {
+	if len(events) == 0 {
+		return false
+	}
+	for _, ev := range events {
+		if ev.Rule != SwarmRule {
+			return false
+		}
+	}
+	return true
+}
 
 func (h *Hub) dispatchNotifications(ctx context.Context, events []model.Event, now time.Time, logFn func(error)) {
 	h.dispatchFilteredNotifications(ctx, events, now, logFn, notifyAllChannels)
@@ -874,24 +913,28 @@ func (h *Hub) dispatchFilteredNotifications(ctx context.Context, events []model.
 			st = &channelRuntime{}
 			h.channelState[ch.ID] = st
 		}
-		recent := st.sentTimes[:0]
-		for _, t := range st.sentTimes {
+		bucket := &st.sentTimes
+		if isSwarmOnlyBatch(matched) {
+			bucket = &st.swarmSentTimes
+		}
+		recent := (*bucket)[:0]
+		for _, t := range *bucket {
 			if now.Sub(t) < time.Hour {
 				recent = append(recent, t)
 			}
 		}
-		st.sentTimes = recent
+		*bucket = recent
 		maxH := ch.MaxPerHour
 		if maxH <= 0 {
 			maxH = config.DefaultMaxPerHour(ch.Type)
 		}
-		if len(st.sentTimes) >= maxH {
+		if len(*bucket) >= maxH {
 			st.lastStatus = "rate_limited"
 			st.lastError = fmt.Sprintf("hourly limit (%d/h) reached", maxH)
 			continue
 		}
 		// Reserve the hourly slot before releasing notifyMu so concurrent batches cannot exceed maxH.
-		st.sentTimes = append(st.sentTimes, now)
+		*bucket = append(*bucket, now)
 		tasks = append(tasks, task{ch: ch, events: matched})
 	}
 	h.notifyMu.Unlock()
@@ -963,7 +1006,11 @@ func (h *Hub) dispatchFilteredNotifications(ctx context.Context, events []model.
 			st.lastStatus = "ok"
 			st.lastError = ""
 			for _, ev := range t.events {
-				table, key, _, _ := h.notificationCooldownLocked(t.ch, ev)
+				table, key, cw, _ := h.notificationCooldownLocked(t.ch, ev)
+				if cw <= 0 {
+					// Zero-window events (SCAN_SWARM) must not consume cooldown slots.
+					continue
+				}
 				if len(table) >= maxNotifyCooldownEntries {
 					_, exists := table[key]
 					if !exists || ev.Severity == model.P0 || !channelUsesOwnCooldown(t.ch) {

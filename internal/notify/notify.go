@@ -281,6 +281,15 @@ func Key(event model.Event) string {
 		// File and local key events have no source IP; distinct findings remain visible.
 		return event.Rule + "|" + event.Message
 	}
+	if event.Rule == model.ScanSwarm {
+		// No single source IP; the probed path is the identity so two swarms in one batch
+		// do not collapse into one notification.
+		path := ""
+		if event.Evidence != nil {
+			path = event.Evidence.Path
+		}
+		return event.Rule + "|" + path
+	}
 	if event.Rule == "SENSITIVE_PROBE" && (event.Evidence == nil || !model.IsBlockedHTTPStatus(event.Evidence.Status)) {
 		if event.Evidence != nil && 200 <= event.Evidence.Status && event.Evidence.Status < 300 {
 			return "SENSITIVE_PROBE|2xx|" + event.TargetIP
@@ -647,6 +656,8 @@ func feishuRuleLabel(rule string) string {
 	switch rule {
 	case "SQLI":
 		return "SQL 注入"
+	case model.ScanSwarm:
+		return "多源扫描聚集"
 	case "RCE":
 		return "远程命令执行"
 	case "WEBSHELL_DROP":

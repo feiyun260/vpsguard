@@ -116,6 +116,15 @@ func decodeKey(fields []string) string {
 
 var suspicious = regexp.MustCompile(`(?i)\b(?:eval|assert|base64_decode|system|passthru)\s*\(`)
 
+// ErrWebRootTooLarge marks a web root that exceeded the per-scan entry budget.
+// Callers must treat it as a coverage gap (file-change detection is off for that
+// root), never as a benign error: a silently aborted root reports zero webshells.
+var ErrWebRootTooLarge = errors.New("web root exceeds entry cap")
+
+// maxWebEntries bounds the number of directory entries visited per root so an
+// oversized root cannot peg a core. Variable only so tests can lower it.
+var maxWebEntries = 50000
+
 type FileMark struct {
 	Digest string `json:"digest"`
 	MTime  int64  `json:"mtime"`
@@ -195,8 +204,8 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 			batch, readErr := f.ReadDir(128)
 			for _, entry := range batch {
 				entries++
-				if entries > 50000 {
-					return errors.New("web root exceeds 50,000 entries per scan; configure narrower roots")
+				if entries > maxWebEntries {
+					return fmt.Errorf("%w: %s exceeds %d entries; configure narrower web_roots", ErrWebRootTooLarge, rootName, maxWebEntries)
 				}
 				if entry.Type()&fs.ModeSymlink != 0 {
 					continue

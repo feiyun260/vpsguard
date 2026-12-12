@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"vpsguard/internal/config"
@@ -207,13 +209,23 @@ func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]
 	for _, t := range cfg.QuarantineTargets {
 		owned[t.StaticDir] = true
 	}
+	var truncated int
 	for _, path := range cfg.WebRoots {
 		if ctx.Err() != nil {
 			break
 		}
 		if err := detector.ScanWebRedacted(ctx, path, window, now, s.Files, cfg.WebExcludeDirs, owned, f.add); err != nil {
+			if errors.Is(err, detector.ErrWebRootTooLarge) {
+				truncated++
+				continue
+			}
 			result = errors.Join(result, fmt.Errorf("scan web root %s: %w", path, err))
 		}
+	}
+	if truncated > 0 {
+		// Report incomplete coverage without forwarding any local root paths.
+		f.events = append(f.events, detector.Event(now, detector.WebScanLimit, model.P2, "",
+			fmt.Sprintf("Web scan incomplete: %d root(s) exceeded the entry cap; configure narrower web_roots", truncated)))
 	}
 	if f.dropped {
 		f.events = append(f.events, detector.Event(now, "EVENT_LIMIT", model.P0, "", "Findings exceeded the per-round event limit"))
@@ -266,6 +278,24 @@ func saveHubAllowlist(dir string, version string, entries []string) error {
 		Version: version,
 		Entries: clean,
 	})
+}
+
+// selfHosts lists the Hub hosts this node talks to or advertises. The firewall
+// guard resolves them so a node can never ban its own Hub, including the case
+// where the Hub address is the node's own NAT public address.
+func selfHosts(cfg config.Config) []string {
+	var hosts []string
+	for _, raw := range []string{cfg.Hub.URL, cfg.Hub.PublicURL} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Hostname() == "" {
+			continue
+		}
+		hosts = append(hosts, parsed.Hostname())
+	}
+	return hosts
 }
 
 func effectiveFirewallConfig(cfg config.Config, hubEntries []string) config.Firewall {
@@ -322,7 +352,7 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 		return Report{}, err
 	}
 	hubAllow := readHubAllowlist(cfg.StateDir)
-	manager, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry)
+	manager, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry, selfHosts(cfg))
 	if err != nil {
 		return Report{}, err
 	}
@@ -393,7 +423,7 @@ func Status(cfg config.Config) (Report, error) {
 		return Report{}, err
 	}
 	hubAllow := readHubAllowlist(cfg.StateDir)
-	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false)
+	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false, selfHosts(cfg))
 	if err != nil {
 		return Report{}, err
 	}
@@ -408,7 +438,7 @@ func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, t
 		return nil, err
 	}
 	hubAllow := readHubAllowlist(cfg.StateDir)
-	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false)
+	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false, selfHosts(cfg))
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}

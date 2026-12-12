@@ -51,8 +51,10 @@ type Manager struct {
 }
 
 // Open is called only while the caller holds the agent state lock.
-func Open(dir string, cfg config.Firewall, forceDry bool) (*Manager, error) {
-	guard, err := NewGuard(cfg.AllowIPs)
+// selfHosts lists the Hub hosts whose resolved addresses this node must never
+// ban; an empty list still protects the node's own interface addresses.
+func Open(dir string, cfg config.Firewall, forceDry bool, selfHosts []string) (*Manager, error) {
+	guard, err := NewGuard(cfg.AllowIPs, selfHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +141,9 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 			// Widening a live ban is a new, durable commitment: re-verify active SSH
 			// peers before making it irreversible.
 			if _, err := m.guard.Check(ctx, ip.String(), true); err != nil {
+				return nil, nil, err
+			}
+			if err := m.removeLegacySSH(ctx, ip, existing.Backend); err != nil {
 				return nil, nil, err
 			}
 			// Backend rules carry no TTL (expiry is reaped by the running agent),
@@ -257,6 +262,19 @@ func (m *Manager) Unban(ctx context.Context, raw string) error {
 	return nil
 }
 
+func (m *Manager) removeLegacySSH(ctx context.Context, ip netip.Addr, backend string) error {
+	target, err := m.resolve(backend)
+	if err != nil {
+		return err
+	}
+	if cleaner, ok := target.(interface {
+		removeLegacySSH(context.Context, netip.Addr) error
+	}); ok {
+		return cleaner.removeLegacySSH(ctx, ip)
+	}
+	return nil
+}
+
 func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 	if m.dry || len(m.state.Active) == 0 {
 		return nil
@@ -272,7 +290,16 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 		expired := !ban.Permanent && !ban.ExpiresAt.After(now)
 		if errors.Is(err, ErrProtected) || peers[ip] || expired {
 			result = errors.Join(result, m.Unban(ctx, ban.IP))
-		} else if err == nil && ban.Backend == "firewalld" && !ban.DryRun && inspectErr == nil {
+			continue
+		}
+		if ban.DryRun || !ip.IsValid() {
+			continue
+		}
+		if cleanErr := m.removeLegacySSH(ctx, ip, ban.Backend); cleanErr != nil {
+			result = errors.Join(result, fmt.Errorf("check legacy TCP/22 rule for %s via %s: %w", ip, ban.Backend, cleanErr))
+			continue
+		}
+		if err == nil && ban.Backend == "firewalld" && inspectErr == nil {
 			candidates = append(candidates, ip)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,6 +39,12 @@ func TestWebSignatures(t *testing.T) {
 		{"/search?q=1%3Bbenchmark%28", SQLI},
 		{"/search?q=into+dumpfile", SQLI},
 		{"/search?q=unIon%2F%2A%2A%2Fselect", SQLI},
+		{"/search?q=select+dining+table+%286+seats%29", ""},
+		{"/search?q=select+table+%28with+chairs%29", ""},
+		{"/search?q=SELECT+VERSION%28", SQLI},
+		{"/search?q=SELECT+PG_SLEEP%28", SQLI},
+		{"/search?q=how+to+use+version(x)", ""},
+		{"/search?q=cast(x)+and+convert(y)", ""},
 		{"/search?q=invokefunction", RCE},
 		{"/search?q=call_user_func%28", RCE},
 		{"/search?q=think%5Capp", RCE},
@@ -678,5 +685,25 @@ func TestScanWebDetectsInodeSwapWithIdenticalSizeAndMTime(t *testing.T) {
 	}
 	if marks[key].Ino == 0 {
 		t.Fatalf("legacy Ino==0 mark did not backfill inode: %+v", marks[key])
+	}
+}
+
+// A root over the entry budget must report a coverage gap, never look like a
+// clean scan: an aborted root reports zero webshells and hides real drops.
+func TestScanWebReportsEntryCap(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 5; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("a%d.php", i))
+		if err := os.WriteFile(name, []byte("<?php echo 1;"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := maxWebEntries
+	maxWebEntries = 3
+	t.Cleanup(func() { maxWebEntries = old })
+
+	err := ScanWeb(context.Background(), dir, time.Minute, time.Now(), map[string]FileMark{}, nil, func(model.Event) {})
+	if !errors.Is(err, ErrWebRootTooLarge) {
+		t.Fatalf("want ErrWebRootTooLarge, got %v", err)
 	}
 }

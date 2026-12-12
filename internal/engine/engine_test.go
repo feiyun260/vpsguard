@@ -51,6 +51,37 @@ func TestRoundCheckpointsAndReportsDryRun(t *testing.T) {
 	}
 }
 
+func TestWebScanLimitContinuesWithoutLeakingRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "private-site")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= 50000; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprint(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "example.php"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.WebRoots = []string{root, other}
+	cfg.StateDir = t.TempDir()
+	cfg.AuthorizedKeys, cfg.NginxLogs, cfg.SSHLogs = nil, nil, nil
+	s, err := readState(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := collect(context.Background(), cfg, s, time.Now())
+	if err != nil || len(events) != 2 || events[0].Rule != detector.WebshellDrop || events[1].Rule != "WEB_SCAN_LIMIT" || events[1].Severity != model.P2 {
+		t.Fatalf("want a finding from the second root and one coverage alert; got %v, %v", events, err)
+	}
+	if strings.Contains(events[1].Message, "private-site") || events[1].Evidence != nil {
+		t.Fatal("coverage alert exposed a private root")
+	}
+}
+
 func TestSensitiveProbeCooldownKeepsUnblockedResponses(t *testing.T) {
 	for _, separateRounds := range []bool{false, true} {
 		t.Run(fmt.Sprintf("separate_rounds=%t", separateRounds), func(t *testing.T) {

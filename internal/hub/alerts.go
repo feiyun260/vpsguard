@@ -243,6 +243,8 @@ type autoDisposeMatch struct {
 // evaluateAutoDisposition matches deterministic rules for an event under pol.
 // When postNotifyDelivered is false (ingest & PUT sweep), AutoResolveBannedP0 never matches
 // so live-banned P0 attacks stay open until at least one P0 notification channel confirms delivery.
+// Synthetic rules (SCAN_SWARM) intentionally match nothing: they carry no single source IP, so
+// no ban-based or deploy-based disposition may close them automatically.
 func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDelivered bool) (autoDisposeMatch, bool) {
 	if ev.Severity == model.P0 {
 		if postNotifyDelivered {

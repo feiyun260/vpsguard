@@ -3,6 +3,7 @@ package firewall
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -16,7 +17,7 @@ import (
 func TestGuardProtectsPrivateLocalCIDRAndSSH(t *testing.T) {
 	t.Setenv("SSH_CONNECTION", "192.0.2.140 40012 192.0.2.200 22")
 	t.Setenv("SSH_CLIENT", "192.0.2.141 40013 22")
-	g, err := NewGuard([]string{"198.51.100.0/24", "2001:db8:1::/48", "::ffff:203.0.113.0/120"})
+	g, err := NewGuard([]string{"198.51.100.0/24", "2001:db8:1::/48", "::ffff:203.0.113.0/120"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +42,82 @@ func TestGuardProtectsPrivateLocalCIDRAndSSH(t *testing.T) {
 	g.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, errors.New("unavailable") }
 	if _, err := g.Check(ctx, "192.0.2.3", true); err == nil {
 		t.Fatal("allowed live ban with unavailable SSH inspection")
+	}
+}
+
+func TestSelfAddressesProtectNodeAndHub(t *testing.T) {
+	restoreIfaces, restoreLookup := interfaceAddrs, lookupHost
+	t.Cleanup(func() { interfaceAddrs, lookupHost = restoreIfaces, restoreLookup })
+	interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("203.0.113.10"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+		}, nil
+	}
+	lookupHost = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "hub.example" {
+			return []netip.Addr{netip.MustParseAddr("198.51.100.7")}, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	ctx := context.Background()
+	self, err := SelfAddrs(ctx, []string{"hub.example", "203.0.113.99", "  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"203.0.113.10", "198.51.100.7", "203.0.113.99"} {
+		if !self[netip.MustParseAddr(want)] {
+			t.Fatalf("%s should be a protected self address: %v", want, self)
+		}
+	}
+	for _, skip := range []string{"10.0.0.5", "127.0.0.1"} {
+		if self[netip.MustParseAddr(skip)] {
+			t.Fatalf("%s is already statically protected: %v", skip, self)
+		}
+	}
+	g, err := NewGuard(nil, []string{"hub.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	for _, own := range []string{"203.0.113.10", "198.51.100.7"} {
+		if _, err := g.Check(ctx, own, false); !errors.Is(err, ErrProtected) {
+			t.Fatalf("%s should be protected as a self address: %v", own, err)
+		}
+	}
+	if _, err := g.Check(ctx, "192.0.2.77", false); err != nil {
+		t.Fatalf("unrelated address must stay bannable: %v", err)
+	}
+}
+
+func TestSelfResolverFailsClosedAndCaches(t *testing.T) {
+	restoreIfaces, restoreLookup := interfaceAddrs, lookupHost
+	t.Cleanup(func() { interfaceAddrs, lookupHost = restoreIfaces, restoreLookup })
+	interfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
+	lookups := 0
+	lookupHost = func(context.Context, string) ([]netip.Addr, error) {
+		lookups++
+		return nil, errors.New("resolver unavailable")
+	}
+	ctx := context.Background()
+	resolve := SelfResolver([]string{"hub.example"})
+	if _, err := resolve(ctx); err == nil {
+		t.Fatal("resolution failure must surface")
+	}
+	if _, err := resolve(ctx); err == nil {
+		t.Fatal("cached failure must surface")
+	}
+	if lookups != 1 {
+		t.Fatalf("failure was not cached: %d lookups", lookups)
+	}
+	g, err := NewGuard(nil, []string{"hub.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	if _, err := g.Check(ctx, "192.0.2.77", false); err == nil || errors.Is(err, ErrProtected) {
+		t.Fatalf("unknown self addresses must refuse the ban, not protect or allow it: %v", err)
 	}
 }
 
@@ -76,7 +153,7 @@ func TestManagerPersistenceTTLAndRateFuse(t *testing.T) {
 	fake := &memoryFirewall{active: make(map[netip.Addr]bool)}
 	open := func(dry bool) *Manager {
 		t.Helper()
-		manager, err := Open(dir, cfg, dry)
+		manager, err := Open(dir, cfg, dry, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,6 +208,32 @@ func TestManagerPersistenceTTLAndRateFuse(t *testing.T) {
 	}
 }
 
+func TestNewBansNeverInstallAnAllow(t *testing.T) {
+	for _, backendName := range []string{"ufw", "firewalld", "iptables"} {
+		t.Run(backendName, func(t *testing.T) {
+			b := backend{name: backendName, run: func(_ context.Context, bin string, args ...string) (string, error) {
+				cmd := strings.Join(args, " ")
+				if strings.Contains(cmd, "insert") && strings.Contains(cmd, "allow") || strings.Contains(cmd, "--add-rich-rule") && strings.HasSuffix(cmd, " accept") || strings.Contains(cmd, "-I VPSGUARD") && strings.HasSuffix(cmd, " ACCEPT") {
+					t.Errorf("ban bypasses existing SSH policy: %s %s", bin, cmd)
+				}
+				switch {
+				case cmd == "status numbered":
+					return "Status: active\n", nil
+				case cmd == "--get-active-zones", cmd == "--get-zones":
+					return "public\n", nil
+				case strings.Contains(cmd, "--query-rich-rule"):
+					return "no\n", commandStatus(1)
+				case strings.Contains(cmd, "-C VPSGUARD"):
+					return "", commandStatus(1)
+				default:
+					return "", nil
+				}
+			}}
+			_ = b.ban(context.Background(), netip.MustParseAddr("192.0.2.49"), func() error { return nil })
+		})
+	}
+}
+
 func TestUFWOwnershipAndArguments(t *testing.T) {
 	status := "Status: active\n"
 	var mutations [][]string
@@ -142,6 +245,9 @@ func TestUFWOwnershipAndArguments(t *testing.T) {
 			return status, nil
 		}
 		mutations = append(mutations, args)
+		if len(args) > 2 && args[1] == "delete" && args[2] == "allow" {
+			status = strings.ReplaceAll(status, "[ 2] 22/tcp ALLOW IN 192.0.2.21 # VPSGUARD\n", "")
+		}
 		return "", nil
 	}}
 	ctx := context.Background()
@@ -153,11 +259,15 @@ func TestUFWOwnershipAndArguments(t *testing.T) {
 	if err := b.unban(ctx, ip); err == nil || len(mutations) != 1 {
 		t.Fatal("unowned rule was actionable")
 	}
-	status = "Status: active\n[ 3] Anywhere DENY IN 192.0.2.21 # VPSGUARD\n"
+	status = "Status: active\n[ 3] Anywhere DENY IN 192.0.2.21 # VPSGUARD\n[ 2] 22/tcp ALLOW IN 192.0.2.21 # VPSGUARD\n"
 	if err := b.unban(ctx, ip); err != nil {
 		t.Fatal(err)
 	}
-	want := [][]string{{"insert", "1", "deny", "from", "192.0.2.21", "comment", "VPSGUARD"}, {"--force", "delete", "deny", "from", "192.0.2.21", "comment", "VPSGUARD"}}
+	want := [][]string{
+		{"insert", "1", "deny", "from", "192.0.2.21", "comment", "VPSGUARD"},
+		{"--force", "delete", "allow", "from", "192.0.2.21", "to", "any", "port", "22", "proto", "tcp", "comment", "VPSGUARD"},
+		{"--force", "delete", "deny", "from", "192.0.2.21", "comment", "VPSGUARD"},
+	}
 	if !reflect.DeepEqual(mutations, want) {
 		t.Fatalf("arguments: %v", mutations)
 	}
@@ -181,12 +291,20 @@ func TestProcFallbackPeerParsing(t *testing.T) {
 func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 	ctx := context.Background()
 	ip := netip.MustParseAddr("2001:db8::123")
-	present := false
 	before := func() error { return nil }
 
 	const chainAndHook = "-N VPSGUARD\n-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n"
+	rules := make(map[string]bool)
 	var commands []string
 	current := ""
+	// ruleKey renders a mutation as the rule it writes, ignoring the insert
+	// position, so -C, -A, -I and -D all address the same entry.
+	ruleKey := func(args []string) string {
+		if args[2] == "-I" {
+			return strings.Join(append([]string{args[3]}, args[5:]...), " ")
+		}
+		return strings.Join(args[3:], " ")
+	}
 	ipt := backend{name: "iptables", run: func(_ context.Context, bin string, args ...string) (string, error) {
 		if bin != "ip6tables" || len(args) < 3 || args[0] != "-w" {
 			t.Fatalf("unexpected iptables call: %s %v", bin, args)
@@ -195,20 +313,18 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 		case "-S":
 			return current, nil
 		case "-C":
-			if present {
+			if rules[ruleKey(args)] {
 				return "", nil
 			}
 			return "", commandStatus(1)
-		case "-N", "-I", "-A", "-D":
+		case "-N":
 			commands = append(commands, strings.Join(args[2:], " "))
-			switch args[2] {
-			case "-A":
-				present = true
-			case "-D":
-				if args[3] != "INPUT" {
-					present = false
-				}
-			}
+		case "-I", "-A":
+			commands = append(commands, strings.Join(args[2:], " "))
+			rules[ruleKey(args)] = true
+		case "-D":
+			commands = append(commands, strings.Join(args[2:], " "))
+			delete(rules, ruleKey(args))
 		default:
 			t.Fatalf("unexpected iptables action %q", args[2])
 		}
@@ -243,6 +359,23 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 	if err := ipt.ban(ctx, ip, before); err == nil || len(commands) != len(want) {
 		t.Fatal("mutated a chain with an unowned rule")
 	}
+	// The escape rule this package writes is recognised as owned, including the
+	// implicit -m tcp match iptables adds when it renders the chain.
+	current = chainAndHook + "-A VPSGUARD -s 2001:db8::50 -p tcp -m tcp --dport 22 -m comment --comment VPSGUARD -j ACCEPT\n"
+	if err := ipt.ban(ctx, ip, before); err != nil {
+		t.Fatalf("owned escape rule was rejected: %v", err)
+	}
+}
+
+func TestIPTablesRejectsLookalikeOwnership(t *testing.T) {
+	for _, rule := range []string{
+		"-A VPSGUARD -s 192.0.2.1 -m comment --comment VPSGUARD-other -j DROP",
+		"-A VPSGUARD -s 192.0.2.1 -p tcp -m tcp --dport 2200 -m comment --comment VPSGUARD -j ACCEPT",
+	} {
+		if ownedChainRule(rule) {
+			t.Errorf("unowned rule accepted: %s", rule)
+		}
+	}
 }
 
 func TestRemoteBanOnActiveBanReportsExistingTTL(t *testing.T) {
@@ -250,7 +383,7 @@ func TestRemoteBanOnActiveBanReportsExistingTTL(t *testing.T) {
 	cfg := config.Defaults().Firewall
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
-	m, err := Open(t.TempDir(), cfg, false)
+	m, err := Open(t.TempDir(), cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +420,7 @@ func TestRemotePermanentUpgradesLiveBanWithoutDuplicateRule(t *testing.T) {
 	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
 	open := func() *Manager {
 		t.Helper()
-		m, err := Open(dir, cfg, false)
+		m, err := Open(dir, cfg, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -329,7 +462,7 @@ func TestDryRunUpgradeKeepsStateUntouched(t *testing.T) {
 	cfg.DryRun = true
 	cfg.Backend = "iptables"
 	dir := t.TempDir()
-	m, err := Open(dir, cfg, true)
+	m, err := Open(dir, cfg, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +480,7 @@ func TestDryRunUpgradeKeepsStateUntouched(t *testing.T) {
 	if got := m.state.Active[live.IP]; got.Permanent || !got.ExpiresAt.Equal(live.ExpiresAt) {
 		t.Fatalf("dry-run upgrade must not mutate the record, state=%+v", got)
 	}
-	reopened, err := Open(dir, cfg, true)
+	reopened, err := Open(dir, cfg, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +495,7 @@ func TestStaleRecordIsReappliedInsteadOfPromoted(t *testing.T) {
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
 	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
-	m, err := Open(t.TempDir(), cfg, false)
+	m, err := Open(t.TempDir(), cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +523,7 @@ func TestFirewalldRebootDropsStaleRecordBeforePermanentUpgrade(t *testing.T) {
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
 	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
-	m, err := Open(t.TempDir(), cfg, false)
+	m, err := Open(t.TempDir(), cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +556,7 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	cfg := config.Defaults().Firewall
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
-	m, err := Open(dir, cfg, false)
+	m, err := Open(dir, cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +587,7 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	}
 	// Adding the IP to allowlist MUST still override and revoke the permanent ban on Reap.
 	cfg.AllowIPs = []string{"198.51.100.77"}
-	m2, err := Open(dir, cfg, false)
+	m2, err := Open(dir, cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +607,7 @@ func TestDryRunNeverSyncsFirewalldBoot(t *testing.T) {
 	cfg.DryRun = true
 	cfg.Backend = "iptables"
 	dir := t.TempDir()
-	m, err := Open(dir, cfg, true)
+	m, err := Open(dir, cfg, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

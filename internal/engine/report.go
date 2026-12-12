@@ -101,7 +101,7 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 		return err
 	}
 	hubAllow := readHubAllowlist(cfg.StateDir)
-	manager, openErr := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry)
+	manager, openErr := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry, selfHosts(cfg))
 	if openErr != nil {
 		_ = lock.Close()
 		return openErr
@@ -232,7 +232,7 @@ func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {
 	if len(sources) == 0 {
 		lines = append(lines, "warning: no configured log patterns matched")
 	}
-	guard, err := firewall.NewGuard(cfg.Firewall.AllowIPs)
+	guard, err := firewall.NewGuard(cfg.Firewall.AllowIPs, selfHosts(cfg))
 	if err != nil {
 		return lines, errors.Join(err, result)
 	}

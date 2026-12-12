@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ type firewalldMock struct {
 	added      map[string]int
 	failAfter  string
 	verifyMiss string
+	failRemove string
 }
 
 func (m *firewalldMock) run(_ context.Context, bin string, args ...string) (string, error) {
@@ -40,6 +42,13 @@ func (m *firewalldMock) run(_ context.Context, bin string, args ...string) (stri
 		return m.active, nil
 	case "--get-zones":
 		return m.configured, nil
+	case "--list-rich-rules":
+		var lines []string
+		for rule := range rules {
+			lines = append(lines, rule)
+		}
+		slices.Sort(lines)
+		return strings.Join(lines, "\n"), nil
 	case "--query-rich-rule":
 		m.queried[zone]++
 		if rules[args[1]] {
@@ -55,6 +64,9 @@ func (m *firewalldMock) run(_ context.Context, bin string, args ...string) (stri
 			return "", errors.New("simulated error after rule application")
 		}
 	case "--remove-rich-rule":
+		if args[1] == m.failRemove {
+			return "", errors.New("simulated removal failure")
+		}
 		delete(rules, args[1])
 	default:
 		m.t.Fatalf("unexpected firewalld arguments: %v", args)
@@ -76,33 +88,70 @@ func TestFirewalldMultipleZonesAndRollback(t *testing.T) {
 	ctx := context.Background()
 	ip := netip.MustParseAddr("2001:db8::123")
 	rule := richRule(ip)
+	rules := []string{richRule(ip)}
 	before := func() error { return nil }
 	if !strings.Contains(rule, `family="ipv6"`) || !strings.Contains(rule, `address="2001:db8::123"`) ||
 		!strings.HasSuffix(rule, `log prefix="VPSGUARD" limit value="1/m" drop`) {
 		t.Fatalf("bad IPv6 rich rule: %q", rule)
 	}
+	anyPresent := func(zone string) bool {
+		for _, owned := range rules {
+			if mock.rules[zone][owned] {
+				return true
+			}
+		}
+		return false
+	}
+	allPresent := func(zone string) bool {
+		for _, owned := range rules {
+			if !mock.rules[zone][owned] {
+				return false
+			}
+		}
+		return true
+	}
 	mock.failAfter = "public"
-	if err := fw.ban(ctx, ip, before); err == nil || mock.rules["external"][rule] || mock.rules["public"][rule] {
+	if err := fw.ban(ctx, ip, before); err == nil || anyPresent("external") || anyPresent("public") {
 		t.Fatalf("partial runtime addition was not rolled back: %v", err)
 	}
 	mock.failAfter, mock.verifyMiss = "", "public"
-	if err := fw.ban(ctx, ip, before); err == nil || mock.rules["external"][rule] || mock.rules["public"][rule] {
+	if err := fw.ban(ctx, ip, before); err == nil || anyPresent("external") || anyPresent("public") {
 		t.Fatalf("missing post-add readback was not rolled back: %v", err)
 	}
 	mock.verifyMiss = ""
-	if err := fw.ban(ctx, ip, before); err != nil || !mock.rules["external"][rule] || !mock.rules["public"][rule] {
+	if err := fw.ban(ctx, ip, before); err != nil || !allPresent("external") || !allPresent("public") {
 		t.Fatalf("multi-zone add: %v", err)
 	}
-	mock.rules["inactive"] = map[string]bool{rule: true}
-	if err := fw.unban(ctx, ip); err != nil || mock.rules["external"][rule] || mock.rules["public"][rule] || mock.rules["inactive"][rule] {
+	mock.rules["inactive"] = map[string]bool{}
+	for _, owned := range rules {
+		mock.rules["inactive"][owned] = true
+	}
+	if err := fw.unban(ctx, ip); err != nil || anyPresent("external") || anyPresent("public") || anyPresent("inactive") {
 		t.Fatalf("configured-zone cleanup: %v", err)
 	}
 	mock.active, mock.configured = "", ""
-	if err := fw.ban(ctx, ip, before); err != nil || !mock.rules[""][rule] {
+	if err := fw.ban(ctx, ip, before); err != nil || !allPresent("") {
 		t.Fatalf("default zone fallback: %v", err)
 	}
-	if err := fw.unban(ctx, ip); err != nil || mock.rules[""][rule] {
+	if err := fw.unban(ctx, ip); err != nil || anyPresent("") {
 		t.Fatalf("default zone cleanup: %v", err)
+	}
+}
+
+func TestFirewalldUnbanRemovesOnlyExactTrackedRules(t *testing.T) {
+	mock := newFirewalldMock(t)
+	fw := backend{name: "firewalld", run: mock.run}
+	ip := netip.MustParseAddr("192.0.2.31")
+	legacy, deny := legacyRichSSH(ip), richRule(ip)
+	unrelated := legacyRichSSH(netip.MustParseAddr("192.0.2.32"))
+	mock.rules["public"] = map[string]bool{legacy: true, deny: true, unrelated: true}
+	mock.failRemove = legacy
+	if err := fw.unban(context.Background(), ip); err == nil || !mock.rules["public"][deny] {
+		t.Fatalf("failed legacy removal must leave the deny intact: %v", err)
+	}
+	mock.failRemove = ""
+	if err := fw.unban(context.Background(), ip); err != nil || mock.rules["public"][legacy] || mock.rules["public"][deny] || !mock.rules["public"][unrelated] {
+		t.Fatalf("unban must remove both tracked rules and leave another source alone: %v", err)
 	}
 }
 
@@ -115,7 +164,7 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	boot := "first-boot"
 	open := func(dry bool) *Manager {
 		t.Helper()
-		manager, err := Open(dir, cfg, dry)
+		manager, err := Open(dir, cfg, dry, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -129,12 +178,25 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	now := time.Now()
 	manager := open(false)
 	ip := netip.MustParseAddr("192.0.2.31")
-	rule := richRule(ip)
+	rules := []string{richRule(ip)}
 	if ban, _, err := manager.Ban(ctx, ip.String(), "TEST", "test", time.Hour, now); err != nil || ban == nil {
 		t.Fatalf("seed runtime rule: %v", err)
 	}
-	delete(mock.rules["external"], rule)
-	delete(mock.rules["public"], rule)
+	drop := func() {
+		for _, rule := range rules {
+			delete(mock.rules["external"], rule)
+			delete(mock.rules["public"], rule)
+		}
+	}
+	present := func() bool {
+		for _, rule := range rules {
+			if !mock.rules["external"][rule] || !mock.rules["public"][rule] {
+				return false
+			}
+		}
+		return true
+	}
+	drop()
 	clear(mock.queried)
 	if err := open(true).Reap(ctx, now.Add(time.Minute)); err != nil || len(mock.queried) != 0 {
 		t.Fatalf("dry-run inspected or changed firewalld: %v", err)
@@ -148,27 +210,40 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 		}
 		return nil, nil
 	}
-	if err := manager.Reap(ctx, now.Add(time.Minute)); !errors.Is(err, ErrProtected) || mock.rules["external"][rule] || mock.rules["public"][rule] {
+	if err := manager.Reap(ctx, now.Add(time.Minute)); !errors.Is(err, ErrProtected) || present() {
 		t.Fatalf("reconciliation bypassed fresh SSH check: %v", err)
 	}
 	manager = open(false)
-	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil || !mock.rules["external"][rule] || !mock.rules["public"][rule] {
+	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil || !present() {
 		t.Fatalf("reload repair: %v", err)
 	}
+	legacy := legacyRichSSH(ip)
+	mock.rules["inactive"] = map[string]bool{legacy: true}
+	mock.rules["external"][legacy] = true
+	mock.failRemove = legacy
+	if err := manager.Reap(ctx, now.Add(time.Minute)); err == nil || !mock.rules["external"][legacy] || !present() {
+		t.Fatalf("failed legacy cleanup must surface and retain the drop: %v", err)
+	}
+	mock.failRemove = ""
+	other := strings.Replace(legacy, `priority="-101"`, `priority="-102"`, 1)
+	mock.rules["external"][other] = true
+	if err := manager.Reap(ctx, now.Add(time.Minute)); err == nil || !mock.rules["external"][other] || !mock.rules["external"][legacy] || !present() {
+		t.Fatalf("non-legacy allow must block cleanup without modifying the zone: %v", err)
+	}
+	delete(mock.rules["external"], other)
 	clear(mock.queried)
 	clear(mock.added)
 	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if mock.queried["external"] != 1 || mock.queried["public"] != 1 || len(mock.added) != 0 {
-		t.Fatalf("present rules should only be queried: queries=%v adds=%v", mock.queried, mock.added)
+	if mock.rules["external"][legacy] || mock.rules["inactive"][legacy] || !present() || len(mock.added) != 0 {
+		t.Fatalf("reap must remove legacy allows, including inactive zones, without recreating grants or dropping bans")
 	}
-	delete(mock.rules["external"], rule)
-	delete(mock.rules["public"], rule)
+	drop()
 	boot = "second-boot"
 	manager = open(false)
 	if err := manager.Reap(ctx, now.Add(2*time.Minute)); err != nil || len(manager.Active()) != 0 ||
-		mock.rules["external"][rule] || mock.rules["public"][rule] || len(open(false).Active()) != 0 {
+		present() || len(open(false).Active()) != 0 {
 		t.Fatalf("old runtime rules were resurrected after reboot: %v", err)
 	}
 }

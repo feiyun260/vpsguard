@@ -24,10 +24,11 @@ const (
 	SSHUnknownKey  = "SSH_UNKNOWN_KEY"
 	SSHKeyAdded    = "SSH_KEY_ADDED"
 	WebshellDrop   = "WEBSHELL_DROP"
+	WebScanLimit   = "WEB_SCAN_LIMIT"
 )
 
 var (
-	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark)\s*\(`)
+	sqli           = regexp.MustCompile(`(?i)\b(?:union\s+(?:all\s+)?select\b|into\s+(?:dump|out)file\b|(?:extractvalue|updatexml)\s*\()|(?:(?:\b[0-9]+|['")])\s*(?:\band\b|\bor\b)|\|\||&&|[;,]|(?:^|[='";])\s*select\b[^&#]*?|--)\s*(?:sleep|benchmark|pg_sleep)\s*\(|(?:^|[='";?])\s*select\s+(?:row_count|found_rows|version|user|database|schema|column|cast|convert)\s*\(|\btable\s*\(\s*[0-9]*\s*\)|(?:^|[='";?])\s*waitfor\s+delay\b`)
 	rce            = regexp.MustCompile(`(?i)\b(?:invokefunction|think\\+app|pearcmd)\b|\b(?:call_user_func(?:_array)?|base64_decode)\s*\(|\beval\s*\(\s*(?:\$|['"]|(?:base64_decode|gzinflate|str_rot13|chr)\s*\()|<\?php\b|(?:\.\./)+etc/(?:passwd|shadow)\b`)
 	sqlComment     = regexp.MustCompile(`/\*[^*]{0,512}\*/`)
 	nginx          = regexp.MustCompile(`^([^\s]+) \S+ \S+ \[([^\]]+)\] "([^\s"]+) ([^\s"]+) HTTP/[0-9.]+" ([0-9]{3})(?:\s+([0-9]+))?(?:\s|$)`)

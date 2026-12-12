@@ -274,12 +274,13 @@ const copy = {
   cleaned: ["清理已执行：移除 {0} 条，释放 {1}。", "Cleanup ran: {0} removed, {1} freed."],
   notifications: ["通知渠道", "Notifications"],
   notifyGuardTitle: ["看台统一代发全部节点告警与离线通知", "Centralized Hub notifications for all node alerts and offline events"],
-  notifyGuardNote: ["默认仅允许公网 HTTPS 地址（拦截内网与云元数据地址），已保存密钥脱敏隐藏，内置 5 分钟冷却去重与每小时发送上限熔断。", "Public HTTPS URLs only by default (blocks private/metadata IPs). Saved secrets are masked, with 5-minute dedup and hourly rate fuse."],
+  notifyGuardNote: ["默认仅允许公网 HTTPS 地址（拦截内网与云元数据地址），已保存密钥脱敏隐藏，内置 5 分钟冷却去重与每小时发送上限熔断（扫描聚合走独立额度，单通道每小时合计最多 2 倍上限）。", "Public HTTPS URLs only by default (blocks private/metadata IPs). Saved secrets are masked, with 5-minute dedup and hourly rate fuse; scan aggregates use a separate budget, so the combined total per channel is capped at 2x the limit per hour."],
   localAllowHint: ["本机只读白名单额外放行：{0}", "Host allowlisted local prefixes: {0}"],
   addChannel: ["新增通知渠道", "Add notification channel"], editChannel: ["编辑通知渠道：{0}", "Edit channel: {0}"],
   cancelEdit: ["取消编辑", "Cancel edit"], channelType: ["渠道类型", "Channel type"], channelName: ["渠道名称", "Channel name"],
   channelNamePh: ["例如：运维飞书群 / 紧急短信", "e.g. Ops Feishu / Urgent SMS"],
-  maxPerHour: ["每小时上限（条）", "Max per hour"], channelUrl: ["Webhook / 接口地址", "Webhook / Endpoint URL"],
+  maxPerHour: ["每小时上限（条/类：原始告警与扫描聚合各计）", "Max per hour (per class: alerts vs scan aggregates)"],
+  swarmBudgetSuffix: ["聚合", "aggregated"], channelUrl: ["Webhook / 接口地址", "Webhook / Endpoint URL"],
   channelUrlPh: ["https://hooks.example.com/...", "https://hooks.example.com/..."],
   keepSavedUrl: ["留空则沿用已保存地址：{0}", "Leave blank to keep saved URL: {0}"],
   feishuSecret: ["飞书加签密钥（可选）", "Feishu signing secret (optional)"],
@@ -315,7 +316,7 @@ const copy = {
   confirmDeleteNotify: ["确定要删除通知渠道「{0}」吗？", "Delete notification channel \"{0}\"?"],
   loading: ["正在加载…", "Loading…"], unavailable: ["数据暂不可用。", "Data unavailable."],
 };
-const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
+const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],SCAN_SWARM:["多源扫描聚集","Multi-source scan swarm"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
 const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],TRIAGE_POLICY_UPDATED:["修改告警自动处置策略","Update auto-disposition policy"],AUTO_TRIAGE_P0_CLOSED:["自动策略结单 P0 告警","Auto-disposition closed P0 alert"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],REMOTE_BAN_REQUESTED:["看台下发远程封禁","Remote ban queued"],REMOTE_UNBAN_REQUESTED:["看台下发远程解封","Remote unban queued"],REMOTE_ACTION_ACK:["节点回执远程指令","Remote action ack"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
 const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
@@ -1657,7 +1658,7 @@ function renderNotifications(){
       channelKindLabel(kind),
       mono(targetText),
       sevs,
-      mono(`${number(ch.sent_this_hour??0)} / ${number(ch.max_per_hour??0)}`),
+      mono(`${number(ch.sent_this_hour??0)} / ${number(ch.max_per_hour??0)}${ch.swarm_sent_this_hour?`  +${number(ch.swarm_sent_this_hour)} ${t("swarmBudgetSuffix")}`:""}`),
       statusCell,
       ops,
     ];

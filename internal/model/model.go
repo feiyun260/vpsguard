@@ -3,7 +3,10 @@ package model
 import "time"
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.7.0"
+const Version = "0.7.1"
+
+// ScanSwarm is a Hub-synthesized cross-source event, never an agent rule.
+const ScanSwarm = "SCAN_SWARM"
 
 type LogLevel string
 

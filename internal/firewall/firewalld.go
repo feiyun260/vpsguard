@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -16,6 +18,15 @@ func richRule(ip netip.Addr) string {
 	}
 	// Rich language binds limit to log here. The trailing drop is unconditional.
 	return fmt.Sprintf(`rule priority="-100" family="%s" source address="%s" log prefix="VPSGUARD" limit value="1/m" drop`, family, ip)
+}
+
+// legacyRichSSH is the exact historical allow, scoped to a tracked source and zone.
+func legacyRichSSH(ip netip.Addr) string {
+	family := "ipv6"
+	if ip.Is4() {
+		family = "ipv4"
+	}
+	return fmt.Sprintf(`rule priority="-101" family="%s" source address="%s" port port="22" protocol="tcp" accept`, family, ip)
 }
 
 func (b backend) activeZones(ctx context.Context) ([]string, error) {
@@ -57,13 +68,25 @@ func (b backend) hasRichRule(ctx context.Context, zone, rule string) (bool, erro
 }
 
 func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
+	if !add {
+		return b.firewalldRemove(ctx, ip, false)
+	}
+	if err := b.firewalldRemove(ctx, ip, true); err != nil {
+		return err
+	}
 	zones, err := b.activeZones(ctx)
 	if err != nil {
 		return err
 	}
-	rule := richRule(ip)
-	if add {
-		return b.addRichRule(ctx, zones, rule, before)
+	return b.addRichRules(ctx, zones, []string{richRule(ip)}, before)
+}
+
+var richSourceAddress = regexp.MustCompile(`(?:^| )source address="([^"]+)"(?: |$)`)
+
+func (b backend) firewalldRemove(ctx context.Context, ip netip.Addr, legacyOnly bool) error {
+	zones, err := b.activeZones(ctx)
+	if err != nil {
+		return err
 	}
 	// A zone can become inactive after the ban was applied. Clean up owned
 	// rules there as well so bringing the interface back cannot revive a ban.
@@ -74,8 +97,50 @@ func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before 
 	if configured := strings.Fields(out); len(configured) != 0 {
 		zones = configured
 	}
+	legacy := legacyRichSSH(ip)
+	var legacyZones []string
+	for _, zone := range zones {
+		out, err := b.zoneCommand(ctx, zone, "--list-rich-rules")
+		if err != nil {
+			return fmt.Errorf("inspect firewalld TCP/22 rules in zone %q: %w", zone, err)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if line == legacy {
+				legacyZones = append(legacyZones, zone)
+				continue
+			}
+			if !strings.Contains(line, `port port="22" protocol="tcp"`) || !strings.Contains(" "+line+" ", " accept ") {
+				continue
+			}
+			if m := richSourceAddress.FindStringSubmatch(line); m != nil {
+				addr, err := netip.ParseAddr(m[1])
+				if err != nil {
+					if prefix, prefixErr := netip.ParsePrefix(m[1]); prefixErr == nil && prefix.Bits() == prefix.Addr().BitLen() {
+						addr = prefix.Addr()
+					}
+				}
+				if addr.Unmap() == ip {
+					return fmt.Errorf("non-legacy TCP/22 firewalld accept for %s in zone %q; manual verification required", ip, zone)
+				}
+			}
+		}
+	}
+	for _, zone := range legacyZones {
+		if _, err := b.zoneCommand(ctx, zone, "--remove-rich-rule", legacy); err != nil {
+			return fmt.Errorf("remove legacy firewalld TCP/22 accept in zone %q: %w", zone, err)
+		}
+		if present, err := b.hasRichRule(ctx, zone, legacy); err != nil || present {
+			return errors.Join(err, fmt.Errorf("legacy firewalld TCP/22 accept removal not verified in zone %q", zone))
+		}
+		log.Printf("removed legacy VPSGuard TCP/22 accept for %s in firewalld zone %q", ip, zone)
+	}
+	if legacyOnly {
+		return nil
+	}
 	var result error
 	for _, zone := range zones {
+		rule := richRule(ip)
 		present, err := b.hasRichRule(ctx, zone, rule)
 		if err == nil && present {
 			_, err = b.zoneCommand(ctx, zone, "--remove-rich-rule", rule)
@@ -85,38 +150,46 @@ func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before 
 	return result
 }
 
-func (b backend) addRichRule(ctx context.Context, zones []string, rule string, before func() error) error {
-	var added []string
+type appliedRule struct {
+	zone string
+	rule string
+}
+
+func (b backend) addRichRules(ctx context.Context, zones, rules []string, before func() error) error {
+	var added []appliedRule
 	rollback := func(cause error) error {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		for _, zone := range added {
-			present, err := b.hasRichRule(cleanup, zone, rule)
+		for i := len(added) - 1; i >= 0; i-- {
+			entry := added[i]
+			present, err := b.hasRichRule(cleanup, entry.zone, entry.rule)
 			if err == nil && present {
-				_, err = b.zoneCommand(cleanup, zone, "--remove-rich-rule", rule)
+				_, err = b.zoneCommand(cleanup, entry.zone, "--remove-rich-rule", entry.rule)
 			}
 			cause = errors.Join(cause, err)
 		}
 		return cause
 	}
 	for _, zone := range zones {
-		present, err := b.hasRichRule(ctx, zone, rule)
-		if err != nil {
-			return rollback(err)
-		}
-		if present {
-			continue
-		}
-		if err := before(); err != nil {
-			return rollback(err)
-		}
-		// Journal the attempt before the call. A timeout may arrive after application.
-		added = append(added, zone)
-		if _, err := b.zoneCommand(ctx, zone, "--add-rich-rule", rule); err != nil {
-			return rollback(err)
-		}
-		if present, err := b.hasRichRule(ctx, zone, rule); !present || err != nil {
-			return rollback(errors.Join(err, fmt.Errorf("firewalld rule missing after adding in zone %q", zone)))
+		for _, rule := range rules {
+			present, err := b.hasRichRule(ctx, zone, rule)
+			if err != nil {
+				return rollback(err)
+			}
+			if present {
+				continue
+			}
+			if err := before(); err != nil {
+				return rollback(err)
+			}
+			// Journal the attempt before the call. A timeout may arrive after application.
+			added = append(added, appliedRule{zone: zone, rule: rule})
+			if _, err := b.zoneCommand(ctx, zone, "--add-rich-rule", rule); err != nil {
+				return rollback(err)
+			}
+			if present, err := b.hasRichRule(ctx, zone, rule); !present || err != nil {
+				return rollback(errors.Join(err, fmt.Errorf("firewalld rule missing after adding in zone %q", zone)))
+			}
 		}
 	}
 	return nil
@@ -129,9 +202,9 @@ func (b backend) reconcileRichRules(ctx context.Context, ips []netip.Addr, befor
 	}
 	var result error
 	for _, ip := range ips {
-		// addRichRule queries each zone through firewalld's rule parser
+		// addRichRules queries each zone through firewalld's rule parser
 		// before adding anything rather than comparing display strings.
-		result = errors.Join(result, b.addRichRule(ctx, zones, richRule(ip), func() error { return before(ip) }))
+		result = errors.Join(result, b.addRichRules(ctx, zones, []string{richRule(ip)}, func() error { return before(ip) }))
 	}
 	return result
 }
