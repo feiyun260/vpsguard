@@ -331,6 +331,9 @@ func (b backend) sweepLegacySSH(ctx context.Context, strictIP netip.Addr) error 
 			}
 			run := b.iptablesRunner(ctx, bin)
 			out, err := run("-S")
+			if err != nil && !strictIP.IsValid() && bin == "ip6tables" && unavailableIPv6Table(out, err) {
+				continue
+			}
 			if err == nil {
 				_, err = sweepIPTablesSSH(run, out)
 			}
@@ -339,6 +342,37 @@ func (b backend) sweepLegacySSH(ctx context.Context, strictIP netip.Addr) error 
 		return result
 	case "firewalld":
 		return b.sweepRichSSH(ctx, strictIP)
+	}
+	return nil
+}
+
+func unavailableIPv6Table(out string, err error) bool {
+	if strings.Contains(out, tag) {
+		return false
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(out + "\n" + err.Error())
+	if strings.Contains(msg, "permission denied") || strings.Contains(msg, "operation not permitted") {
+		return false
+	}
+	return strings.Contains(msg, "table does not exist") || strings.Contains(msg, "address family not supported")
+}
+
+func verifyIPTablesHooks(run func(...string) (string, error), hook int, want string) error {
+	listed, err := run("-S", "INPUT")
+	if err != nil {
+		return fmt.Errorf("read iptables INPUT jumps: %w", err)
+	}
+	var input []string
+	for _, line := range strings.Split(listed, "\n") {
+		if strings.HasPrefix(line, "-A INPUT ") {
+			input = append(input, line)
+		}
+	}
+	if len(input) <= hook || input[0] != want || input[hook] != want {
+		return errors.New("iptables INPUT jump positions changed; refusing positional delete")
 	}
 	return nil
 }
@@ -416,23 +450,18 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before f
 			return err
 		}
 		if hook != 0 {
+			want := "-A INPUT " + owner + " -j " + tag
+			if err := verifyIPTablesHooks(run, hook, want); err != nil {
+				return err
+			}
 			if _, err := run("-D", "INPUT", strconv.Itoa(hook+1)); err != nil {
 				// Delete the newly inserted jump only if readback shows both copies.
 				rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
 				retry := b.iptablesRunner(rollback, bin)
-				listed, inspectErr := retry("-S", "INPUT")
-				var input []string
-				for _, line := range strings.Split(listed, "\n") {
-					if strings.HasPrefix(line, "-A INPUT ") {
-						input = append(input, line)
-					}
-				}
-				want := "-A INPUT " + owner + " -j " + tag
-				if inspectErr == nil && len(input) > hook && input[0] == want && input[hook] == want {
+				inspectErr := verifyIPTablesHooks(retry, hook, want)
+				if inspectErr == nil {
 					_, inspectErr = retry("-D", "INPUT", "1")
-				} else if inspectErr == nil {
-					inspectErr = errors.New("cannot verify both jumps for safe rollback")
 				}
 				return errors.Join(err, inspectErr)
 			}

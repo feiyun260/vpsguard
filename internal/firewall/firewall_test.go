@@ -327,6 +327,9 @@ func TestIPTablesNamespaceAndHookPrecedence(t *testing.T) {
 		}
 		switch args[2] {
 		case "-S":
+			if len(args) == 4 && args[3] == "INPUT" {
+				return "-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n" + current, nil
+			}
 			return current, nil
 		case "-C":
 			if rules[ruleKey(args)] {
@@ -430,6 +433,65 @@ func TestIPTablesHookMoveFailsSafely(t *testing.T) {
 		if !retainLegacy && (len(changes) != 3 || changes[1] != "-D INPUT 3" || changes[2] != "-D INPUT 1") {
 			t.Fatalf("failed move must remove only the new hook: %v", changes)
 		}
+	}
+}
+
+func TestIPTablesHookPositionChangedBeforeDeletion(t *testing.T) {
+	const jump = "-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n"
+	const prior = "-A INPUT -p tcp -j ACCEPT\n"
+	const inserted = "-A INPUT -p udp -j DROP\n"
+	input := prior + jump
+	b := backend{name: "iptables", run: func(_ context.Context, _ string, args ...string) (string, error) {
+		switch cmd := strings.Join(args[2:], " "); {
+		case cmd == "-S":
+			return "-N VPSGUARD\n" + input, nil
+		case cmd == "-S INPUT":
+			return input, nil
+		case strings.HasPrefix(cmd, "-C "):
+			return "", commandStatus(1)
+		case strings.HasPrefix(cmd, "-I INPUT 1 "):
+			input = jump + prior + inserted + jump
+			return "", nil
+		default:
+			t.Fatalf("unexpected firewall mutation: %s", cmd)
+			return "", nil
+		}
+	}}
+	if err := b.ban(context.Background(), netip.MustParseAddr("192.0.2.51"), func() error { return nil }); err == nil || input != jump+prior+inserted+jump {
+		t.Fatalf("changed hook position must leave both jumps and return an error: %v", err)
+	}
+}
+
+func TestReapIgnoresOnlyUnavailableIPv6Table(t *testing.T) {
+	for _, fixture := range []struct {
+		name, output string
+		wantError    bool
+	}{
+		{"missing", "ip6tables: table does not exist", false},
+		{"permission", "ip6tables: Permission denied (you must be root)", true},
+		{"owned-chain", "-N VPSGUARD\nip6tables: table does not exist", true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			cfg := config.Defaults().Firewall
+			cfg.Backend, cfg.DryRun = "iptables", false
+			m, err := Open(t.TempDir(), cfg, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ipv6Checked bool
+			b := backend{name: "iptables", run: func(_ context.Context, bin string, args ...string) (string, error) {
+				if bin == "ip6tables" {
+					ipv6Checked = true
+					return fixture.output, commandStatus(3)
+				}
+				return "-P INPUT ACCEPT\n", nil
+			}}
+			m.selectBackend = func(context.Context, string) (Firewall, error) { return b, nil }
+			m.resolve = func(string) (Firewall, error) { return b, nil }
+			if err := m.Reap(context.Background(), time.Now()); !ipv6Checked || (err != nil) != fixture.wantError {
+				t.Fatalf("IPv6 checked=%v; Reap error=%v, want error=%v", ipv6Checked, err, fixture.wantError)
+			}
+		})
 	}
 }
 

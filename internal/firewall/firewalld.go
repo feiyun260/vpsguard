@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -82,6 +83,7 @@ func (b backend) firewalld(ctx context.Context, ip netip.Addr, add bool, before 
 }
 
 var richSourceAddress = regexp.MustCompile(`(?:^| )source address="([^"]+)"(?: |$)`)
+var loggedNonLegacyRichSSH sync.Map // 键为 zone 与完整规则，仅在进程内去重。
 
 func (b backend) configuredZones(ctx context.Context) ([]string, error) {
 	zones, err := b.activeZones(ctx)
@@ -142,7 +144,7 @@ func (b backend) sweepRichSSH(ctx context.Context, strictIP netip.Addr) error {
 			msg := fmt.Sprintf("skipping non-legacy TCP/22 firewalld accept for %s in zone %q", addr, zone)
 			if strictIP.IsValid() && addr.Unmap() == strictIP {
 				result = errors.Join(result, errors.New(msg))
-			} else {
+			} else if _, logged := loggedNonLegacyRichSSH.LoadOrStore([2]string{zone, line}, struct{}{}); !logged {
 				log.Print(msg)
 			}
 		}

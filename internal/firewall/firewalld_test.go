@@ -1,8 +1,10 @@
 package firewall
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/netip"
 	"slices"
 	"strings"
@@ -72,6 +74,28 @@ func (m *firewalldMock) run(_ context.Context, bin string, args ...string) (stri
 		m.t.Fatalf("unexpected firewalld arguments: %v", args)
 	}
 	return "success\n", nil
+}
+
+func TestFirewalldLogsNonLegacyAllowOnce(t *testing.T) {
+	mock := newFirewalldMock(t)
+	ip := netip.MustParseAddr("192.0.2.199")
+	rule := strings.Replace(legacyRichSSH(ip), `priority="-101"`, `priority="-102"`, 1)
+	mock.rules["public"] = map[string]bool{rule: true}
+	t.Cleanup(func() { loggedNonLegacyRichSSH.Delete([2]string{"public", rule}) })
+	b := backend{name: "firewalld", run: mock.run}
+	var output bytes.Buffer
+	logger := log.Default()
+	saved := logger.Writer()
+	t.Cleanup(func() { logger.SetOutput(saved) })
+	logger.SetOutput(&output)
+	for range 2 {
+		if err := b.sweepRichSSH(context.Background(), netip.Addr{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !mock.rules["public"][rule] || strings.Count(output.String(), "skipping non-legacy TCP/22") != 1 {
+		t.Fatalf("expected the rule left intact and one log: %s", &output)
+	}
 }
 
 func newFirewalldMock(t *testing.T) *firewalldMock {
