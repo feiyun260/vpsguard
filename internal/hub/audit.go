@@ -70,6 +70,12 @@ func (h *Hub) appendAuditChecked(level, action, actor, ip, result, detail string
 }
 
 func (h *Hub) appendAuditEntryChecked(level, action, actor, ip, result, detail string, nodes []string) error {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	return h.appendAuditEntryLocked(level, action, actor, ip, result, detail, nodes)
+}
+
+func (h *Hub) appendAuditEntryLocked(level, action, actor, ip, result, detail string, nodes []string) error {
 	var cleanNodes []string
 	if len(nodes) > 0 {
 		cleanNodes = make([]string, 0, len(nodes))
@@ -83,8 +89,6 @@ func (h *Hub) appendAuditEntryChecked(level, action, actor, ip, result, detail s
 		}
 	}
 	e := auditEntry{time.Now().UTC(), level, sanitizeAudit(action, 64), sanitizeAudit(actor, 64), sanitizeAudit(ip, 64), sanitizeAudit(result, 64), sanitizeAudit(detail, 256), cleanNodes}
-	h.logMu.Lock()
-	defer h.logMu.Unlock()
 	lock, lockErr := store.Lock(h.cfg.StateDir, "audit")
 	if lockErr != nil {
 		return lockErr

@@ -584,13 +584,13 @@ func (h *Hub) autoResolveDeliveredBannedP0(events []model.Event, now time.Time) 
 	return nil
 }
 
-func (h *Hub) recordP0AutoCloseAudit(ids []string) error {
+func (h *Hub) recordP0AutoCloseAuditLocked(ids []string) error {
 	// Record every single closed P0 event ID across bounded audit lines (never truncating IDs).
 	const chunkSize = 8
 	for start := 0; start < len(ids); start += chunkSize {
 		end := min(start+chunkSize, len(ids))
 		detail := fmt.Sprintf("count=%d total=%d ids=%s", end-start, len(ids), strings.Join(ids[start:end], ","))
-		if err := h.appendAuditChecked("security", "AUTO_TRIAGE_P0_CLOSED", "system", "127.0.0.1", "success", detail); err != nil {
+		if err := h.appendAuditEntryLocked("security", "AUTO_TRIAGE_P0_CLOSED", "system", "127.0.0.1", "success", detail, nil); err != nil {
 			return err
 		}
 	}
@@ -601,6 +601,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	matches := make(map[string]autoDisposeMatch)
 	blockedP0s := make(map[string]model.Event)
 	order := make([]string, 0)
+	hasP0Candidate := false
 	for _, ev := range events {
 		if !validEventID(ev.ID) {
 			continue
@@ -617,6 +618,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 			order = append(order, ev.ID)
 		}
 		matches[ev.ID] = m
+		hasP0Candidate = hasP0Candidate || m.isP0
 		if m.suppressNotify && isP0SQLIOrRCE(ev) {
 			blockedP0s[ev.ID] = ev
 		}
@@ -625,15 +627,19 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		return nil, nil, false
 	}
 
-	// Hold the policy generation through the disposition commit. For blocked
-	// P0 candidates, also serialize latest-ban validation with node updates.
-	// Lock order: alertMu -> triageMu -> mu. PUT releases triageMu before its sweep.
+	// Take the audit lock before the final TTL check. Keep the node snapshot
+	// stable from that check through audit and disposition commit.
+	// Lock order: alertMu -> triageMu -> logMu -> mu. PUT releases triageMu before its sweep.
 	h.alertMu.Lock()
 	defer h.alertMu.Unlock()
 	h.triageMu.Lock()
 	defer h.triageMu.Unlock()
 	if h.triageGen != expectedGen {
 		return nil, nil, true
+	}
+	if hasP0Candidate {
+		h.logMu.Lock()
+		defer h.logMu.Unlock()
 	}
 
 	next := maps.Clone(h.alertStates)
@@ -650,11 +656,9 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	checkedAt := time.Now().UTC()
 	for _, id := range order {
 		if _, exists := next[id]; exists {
-			delete(blockedP0s, id)
 			continue
 		}
 		if ev, ok := blockedP0s[id]; ok && !h.hasCurrentBlockedBannedP0Locked(ev, checkedAt) {
-			delete(blockedP0s, id)
 			continue
 		}
 		candidateIDs = append(candidateIDs, id)
@@ -662,7 +666,11 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 			p0CandidateIDs = append(p0CandidateIDs, id)
 		}
 	}
-	h.mu.Unlock()
+	if len(blockedP0s) > 0 {
+		defer h.mu.Unlock()
+	} else {
+		h.mu.Unlock()
+	}
 	if len(candidateIDs) == 0 {
 		return nil, nil, false
 	}
@@ -671,7 +679,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	// If security audit write fails (e.g. log cap / disk failure), fail closed on ALL P0 closures.
 	allowP0 := true
 	if len(p0CandidateIDs) > 0 {
-		if err := h.recordP0AutoCloseAudit(p0CandidateIDs); err != nil {
+		if err := h.recordP0AutoCloseAuditLocked(p0CandidateIDs); err != nil {
 			logError(fmt.Errorf("abort P0 auto-close due to security audit failure: %w", err))
 			allowP0 = false
 		}
@@ -679,18 +687,9 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 
 	archivedIDs := make(map[string]bool, len(candidateIDs))
 	suppressNotifyIDs := make(map[string]bool, len(candidateIDs))
-	if len(blockedP0s) > 0 && allowP0 {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-	}
-	commitTime := time.Now().UTC()
 	for _, id := range candidateIDs {
 		m := matches[id]
 		if m.isP0 && !allowP0 {
-			continue
-		}
-		// Audit writes can wait on disk or the log mutex while a timed ban expires.
-		if ev, ok := blockedP0s[id]; ok && !h.hasCurrentBlockedBannedP0Locked(ev, commitTime) {
 			continue
 		}
 		note := m.note

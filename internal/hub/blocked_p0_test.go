@@ -190,6 +190,91 @@ func TestBlockedP0RechecksTTLAfterWaitingForAlertLock(t *testing.T) {
 	}
 }
 
+func TestBlockedP0RejectedRecheckDoesNotWriteSuccessAudit(t *testing.T) {
+	h := newSwarmHub(t, func(cfg *config.Config) {
+		on := true
+		cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+	})
+	now := time.Now().UTC()
+	ev := blockedP0Event(now, "198.51.100.10", 403)
+	ev.NodeID, ev.ID = "node-a", "ev-wait-audit"
+	ev.Ban.ExpiresAt = now.Add(500 * time.Millisecond)
+	postP0Heartbeat(t, h, ev.NodeID, *ev.Ban)
+	if !h.appendSecurityEvent(ev) {
+		t.Fatal("failed to record fixture security evidence")
+	}
+	h.mu.Lock()
+	done := make(chan bool, 1)
+	go func() {
+		archived, suppressed := h.autoDisposeEvents([]model.Event{ev}, now, true)
+		done <- archived[ev.ID] || suppressed[ev.ID]
+	}()
+	// Observe the disposition holding the policy lock after it confirmed
+	// security evidence and while it cannot access current node state.
+	for h.triageMu.TryLock() {
+		h.triageMu.Unlock()
+		if time.Now().After(ev.Ban.ExpiresAt) {
+			h.mu.Unlock()
+			<-done
+			t.Fatal("disposition did not reach the lock gate before expiry")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Force a wait on the audit or state lock through the expiry boundary.
+	if h.logMu.TryLock() {
+		h.mu.Unlock()
+		<-time.After(time.Until(ev.Ban.ExpiresAt))
+		h.logMu.Unlock()
+	} else {
+		<-time.After(time.Until(ev.Ban.ExpiresAt))
+		h.mu.Unlock()
+	}
+	if <-done {
+		t.Fatal("expired ban must not archive or suppress the event")
+	}
+	for _, entry := range readAudit(h.auditPath("security")) {
+		if entry.Action == "AUTO_TRIAGE_P0_CLOSED" && strings.Contains(entry.Detail, ev.ID) {
+			t.Fatalf("rejected disposition recorded a successful auto-close: %+v", entry)
+		}
+	}
+}
+
+func TestBlockedP0AppliedUnbanWithOmittedBansKeepsNotification(t *testing.T) {
+	h := newSwarmHub(t, func(cfg *config.Config) {
+		on := true
+		cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+	})
+	now := time.Now().UTC()
+	ev := blockedP0Event(now, "198.51.100.10", 403)
+	postP0Heartbeat(t, h, "node-a", *ev.Ban)
+	cmd := model.NodeCommand{
+		ID: "cmd-fixture", NodeID: "node-a", Action: "unban", TargetIP: "::ffff:198.51.100.10",
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Minute), Status: "pending",
+	}
+	h.commands = []model.NodeCommand{cmd}
+	postP0Report(t, h, "/api/v1/commands/ack", model.CommandAck{
+		NodeID: cmd.NodeID, CommandID: cmd.ID, Status: "applied", Bans: []model.Ban{},
+	})
+	for _, node := range h.snapshot(now).Nodes {
+		if node.NodeID == cmd.NodeID && len(node.Bans) != 0 {
+			t.Fatalf("applied unban left a stale snapshot: %+v", node.Bans)
+		}
+	}
+	reopened, err := Open(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postP0Events(t, reopened, cmd.NodeID, ev)
+	for _, queue := range []chan []model.Event{reopened.notifyCh, reopened.feishuNotifyCh} {
+		if got := takeP0Batch(queue); len(got) != 1 || got[0].TargetIP != ev.TargetIP {
+			t.Fatalf("replayed P0 after applied unban must still notify: %+v", got)
+		}
+	}
+	if got := reopened.snapshot(now).Events[0]; got.Status != AlertOpen {
+		t.Fatalf("expected an open P0 after unban, got %+v", got)
+	}
+}
+
 func TestBlockedP0PolicyDisableWhileDispositionWaits(t *testing.T) {
 	h := newSwarmHub(t, func(cfg *config.Config) {
 		on := true
