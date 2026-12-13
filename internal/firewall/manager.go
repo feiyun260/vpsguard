@@ -187,14 +187,15 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 		case permanent && !existing.Permanent:
 			// Widening a live ban to permanent is a new, durable commitment that
 			// needs its own pending credential and independent rollback window, so
-			// an unconfirmed upgrade can still be revoked.
+			// an unconfirmed upgrade can still be revoked. It must NOT reuse an
+			// existing batch from the same Manager; a fresh batch ID is required.
 			if _, err := m.guard.Check(ctx, ip.String(), true); err != nil {
 				return nil, nil, err
 			}
 			if err := m.removeLegacySSH(ctx, ip, existing.Backend); err != nil {
 				return nil, nil, err
 			}
-			if err := m.armBatch(ctx); err != nil {
+			if err := m.newBatch(ctx); err != nil {
 				simulated := existing
 				simulated.Permanent, simulated.ExpiresAt, simulated.DryRun = true, time.Time{}, true
 				return &simulated, nil, err
@@ -204,11 +205,16 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 			// no duplicate kernel rule and no unban window.
 			upgraded := existing
 			upgraded.Permanent, upgraded.ExpiresAt = true, time.Time{}
+			priorPending, hadPending := m.state.Pending[ip.String()]
 			m.state.Pending[ip.String()] = m.batch
 			m.state.Active[ip.String()] = upgraded
 			if err := store.Write(m.path, m.state); err != nil {
 				m.state.Active[ip.String()] = existing
-				delete(m.state.Pending, ip.String())
+				if hadPending {
+					m.state.Pending[ip.String()] = priorPending
+				} else {
+					delete(m.state.Pending, ip.String())
+				}
 				m.Suspend(err)
 				return nil, nil, err
 			}
@@ -359,9 +365,9 @@ func (m *Manager) removeLegacySSH(ctx context.Context, ip netip.Addr, backend st
 
 // reconcilePending revokes any unconfirmed rule whose independent rollback
 // guarantee is gone: either its confirmation deadline has passed, or a reboot
-// changed the boot ID and the transient systemd timer no longer exists. It runs
-// in both live and dry-run modes so a restart can never strand a UFW rule that
-// survives the reboot but has no timer to undo it.
+// changed the boot ID (or the receipt has no Boot / the current boot ID is
+// unreadable). It runs in both live and dry-run modes so a restart can never
+// strand a UFW rule that survives the reboot but has no timer to undo it.
 func (m *Manager) reconcilePending(ctx context.Context, now time.Time) error {
 	if len(m.state.Pending) == 0 {
 		return nil
@@ -370,7 +376,7 @@ func (m *Manager) reconcilePending(ctx context.Context, now time.Time) error {
 	var result error
 	for ip, r := range m.state.Pending {
 		stale := !r.Deadline.After(now)
-		if !stale && r.Boot != "" && bootErr == nil && boot != r.Boot {
+		if !stale && (r.Boot == "" || bootErr != nil || boot != r.Boot) {
 			stale = true
 		}
 		if stale {

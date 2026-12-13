@@ -83,9 +83,6 @@ type Heartbeat struct {
 	DryRun           *bool  `json:"dry_run,omitempty"`
 	SupportsCommands bool   `json:"supports_commands,omitempty"`
 	AllowlistVersion string `json:"allowlist_version,omitempty"`
-	// AllowlistSyncSeq is the agent's monotonically increasing sync request
-	// generation, echoed by the Hub so out-of-order responses can be discarded.
-	AllowlistSyncSeq uint64 `json:"allowlist_sync_seq,omitempty"`
 }
 
 type NodeCommand struct {
@@ -108,9 +105,6 @@ type HeartbeatResponse struct {
 	Allowlist        []string      `json:"allowlist,omitempty"`
 	AllowlistVersion string        `json:"allowlist_version,omitempty"`
 	SyncAllowlist    bool          `json:"sync_allowlist,omitempty"`
-	// AllowlistSyncSeq echoes the request's generation so the agent can reject
-	// a stale out-of-order sync response.
-	AllowlistSyncSeq uint64 `json:"allowlist_sync_seq,omitempty"`
 }
 
 type CommandAck struct {

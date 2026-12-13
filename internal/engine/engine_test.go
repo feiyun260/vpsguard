@@ -318,3 +318,48 @@ func TestAllowlistSyncSeqPreventsStaleOverwrite(t *testing.T) {
 		t.Fatalf("fresher response rejected: %+v %v", read2, err)
 	}
 }
+
+func TestAllowlistSyncSeqDifferentSnapshotsNeverOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	verA := config.AllowlistVersion([]string{"192.0.2.1"})
+	verB := config.AllowlistVersion([]string{"192.0.2.2"})
+	// Apply snapshot A at seq 5.
+	if err := applyHubAllowlistSync(dir, verA, []string{"192.0.2.1"}, 5); err != nil {
+		t.Fatal(err)
+	}
+	// A different snapshot with the SAME sequence number must not overwrite.
+	if err := applyHubAllowlistSync(dir, verB, []string{"192.0.2.2"}, 5); err == nil {
+		t.Fatal("same-seq different snapshot accepted")
+	}
+	// A lower sequence number must not overwrite either.
+	if err := applyHubAllowlistSync(dir, verB, []string{"192.0.2.2"}, 4); err == nil {
+		t.Fatal("lower-seq different snapshot accepted")
+	}
+	read, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
+	if err != nil || len(read.Entries) != 1 || read.Entries[0] != "192.0.2.1" {
+		t.Fatalf("snapshot A was overwritten: %+v %v", read, err)
+	}
+	// A higher sequence applies the new snapshot.
+	if err := applyHubAllowlistSync(dir, verB, []string{"192.0.2.2"}, 6); err != nil {
+		t.Fatal(err)
+	}
+	read2, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
+	if err != nil || read2.SyncSeq != 6 || len(read2.Entries) != 1 || read2.Entries[0] != "192.0.2.2" {
+		t.Fatalf("snapshot B not applied: %+v %v", read2, err)
+	}
+}
+
+func TestAllocateSyncSeqIsStrictlyMonotonic(t *testing.T) {
+	dir := t.TempDir()
+	seen := map[uint64]bool{}
+	for i := 0; i < 8; i++ {
+		seq, err := allocateSyncSeq(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seq == 0 || seen[seq] {
+			t.Fatalf("non-monotonic sequence %d", seq)
+		}
+		seen[seq] = true
+	}
+}

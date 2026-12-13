@@ -395,7 +395,9 @@ func verifyIPTablesHooks(run func(...string) (string, error), hook int, want str
 
 // chainDropSources lists the source addresses of owned DROP rules already in
 // the VPSGUARD chain. Moving the shared jump to the front activates every one
-// of them, so each must be checked against protected sources first.
+// of them, so each must be checked against protected sources first. Both bare
+// IPs and /32 (IPv4) /128 (IPv6) prefixes are parsed; iptables normalises
+// single-host masks into prefix form in saved output.
 func chainDropSources(out string) []netip.Addr {
 	var sources []netip.Addr
 	for _, line := range strings.Split(out, "\n") {
@@ -406,6 +408,8 @@ func chainDropSources(out string) []netip.Addr {
 		if len(fields) >= 4 && fields[2] == "-s" {
 			if ip, err := ParseIP(fields[3]); err == nil {
 				sources = append(sources, ip)
+			} else if prefix, err := netip.ParsePrefix(fields[3]); err == nil && prefix.Bits() == prefix.Addr().BitLen() {
+				sources = append(sources, prefix.Addr().Unmap())
 			}
 		}
 	}

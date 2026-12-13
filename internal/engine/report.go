@@ -35,7 +35,17 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		if cacheErr != nil || cached.Entries == nil {
 			allowVer = "resync"
 		}
-		reqSeq := cached.SyncSeq + 1
+		// Allocate a strictly-increasing request sequence under the agent lock so
+		// concurrent or restarted heartbeats never reuse a number. The sequence is
+		// agent-local only: no new field is ever sent to the Hub.
+		var reqSeq uint64
+		var seqErr error
+		if lock, lerr := agentLock(cfg); lerr == nil {
+			reqSeq, seqErr = allocateSyncSeq(cfg.StateDir)
+			seqErr = errors.Join(seqErr, lock.Close())
+		} else {
+			seqErr = lerr
+		}
 		hbResp, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
 			NodeID:           cfg.NodeID,
 			Alias:            cfg.NodeAlias(),
@@ -44,13 +54,12 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 			DryRun:           &dry,
 			SupportsCommands: true,
 			AllowlistVersion: allowVer,
-			AllowlistSyncSeq: reqSeq,
 		})
 		hubErr = errors.Join(hubErr, err)
-		var syncErr error
-		if err == nil && hbResp.SyncAllowlist {
+		var syncErr error = seqErr
+		if err == nil && seqErr == nil && hbResp.SyncAllowlist {
 			if lock, lerr := agentLock(cfg); lerr == nil {
-				syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, hbResp.AllowlistSyncSeq), lock.Close())
+				syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, reqSeq), lock.Close())
 			} else {
 				syncErr = lerr
 			}

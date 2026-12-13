@@ -415,7 +415,6 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 				resp.SyncAllowlist = true
 				resp.AllowlistVersion = allowVer
 				resp.Allowlist = allowCIDRs
-				resp.AllowlistSyncSeq = hb.AllowlistSyncSeq
 			}
 			_ = json.NewEncoder(w).Encode(resp)
 			return

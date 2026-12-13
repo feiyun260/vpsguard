@@ -19,6 +19,7 @@ func openGuardedTest(dir string, cfg config.Firewall, dry bool, hosts []string) 
 		m.checkLive = func(context.Context) error { return nil }
 		m.arm = func(context.Context, string, string) error { return nil }
 		m.armed = func(context.Context, string) error { return nil }
+		m.bootID = func() (string, error) { return "test-boot", nil }
 	}
 	return m, err
 }
@@ -231,5 +232,72 @@ func TestPermanentUpgradeNeedsIndependentRollback(t *testing.T) {
 	// An unconfirmed upgrade is revoked by its rollback batch.
 	if err := open().rollback(ctx, pid); err != nil || len(fw.active) != 0 || len(open().Active()) != 0 {
 		t.Fatalf("unconfirmed upgrade not revoked: %v active=%v registry=%v", err, fw.active, open().Active())
+	}
+}
+
+func TestPermanentUpgradeForcesNewBatchOnSameManager(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	fw := &memoryFirewall{active: map[netip.Addr]bool{}}
+	m, err := openGuardedTest(t.TempDir(), cfg, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.selectBackend = func(context.Context, string) (Firewall, error) { return fw, nil }
+	m.resolve = func(string) (Firewall, error) { return fw, nil }
+
+	now := time.Now().UTC()
+	// A limited ban arms batch A on this same Manager.
+	limited, _, err := m.Ban(ctx, "198.51.100.97", "REMOTE_BAN", "scanner", time.Hour, now)
+	if err != nil || limited == nil {
+		t.Fatal(err)
+	}
+	batchA := m.Pending()[limited.IP].ID
+	// Upgrading to permanent on the SAME Manager must not reuse batch A.
+	upgraded, _, err := m.Ban(ctx, limited.IP, "REMOTE_BAN", "scanner", PermanentTTL, now.Add(time.Minute))
+	if err != nil || upgraded == nil || !upgraded.Permanent {
+		t.Fatalf("upgrade failed: %+v %v", upgraded, err)
+	}
+	batchB := m.Pending()[upgraded.IP].ID
+	if batchB == "" || batchB == batchA {
+		t.Fatalf("upgrade must force a fresh batch, got %q (limited) vs %q (permanent)", batchA, batchB)
+	}
+}
+
+func TestConfirmRejectsCrossBoot(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	fw := &memoryFirewall{active: map[netip.Addr]bool{}}
+	dir := t.TempDir()
+	m, err := openGuardedTest(dir, cfg, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	m.selectBackend = func(context.Context, string) (Firewall, error) { return fw, nil }
+	m.resolve = func(string) (Firewall, error) { return fw, nil }
+
+	now := time.Now().UTC()
+	if _, _, err := m.Ban(ctx, "198.51.100.98", "REMOTE_BAN", "scanner", time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	id := m.Pending()["198.51.100.98"].ID
+	// A manager on a different boot must refuse to confirm the old batch.
+	cross, err := openGuardedTest(dir, cfg, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cross.bootID = func() (string, error) { return "other-boot", nil }
+	if err := cross.Confirm(id, now); err == nil {
+		t.Fatal("cross-boot confirmation accepted")
+	}
+	// Confirming on the current boot still works.
+	if err := m.Confirm(id, now); err != nil {
+		t.Fatalf("same-boot confirmation rejected: %v", err)
 	}
 }

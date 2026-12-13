@@ -329,23 +329,45 @@ func saveHubAllowlist(dir string, version string, entries []string) error {
 	return store.Write(filepath.Join(dir, "hub_allowlist.json"), st)
 }
 
-// applyHubAllowlistSync persists a synced allowlist only when its generation is
-// not older than the one already applied, discarding stale out-of-order
-// heartbeat responses. It is called while holding the agent lock. A missing or
-// unreadable cache carries no trusted generation, so the freshly validated sync
-// replaces it (this is how a corrupted cache recovers).
-func applyHubAllowlistSync(dir string, version string, entries []string, seq uint64) error {
+// applyHubAllowlistSync persists a synced allowlist only when its request
+// sequence is strictly greater than the generation already applied, discarding
+// stale out-of-order heartbeat responses. It is called while holding the agent
+// lock. A missing or unreadable cache carries no trusted generation, so the
+// freshly validated sync replaces it (this is how a corrupted cache recovers).
+func applyHubAllowlistSync(dir string, version string, entries []string, reqSeq uint64) error {
 	st, err := checkedAllowlist(version, entries)
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(dir, "hub_allowlist.json")
 	current, readErr := readHubAllowlistFile(path)
-	if readErr == nil && seq < current.SyncSeq {
+	if readErr == nil && reqSeq <= current.SyncSeq {
 		return errors.New("stale allowlist sync response discarded")
 	}
-	st.SyncSeq = seq
+	st.SyncSeq = reqSeq
 	return store.Write(path, st)
+}
+
+// syncSeqCounter is persisted separately from the allowlist cache so that a
+// request sequence can be allocated even before the first valid sync lands.
+type syncSeqCounter struct {
+	Next uint64 `json:"next_seq"`
+}
+
+// allocateSyncSeq returns the next strictly-increasing request sequence. It is
+// called while holding the agent lock, so concurrent or restarted heartbeats
+// never reuse a number; the counter is persisted across process restarts.
+func allocateSyncSeq(dir string) (uint64, error) {
+	path := filepath.Join(dir, "hub_allowlist_seq.json")
+	var counter syncSeqCounter
+	if err := store.Read(path, &counter); err != nil {
+		return 0, err
+	}
+	counter.Next++
+	if err := store.Write(path, counter); err != nil {
+		return 0, err
+	}
+	return counter.Next, nil
 }
 
 // selfHosts lists the Hub hosts this node talks to or advertises. The firewall

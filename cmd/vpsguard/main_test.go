@@ -72,10 +72,13 @@ func TestRollbackCLIAndSimulationLatch(t *testing.T) {
 	if err := call("confirm", "--config", file, "bad"); err == nil {
 		t.Fatal("malformed batch confirmation")
 	}
+	// An empty batch ID is rejected regardless of directory state.
 	if err := call("rollback-batch", "--state-dir", dir, ""); err == nil {
 		t.Fatal("empty batch")
 	}
-	if err := call("rollback-batch", "--state-dir", dir, strings.Repeat("a", 32)); err != nil {
-		t.Fatal("stale timer must be harmless", err)
+	// A well-formed batch ID against a non-conforming state directory must fail
+	// closed rather than silently succeed.
+	if err := call("rollback-batch", "--state-dir", dir, strings.Repeat("a", 32)); err == nil {
+		t.Fatal("non-conforming state directory silently accepted")
 	}
 }

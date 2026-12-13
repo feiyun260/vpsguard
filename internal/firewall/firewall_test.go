@@ -498,6 +498,27 @@ func TestIPTablesJumpRefusedWhenProtectedChainDrop(t *testing.T) {
 	}
 }
 
+func TestChainDropSourcesParsesHostPrefixes(t *testing.T) {
+	out := "-A VPSGUARD -s 198.51.100.10/32 -m comment --comment VPSGUARD -j DROP\n" +
+		"-A VPSGUARD -s 2001:db8::5/128 -m comment --comment VPSGUARD -j DROP\n" +
+		"-A VPSGUARD -s 203.0.113.9 -m comment --comment VPSGUARD -j DROP\n" +
+		"-A VPSGUARD -s 198.51.100.0/24 -m comment --comment VPSGUARD -j DROP\n"
+	got := chainDropSources(out)
+	want := []netip.Addr{
+		netip.MustParseAddr("198.51.100.10"),
+		netip.MustParseAddr("2001:db8::5"),
+		netip.MustParseAddr("203.0.113.9"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("chainDropSources = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("chainDropSources[%d] = %v, want %v (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
 func TestReapIgnoresOnlyUnavailableIPv6Table(t *testing.T) {
 	for _, fixture := range []struct {
 		name, output string

@@ -115,19 +115,13 @@ func armRollback(ctx context.Context, dir, id string) error {
 		return err
 	}
 	// systemd expands specifiers. Do not pass paths whose meaning could change.
-	for _, p := range []string{dir, exe} {
-		if strings.ContainsAny(p, "%$\r\n") || !filepath.IsAbs(p) {
-			return errors.New("unsupported rollback path")
-		}
-		if canonical, e := filepath.EvalSymlinks(p); e != nil || canonical != p {
-			return errors.New("rollback path must be canonical")
-		}
+	if strings.ContainsAny(exe, "%$\r\n") || !filepath.IsAbs(exe) {
+		return errors.New("unsupported rollback path")
 	}
-	fi, err := os.Stat(dir)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0077 != 0 {
-		return errors.New("rollback requires private state directory")
+	if canonical, e := filepath.EvalSymlinks(exe); e != nil || canonical != exe {
+		return errors.New("rollback path must be canonical")
 	}
-	if err := verifyRollbackDir(dir, fi); err != nil {
+	if err := checkRollbackDir(dir); err != nil {
 		return err
 	}
 	// The transient unit is outside the agent cgroup. It requires neither the
@@ -136,6 +130,33 @@ func armRollback(ctx context.Context, dir, id string) error {
 		"--on-active="+strconv.Itoa(int(confirmationWindow/time.Second))+"s", "--timer-property=AccuracySec=1s",
 		"--property=Restart=on-failure", "--property=RestartSec=5s", "--", exe, "rollback-batch", "--state-dir", dir, id)
 	return err
+}
+
+// checkRollbackDir validates the state directory itself: a real (non-symlink),
+// root-owned 0700 directory outside temporary directories. It is used when
+// arming the timer, before the first bans.json is persisted.
+func checkRollbackDir(dir string) error {
+	if !filepath.IsAbs(dir) || strings.ContainsAny(dir, "%$\r\n") {
+		return errors.New("unsupported rollback path")
+	}
+	li, err := os.Lstat(dir)
+	if err != nil || !li.IsDir() || li.Mode()&os.ModeSymlink != 0 || li.Mode().Perm()&0077 != 0 {
+		return errors.New("rollback requires private state directory")
+	}
+	return verifyRollbackDir(dir, li)
+}
+
+// checkRollbackState additionally requires a real bans.json registry, so it is
+// used by RollbackBatch where the registry is actually read. Lstat (not Stat)
+// rejects a symlinked directory or registry without following it.
+func checkRollbackState(dir string) error {
+	if err := checkRollbackDir(dir); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "bans.json")); err != nil || !fi.Mode().IsRegular() {
+		return errors.New("rollback ban registry missing or invalid")
+	}
+	return nil
 }
 
 // verifyRollbackDir rejects state directories that a PrivateTmp=yes service
@@ -167,19 +188,29 @@ func (m *Manager) checkArmed(ctx context.Context, r Receipt) error {
 
 func (m *Manager) armBatch(ctx context.Context) error {
 	if m.batch.ID == "" {
-		var nonce [16]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
-			m.Suspend(err)
-			return err
-		}
-		m.batch = Receipt{ID: hex.EncodeToString(nonce[:]), Deadline: time.Now().UTC().Add(confirmationWindow)}
-		if err := m.arm(ctx, filepath.Dir(m.path), m.batch.ID); err != nil {
-			m.Suspend(fmt.Errorf("cannot arm independent rollback; simulation only: %w", err))
-			return m.suspended
-		}
-		if boot, err := m.bootID(); err == nil {
-			m.batch.Boot = boot
-		}
+		return m.newBatch(ctx)
+	}
+	return m.checkArmed(ctx, m.batch)
+}
+
+// newBatch always arms a fresh, independent rollback batch. The kernel boot ID
+// is read BEFORE arming: if it cannot be read, no live ban is permitted and the
+// receipt is never persisted with an empty Boot field.
+func (m *Manager) newBatch(ctx context.Context) error {
+	boot, err := m.bootID()
+	if err != nil {
+		m.Suspend(fmt.Errorf("cannot verify boot ID for independent rollback; simulation only: %w", err))
+		return m.suspended
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		m.Suspend(err)
+		return err
+	}
+	m.batch = Receipt{ID: hex.EncodeToString(nonce[:]), Deadline: time.Now().UTC().Add(confirmationWindow), Boot: boot}
+	if err := m.arm(ctx, filepath.Dir(m.path), m.batch.ID); err != nil {
+		m.Suspend(fmt.Errorf("cannot arm independent rollback; simulation only: %w", err))
+		return m.suspended
 	}
 	return m.checkArmed(ctx, m.batch)
 }
@@ -202,11 +233,14 @@ func (m *Manager) protectRepair(ctx context.Context, ip string) error {
 }
 
 // Confirm is deliberately local. A heartbeat or a successful rule write
-// does not prove an operator can reconnect to this machine.
+// does not prove an operator can reconnect to this machine. Confirming a batch
+// armed on an earlier boot is impossible: the transient timer did not survive
+// the reboot, so such a confirmation is always rejected.
 func (m *Manager) Confirm(id string, now time.Time) error {
 	if m.Dry() || !validBatch(id) {
 		return errors.New("confirmation requires a live mode and valid batch")
 	}
+	boot, bootErr := m.bootID()
 	next := m.state
 	next.Pending = maps.Clone(m.state.Pending)
 	for ip, r := range next.Pending {
@@ -215,6 +249,9 @@ func (m *Manager) Confirm(id string, now time.Time) error {
 		}
 		if !now.Before(r.Deadline) {
 			return errors.New("confirmation expired")
+		}
+		if r.Boot == "" || bootErr != nil || boot != r.Boot {
+			return errors.New("confirmation requires the current boot")
 		}
 		delete(next.Pending, ip)
 	}
@@ -248,17 +285,19 @@ func RollbackBatch(ctx context.Context, dir, id string) error {
 	if !filepath.IsAbs(dir) || !validBatch(id) {
 		return errors.New("invalid rollback target")
 	}
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return errors.New("rollback state directory missing or invalid")
-	}
-	if fi, err := os.Stat(filepath.Join(dir, "bans.json")); err != nil || !fi.Mode().IsRegular() {
-		return errors.New("rollback ban registry missing or invalid")
+	// Verify the state directory and registry before acquiring the lock, and
+	// again after, so a concurrent swap cannot race the read.
+	if err := checkRollbackState(dir); err != nil {
+		return err
 	}
 	lock, err := store.Lock(dir, "agent")
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	if err := checkRollbackState(dir); err != nil {
+		return err
+	}
 	m, err := Open(dir, config.Firewall{}, false, nil)
 	if err != nil {
 		return err
