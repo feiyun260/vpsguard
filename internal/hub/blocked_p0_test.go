@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/engine"
 	"vpsguard/internal/model"
 	"vpsguard/internal/store"
 )
@@ -522,6 +523,222 @@ func TestFeishuScanSwarmPresentation(t *testing.T) {
 	}
 }
 
+type p0TestTransport struct{ http.Handler }
+
+func (tr p0TestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	tr.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+func useP0TestTransport(t *testing.T, handler http.Handler) {
+	t.Helper()
+	previous := http.DefaultTransport
+	http.DefaultTransport = p0TestTransport{handler}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+}
+
+func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
+	type legacyEvent struct {
+		At       time.Time      `json:"at"`
+		Rule     string         `json:"rule"`
+		Severity model.Severity `json:"severity"`
+		Message  string         `json:"message"`
+		TargetIP string         `json:"target_ip"`
+		Evidence *struct {
+			Status int    `json:"status"`
+			Action string `json:"action"`
+		} `json:"evidence"`
+	}
+	for _, heartbeatStatus := range []int{http.StatusNoContent, http.StatusOK} {
+		t.Run(fmt.Sprint(heartbeatStatus), func(t *testing.T) {
+			var reports [][]legacyEvent
+			var webhook []legacyEvent
+			useP0TestTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/heartbeat":
+					var hb model.Heartbeat
+					if !decode(w, r, &hb) {
+						return
+					}
+					w.WriteHeader(heartbeatStatus)
+					if heartbeatStatus == http.StatusOK {
+						_, _ = w.Write([]byte("{}"))
+					}
+					return
+				case "/api/v1/events":
+					var batch struct {
+						NodeID string        `json:"node_id"`
+						Events []legacyEvent `json:"events"`
+					}
+					if !decode(w, r, &batch) {
+						return
+					}
+					reports = append(reports, batch.Events)
+				case "/webhook":
+					var batch struct {
+						Text   string        `json:"text"`
+						Events []legacyEvent `json:"events"`
+					}
+					if !decode(w, r, &batch) {
+						return
+					}
+					webhook = batch.Events
+				default:
+					t.Errorf("unexpected outbound path %q", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			cfg := config.Defaults()
+			cfg.StateDir, cfg.NodeID = t.TempDir(), "example-node"
+			cfg.Hub.URL = "https://hub.example.invalid"
+			cfg.Notifications = []config.Channel{{Type: "webhook", URL: "https://notify.example.invalid/webhook"}}
+			now := time.Now().UTC()
+			events := []model.Event{
+				{At: now, Rule: "SQLI", Severity: model.P0, TargetIP: "192.0.2.20", Evidence: &model.EventEvidence{
+					Status: 403, Action: "alert_only", BanFuseSkippedAt: now,
+				}},
+				{At: now, Rule: "SSH_KEY_ADDED", Severity: model.P0},
+			}
+			for len(events) < 128 {
+				events = append(events, model.Event{At: now, Rule: "SCAN_404", Severity: model.P1})
+			}
+			events = append(events, model.Event{At: now, Rule: "BAN_FUSE", Severity: model.P0, Evidence: &model.EventEvidence{
+				BanFuseUntil: now.Add(time.Hour),
+			}})
+			if err := engine.Deliver(t.Context(), cfg, engine.Report{Events: events}, now); err != nil {
+				t.Fatal(err)
+			}
+			if len(reports) != 2 || len(reports[0]) != 128 || len(reports[1]) != 1 {
+				t.Fatalf("expected batches of 128 and 1 accepted by legacy Hub: %v", reports)
+			}
+			head := reports[0]
+			if head[0].Rule != "BAN_FUSE" || head[0].Evidence != nil || head[1].Evidence == nil ||
+				head[1].Evidence.Status != 403 || head[2].Rule != "SSH_KEY_ADDED" || head[2].Severity != model.P0 {
+				t.Fatalf("legacy Hub lost event order, blocking evidence or unrelated P0: %+v", head[:3])
+			}
+			if len(webhook) != len(events) || webhook[0].Rule != "SQLI" || webhook[len(webhook)-1].Rule != "BAN_FUSE" {
+				t.Fatal("legacy webhook lost events or original order")
+			}
+			if events[0].Evidence.BanFuseSkippedAt.IsZero() || events[len(events)-1].Evidence.BanFuseUntil.IsZero() {
+				t.Fatal("legacy serialization mutated internal evidence")
+			}
+		})
+	}
+}
+
+func TestProbeFuseCooldownKeepsSameSourceP0(t *testing.T) {
+	for _, status := range []int{404, 200, 302, 500} {
+		for _, split := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/split=%t", status, split), func(t *testing.T) {
+				h := newSwarmHub(t, func(cfg *config.Config) {
+					on := true
+					cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+				})
+				useP0TestTransport(t, h.Handler())
+
+				cfg := config.Defaults()
+				cfg.StateDir, cfg.NodeID = t.TempDir(), "example-node"
+				cfg.Hub.URL, cfg.Hub.WriteToken = "https://192.0.2.1", h.cfg.Hub.WriteToken
+				cfg.Firewall.Backend, cfg.Firewall.DryRun, cfg.Firewall.Limit = "iptables", false, 1
+				// 后端只应查询旧链。任何防火墙变更都由桩拒绝。
+				bin := filepath.Join(cfg.StateDir, "iptables")
+				if err := os.WriteFile(bin, []byte("#!/bin/sh\n[ \"$3\" = \"-S\" ] && exit 0\nexit 2\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", cfg.StateDir)
+				now := time.Now().UTC().Truncate(time.Second)
+				if err := store.Write(filepath.Join(cfg.StateDir, "bans.json"), map[string]any{
+					"active": map[string]model.Ban{}, "recent": []time.Time{now.Add(-time.Minute)},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(cfg.StateDir, "nginx.log")
+				cfg.NginxLogs = []string{path}
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := engine.Round(t.Context(), cfg, false, now); err != nil {
+					t.Fatal(err)
+				}
+				row := func(code int) string {
+					return fmt.Sprintf(`192.0.2.20 - - [%s] "GET /?q=union%%20select HTTP/1.1" %d 0`+"\n", now.Format("02/Jan/2006:15:04:05 -0700"), code)
+				}
+				poll := func(rows string) {
+					t.Helper()
+					f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = f.WriteString(rows)
+					if err = errors.Join(err, f.Close()); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := engine.Round(t.Context(), cfg, false, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if split {
+					poll(row(403))
+				} else {
+					poll(row(403) + row(status))
+				}
+				got := takeP0Batch(h.feishuNotifyCh)
+				if len(got) == 0 || got[0].Rule != "BAN_FUSE" {
+					t.Fatalf("expected BAN_FUSE first: %+v", got)
+				}
+				got = got[1:]
+				if split {
+					if len(got) != 0 {
+						t.Fatalf("403 should fold during fuse: %+v", got)
+					}
+					poll(row(status))
+					got = takeP0Batch(h.feishuNotifyCh)
+				}
+				if len(got) != 1 || got[0].Rule != "SQLI" || got[0].Severity != model.P0 || got[0].Evidence.Status != status {
+					t.Fatalf("HTTP %d should reach Hub as raw P0: %+v", status, got)
+				}
+			})
+		}
+	}
+}
+
+func TestFusedBlockedP0WaveRejectsStaleState(t *testing.T) {
+	for _, change := range []string{"heartbeat", "fuse replaced", "window expired"} {
+		t.Run(change, func(t *testing.T) {
+			h := newSwarmHub(t, nil)
+			now := time.Now().UTC()
+			const node = "example-node"
+			postP0Heartbeat(t, h, node)
+			fuse := model.Event{At: now.Add(-time.Minute), NodeID: node, Rule: "BAN_FUSE", Severity: model.P0,
+				Evidence: &model.EventEvidence{BanFuseUntil: now.Add(time.Hour)}}
+			h.state.BanFuses = map[string]model.Event{node: fuse}
+			snapshot := fusedP0Snapshot{fuse: fuse, node: h.state.Nodes[node]}
+			switch change {
+			case "heartbeat":
+				dry := true
+				postP0Report(t, h, "/api/v1/heartbeat", model.Heartbeat{NodeID: node, DryRun: &dry})
+			case "fuse replaced":
+				fuse.At = now.Add(-time.Second)
+				h.state.BanFuses[node] = fuse
+			case "window expired":
+				fuse.Evidence = &model.EventEvidence{BanFuseUntil: now}
+				h.state.BanFuses[node], snapshot.fuse = fuse, fuse
+			}
+			ev := blockedP0Event(now, "192.0.2.20", 403)
+			ev.NodeID, ev.Ban, ev.Evidence.Action, ev.Evidence.BanFuseSkippedAt = node, nil, "alert_only", now
+			if err := h.recordBlockedP0Wave(node, []model.Event{ev}, &snapshot); err == nil {
+				t.Fatal("stale state must keep the original P0 notification")
+			}
+			if _, err := os.Stat(filepath.Join(h.cfg.StateDir, fusedP0WaveFile)); !os.IsNotExist(err) {
+				t.Fatalf("stale state must not write wave observations: %v", err)
+			}
+		})
+	}
+}
+
 func TestFusedBlockedP0Wave(t *testing.T) {
 	for _, mode := range []string{"active", "expired", "other node", "no evidence", "policy off"} {
 		t.Run(mode, func(t *testing.T) {
@@ -553,19 +770,15 @@ func TestFusedBlockedP0Wave(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for i, status := range []int{403, 404, 200, 302, 500, 444} {
+			for i, status := range []int{403, 444, 404, 200, 302, 500} {
 				ev := blockedP0Event(now, fmt.Sprintf("192.0.2.%d", i+10), status)
-				if mode == "active" && status == 444 {
-					postP0Heartbeat(t, h, "example-node", *ev.Ban)
-				} else {
-					ev.Ban, ev.Evidence.Action = nil, "alert_only"
-					if mode != "no evidence" {
-						ev.Evidence.BanFuseSkippedAt = now
-					}
+				ev.Ban, ev.Evidence.Action = nil, "alert_only"
+				if mode != "no evidence" {
+					ev.Evidence.BanFuseSkippedAt = now
 				}
 				postP0Events(t, h, "example-node", ev)
 				batch := takeP0Batch(h.feishuNotifyCh)
-				if mode == "active" && (status == 403 || status == 404) {
+				if mode == "active" && (status == 403 || status == 444) {
 					if len(batch) != 0 {
 						t.Fatalf("status %d was not folded: %+v", status, batch)
 					}
@@ -576,8 +789,8 @@ func TestFusedBlockedP0Wave(t *testing.T) {
 			batch := takeP0Batch(h.swarmFeishuNotifyCh)
 			if mode == "active" {
 				if len(batch) != 1 || batch[0].Swarm == nil || !batch[0].Swarm.BlockedDuringFuse ||
-					strings.Join(batch[0].Swarm.Statuses, ",") != "403,404" || batch[0].Swarm.SourceCount != 2 {
-					t.Fatalf("expected an independent 403/404 fuse digest: %+v", batch)
+					strings.Join(batch[0].Swarm.Statuses, ",") != "403,444" || batch[0].Swarm.SourceCount != 2 {
+					t.Fatalf("expected an independent 403/444 fuse digest: %+v", batch)
 				}
 				batch = takeP0Batch(h.swarmFeishuNotifyCh)
 			}

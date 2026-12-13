@@ -296,6 +296,12 @@ func Key(event model.Event) string {
 		}
 		return "SENSITIVE_PROBE|unblocked|" + event.TargetIP
 	}
+	if event.Severity == model.P0 && (event.Rule == "SQLI" || event.Rule == "RCE") {
+		if event.HasConfirmedHTTPBlock() {
+			return event.Rule + "|blocked|" + event.TargetIP
+		}
+		return event.Rule + "|unconfirmed|" + event.TargetIP
+	}
 	return event.Rule + "|" + event.TargetIP
 }
 
@@ -533,7 +539,11 @@ func sendWithBase(ctx context.Context, client *http.Client, feishuBase string, c
 		case "slack":
 			payload = textPayload
 		default:
-			payload = map[string]any{"text": text, "events": events}
+			wireEvents := slices.Clone(events)
+			for i, ev := range wireEvents {
+				wireEvents[i] = ev.WithoutBanFuseEvidence()
+			}
+			payload = map[string]any{"text": text, "events": wireEvents}
 		}
 	default:
 		return errors.New("unknown notification channel")

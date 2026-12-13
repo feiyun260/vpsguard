@@ -80,6 +80,25 @@ type Event struct {
 	Swarm     *ScanSwarmSummary `json:"-"` // Hub notification detail, never accepted from agent JSON
 }
 
+// HasConfirmedHTTPBlock reports the response codes eligible for SQLI/RCE suppression.
+func (ev Event) HasConfirmedHTTPBlock() bool {
+	return ev.Evidence != nil && (ev.Evidence.Status == 403 || ev.Evidence.Status == 444)
+}
+
+// WithoutBanFuseEvidence keeps the event compatible with the legacy wire schema.
+func (ev Event) WithoutBanFuseEvidence() Event {
+	if ev.Evidence == nil || (ev.Evidence.BanFuseUntil.IsZero() && ev.Evidence.BanFuseSkippedAt.IsZero()) {
+		return ev
+	}
+	evidence := *ev.Evidence
+	evidence.BanFuseUntil, evidence.BanFuseSkippedAt = time.Time{}, time.Time{}
+	ev.Evidence = nil
+	if evidence != (EventEvidence{}) {
+		ev.Evidence = &evidence
+	}
+	return ev
+}
+
 type Ban struct {
 	IP        string    `json:"ip"`
 	Reason    string    `json:"reason"`
@@ -122,6 +141,9 @@ type HeartbeatResponse struct {
 	AllowlistVersion string        `json:"allowlist_version,omitempty"`
 	SyncAllowlist    bool          `json:"sync_allowlist,omitempty"`
 }
+
+// BanFuseEvidenceHeader is sent on successful heartbeats by Hubs that accept fuse evidence.
+const BanFuseEvidenceHeader = "VPSGuard-Ban-Fuse-Evidence"
 
 type CommandAck struct {
 	NodeID    string `json:"node_id"`

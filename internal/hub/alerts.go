@@ -251,8 +251,7 @@ func isP0SQLIOrRCE(ev model.Event) bool {
 
 func hasBlockedBannedP0Evidence(ev model.Event, now time.Time) bool {
 	// The authenticated batch supplies NodeID and the event's own ban evidence.
-	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && hasBlockedHTTPEvidence(ev) &&
-		(ev.Evidence.Status == 403 || ev.Evidence.Status == 444) && hasLiveBannedEvidence(ev) &&
+	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && ev.HasConfirmedHTTPBlock() && hasLiveBannedEvidence(ev) &&
 		(ev.Ban.Permanent || ev.Ban.ExpiresAt.After(now))
 }
 
@@ -260,9 +259,6 @@ func hasBlockedBannedP0Evidence(ev model.Event, now time.Time) bool {
 // the same ban. Heartbeats and command acknowledgements replace this snapshot.
 func (h *Hub) hasCurrentBlockedBannedP0Locked(ev model.Event, now time.Time) bool {
 	if !hasBlockedBannedP0Evidence(ev, now) {
-		return false
-	}
-	if ev.Evidence.Status == 444 && activeBanFuse(h.state.BanFuses[ev.NodeID], now) {
 		return false
 	}
 	node, exists := h.state.Nodes[ev.NodeID]

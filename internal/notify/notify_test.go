@@ -686,14 +686,14 @@ func TestFeishuBlockedWaveCannotCrowdOutP0(t *testing.T) {
 
 func TestFeishuFusedBlockedWave(t *testing.T) {
 	ev := model.Event{Rule: model.ScanSwarm, Severity: model.P0, Swarm: &model.ScanSwarmSummary{
-		BlockedDuringFuse: true, Window: time.Hour, SourceCount: 2, Rules: []string{"SQLI"}, Statuses: []string{"403", "404"},
+		BlockedDuringFuse: true, Window: time.Hour, SourceCount: 2, Rules: []string{"SQLI"}, Statuses: []string{"403", "444"},
 	}}
 	card := buildFeishuCard([]model.Event{ev}, time.Now(), "")
 	if card["header"].(map[string]any)["template"] != "blue" {
 		t.Fatalf("expected a blue fuse digest: %v", card["header"])
 	}
 	event := card["body"].(map[string]any)["elements"].([]map[string]any)[2]["content"].(string)
-	for _, want := range []string{"[P2] 熔断期拦截汇总", "403、404 拦截", "未自动拉黑", "请关注封禁恢复"} {
+	for _, want := range []string{"[P2] 熔断期拦截汇总", "403、444 拦截", "未自动拉黑", "请关注封禁恢复"} {
 		if !strings.Contains(event, want) {
 			t.Errorf("missing %q in %s", want, event)
 		}

@@ -407,6 +407,7 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 		h.autoResolveNodeOffline(recoveredOfflineIDs, now)
 	}
 
+	w.Header().Set(model.BanFuseEvidenceHeader, "1")
 	if hb.SupportsCommands {
 		pending := h.pendingCommandsForNode(hb.NodeID, now)
 		allowVer, allowCIDRs := h.allowlistSyncPayload()
@@ -531,7 +532,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		}
 	}
 	if len(blockedP0s) > 0 {
-		if err := h.recordBlockedP0Wave(batch.NodeID, blockedP0s, false); err != nil {
+		if err := h.recordBlockedP0Wave(batch.NodeID, blockedP0s, nil); err != nil {
 			logError(fmt.Errorf("blocked P0 wave: %w", err))
 			for _, event := range blockedP0s {
 				delete(suppressNotifyIDs, event.ID)

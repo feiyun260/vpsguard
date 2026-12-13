@@ -28,9 +28,15 @@ type blockedP0Wave struct {
 	AlertedAt time.Time                       `json:"alerted_at,omitzero"`
 }
 
-func (h *Hub) recordBlockedP0Wave(node string, events []model.Event, duringFuse bool) error {
+type fusedP0Snapshot struct {
+	fuse model.Event
+	node Node
+}
+
+func (h *Hub) recordBlockedP0Wave(node string, events []model.Event, snapshot *fusedP0Snapshot) error {
 	h.blockedP0WaveMu.Lock()
 	defer h.blockedP0WaveMu.Unlock()
+	duringFuse := snapshot != nil
 	filename := blockedP0WaveFile
 	if duringFuse {
 		filename = fusedP0WaveFile
@@ -84,6 +90,25 @@ func (h *Hub) recordBlockedP0Wave(node string, events []model.Event, duringFuse 
 		}
 	}
 	waves[node] = wave
+	var loggedDigest *model.Event
+	defer func() {
+		if loggedDigest != nil {
+			h.appendSecurityEvent(*loggedDigest)
+		}
+	}()
+	enqueue := h.enqueueNotificationBatch
+	if duringFuse {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		enqueue = h.enqueueNotificationBatchLocked
+		current, known := h.state.Nodes[node]
+		fuse := h.state.BanFuses[node]
+		if !known || !current.LastSeen.Equal(snapshot.node.LastSeen) || current.DryRun != snapshot.node.DryRun ||
+			!slices.Equal(current.Bans, snapshot.node.Bans) || fuse != snapshot.fuse ||
+			!activeBanFuse(fuse, time.Now().UTC()) {
+			return errors.New("node or fuse window changed before folding P0 events")
+		}
+	}
 	// Persist observations before enqueue. A failed enqueue leaves the sources
 	// available so the next ingest can retry without consuming the window.
 	if err := store.Write(path, waves); err != nil {
@@ -103,7 +128,7 @@ func (h *Hub) recordBlockedP0Wave(node string, events []model.Event, duringFuse 
 		strings.Join(summary.Statuses, "/"), summary.PathCount, strings.Join(summary.Paths, ", "))
 	digest := []model.Event{{At: now, Rule: SwarmRule, Severity: model.P0, NodeID: node, Message: message, Swarm: summary}}
 	ensureEventIDs(digest)
-	if !h.enqueueNotificationBatch(digest, true) {
+	if !enqueue(digest, true) {
 		return errors.New("cannot enqueue blocked P0 wave in both notification queues")
 	}
 	previous := wave
@@ -115,7 +140,7 @@ func (h *Hub) recordBlockedP0Wave(node string, events []model.Event, duringFuse 
 		waves[node] = previous
 		return errors.Join(err, store.Write(path, waves))
 	}
-	h.appendSecurityEvent(digest[0])
+	loggedDigest = &digest[0]
 	return nil
 }
 
@@ -162,8 +187,8 @@ func activeBanFuse(ev model.Event, now time.Time) bool {
 }
 
 func isFuseBlockedP0(ev, fuse model.Event, now time.Time) bool {
-	if !isP0SQLIOrRCE(ev) || ev.Evidence == nil || ev.Ban != nil || ev.TargetIP == "" ||
-		(ev.Evidence.Status != 403 && ev.Evidence.Status != 404) || ev.NodeID != fuse.NodeID || !activeBanFuse(fuse, now) {
+	if !isP0SQLIOrRCE(ev) || !ev.HasConfirmedHTTPBlock() || ev.Ban != nil || ev.TargetIP == "" ||
+		ev.NodeID != fuse.NodeID || !activeBanFuse(fuse, now) {
 		return false
 	}
 	skippedAt := ev.Evidence.BanFuseSkippedAt
@@ -194,7 +219,7 @@ func (h *Hub) foldFusedBlockedP0(node string, events []model.Event) []model.Even
 	if len(folded) == 0 {
 		return nil
 	}
-	if err := h.recordBlockedP0Wave(node, folded, true); err != nil {
+	if err := h.recordBlockedP0Wave(node, folded, &fusedP0Snapshot{fuse: fuse, node: snapshot}); err != nil {
 		logError(fmt.Errorf("fused blocked P0 wave: %w", err))
 		return nil
 	}

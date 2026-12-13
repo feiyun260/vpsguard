@@ -769,6 +769,12 @@ func (h *Hub) enqueueNotify(events []model.Event) bool {
 }
 
 func (h *Hub) enqueueNotificationBatch(events []model.Event, requireBothSwarmQueues bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.enqueueNotificationBatchLocked(events, requireBothSwarmQueues)
+}
+
+func (h *Hub) enqueueNotificationBatchLocked(events []model.Event, requireBothSwarmQueues bool) bool {
 	if len(events) == 0 {
 		return false
 	}
@@ -780,8 +786,6 @@ func (h *Hub) enqueueNotificationBatch(events []model.Event, requireBothSwarmQue
 	if plainCh == nil && feishuCh == nil {
 		return false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	// All producers share this mutex; consumers can only free slots. Reserve
 	// room in both queues before dispatch so failure leaves both untouched.
 	if requireBothSwarmQueues && (!swarmOnly || len(plainCh) == cap(plainCh) || len(feishuCh) == cap(feishuCh)) {

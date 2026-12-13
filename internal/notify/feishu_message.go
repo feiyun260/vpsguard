@@ -67,7 +67,11 @@ func feishuRequestOutcome(ev model.Event) string {
 		return "缺少响应状态，无法确认请求已被拦截。"
 	}
 	status := ev.Evidence.Status
-	if model.IsBlockedHTTPStatus(status) {
+	blocked := model.IsBlockedHTTPStatus(status)
+	if ev.Rule == "SQLI" || ev.Rule == "RCE" {
+		blocked = ev.HasConfirmedHTTPBlock()
+	}
+	if blocked {
 		return fmt.Sprintf("服务器返回 %d，已拒绝该请求。", status)
 	}
 	return fmt.Sprintf("服务器返回了 %d，无法确认请求已被拦截。", status)
