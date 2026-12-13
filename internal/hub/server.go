@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -45,6 +46,7 @@ type data struct {
 	Nodes          map[string]Node        `json:"nodes"`
 	Events         []model.Event          `json:"events"`
 	Swarm          map[string]swarmBucket `json:"swarm,omitempty"`
+	BanFuses       map[string]model.Event `json:"ban_fuses,omitempty"`
 	OfflineSent    map[string]bool        `json:"offline_sent,omitempty"`
 	OfflineEventID map[string]string      `json:"offline_event_id,omitempty"`
 }
@@ -144,7 +146,7 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := store.Read(h.path, &h.state); err != nil {
 		return nil, err
 	}
-	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory {
+	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory || len(h.state.BanFuses) > maxNodes {
 		return nil, errors.New("invalid stored hub state")
 	}
 	if h.state.OfflineSent == nil {
@@ -472,11 +474,29 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	now := time.Now().UTC()
 	allowBlockedBannedP0 := h.currentTriagePolicy().AutoSuppressBlockedBannedP0
 	h.mu.Lock()
+	oldFuses := h.state.BanFuses
+	node, known := h.state.Nodes[batch.NodeID]
+	fuse := oldFuses[batch.NodeID]
+	if incoming := latestBanFuse(batch.NodeID, now, filtered); known && incoming.At.After(fuse.At) {
+		h.state.BanFuses = maps.Clone(oldFuses)
+		maps.DeleteFunc(h.state.BanFuses, func(_ string, ev model.Event) bool { return !activeBanFuse(ev, now) })
+		delete(h.state.BanFuses, batch.NodeID)
+		if activeBanFuse(incoming, now) && len(h.state.BanFuses) < maxNodes {
+			if h.state.BanFuses == nil {
+				h.state.BanFuses = make(map[string]model.Event)
+			}
+			h.state.BanFuses[batch.NodeID] = incoming
+		}
+		fuse = h.state.BanFuses[batch.NodeID]
+	}
 	pathScans := filtered
 	if allowBlockedBannedP0 {
 		// Quiet candidates have their own node-level digest. Keep them out of the
 		// legacy per-path digest so a wave on one path does not alert twice.
 		pathScans = slices.DeleteFunc(slices.Clone(filtered), func(ev model.Event) bool {
+			if known && (node.DryRun == nil || !*node.DryRun) && isFuseBlockedP0(ev, fuse, now) {
+				return true
+			}
 			return h.hasCurrentBlockedBannedP0Locked(ev, now)
 		})
 	}
@@ -487,6 +507,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
 		h.state.Swarm = oldSwarm
+		h.state.BanFuses = oldFuses
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
@@ -510,11 +531,20 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		}
 	}
 	if len(blockedP0s) > 0 {
-		if err := h.recordBlockedP0Wave(batch.NodeID, blockedP0s); err != nil {
+		if err := h.recordBlockedP0Wave(batch.NodeID, blockedP0s, false); err != nil {
 			logError(fmt.Errorf("blocked P0 wave: %w", err))
 			for _, event := range blockedP0s {
 				delete(suppressNotifyIDs, event.ID)
 			}
+		}
+	}
+	if allowBlockedBannedP0 {
+		folded := h.foldFusedBlockedP0(batch.NodeID, persisted)
+		if len(folded) > 0 && suppressNotifyIDs == nil {
+			suppressNotifyIDs = make(map[string]bool, len(folded))
+		}
+		for _, ev := range folded {
+			suppressNotifyIDs[ev.ID] = true
 		}
 	}
 	notifyBatch := persisted

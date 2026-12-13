@@ -288,6 +288,7 @@ func (h *Hub) detectSwarmLocked(events []model.Event, now time.Time) []model.Eve
 				NodeID:   ev.NodeID,
 				Message:  msg,
 				Evidence: &model.EventEvidence{Method: ev.Evidence.Method, Path: path},
+				Swarm:    &model.ScanSwarmSummary{Window: window, SourceCount: len(b.IPs), NodeCount: nodes, Rules: []string{b.Rule}},
 			})
 		}
 		buckets[key] = b

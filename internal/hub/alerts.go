@@ -262,6 +262,9 @@ func (h *Hub) hasCurrentBlockedBannedP0Locked(ev model.Event, now time.Time) boo
 	if !hasBlockedBannedP0Evidence(ev, now) {
 		return false
 	}
+	if ev.Evidence.Status == 444 && activeBanFuse(h.state.BanFuses[ev.NodeID], now) {
+		return false
+	}
 	node, exists := h.state.Nodes[ev.NodeID]
 	if !exists || (node.DryRun != nil && *node.DryRun) {
 		return false

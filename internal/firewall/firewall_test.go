@@ -172,6 +172,9 @@ func TestManagerPersistenceTTLAndRateFuse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if fuse != nil && (fuse.Evidence == nil || !fuse.Evidence.BanFuseUntil.Equal(at.Add(30*time.Second))) {
+			t.Fatalf("fuse event omitted the configured window: %+v", fuse)
+		}
 		return ban != nil, fuse != nil
 	}
 	m := open(false)

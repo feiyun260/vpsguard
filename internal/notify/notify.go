@@ -680,6 +680,10 @@ func feishuRuleLabel(rule string) string {
 		return "封禁熔断触发"
 	case "EVENT_LIMIT":
 		return "单轮事件超限"
+	case "WEB_SCAN_LIMIT":
+		return "文件扫描超限"
+	case model.StaticQuarantine:
+		return "静态目录脚本处置"
 	case "MANUAL_BAN":
 		return "手动封禁"
 	case "NODE_OFFLINE":
@@ -796,13 +800,18 @@ func feishuSeverityRank(s model.Severity) int {
 
 func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) map[string]any {
 	topSev := model.P2
-	hasP0, hasP1 := false, false
+	hasP0, hasP1, hasBlockedWave, hasFuseWave := false, false, false, false
 	seenNodes := make(map[string]struct{})
 	nodeOrder := make([]string, 0, 4)
 	for _, ev := range events {
-		if ev.Severity == model.P0 {
+		if isFeishuBlockedWave(ev) {
+			hasBlockedWave = true
+			hasFuseWave = hasFuseWave || ev.Swarm.BlockedDuringFuse
+		}
+		switch feishuCardSeverity(ev) {
+		case model.P0:
 			hasP0 = true
-		} else if ev.Severity == model.P1 {
+		case model.P1:
 			hasP1 = true
 		}
 		node := strings.TrimSpace(ev.NodeID)
@@ -826,6 +835,10 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 	} else if len(events) == 1 && events[0].Rule == "TEST_NOTIFY" {
 		template = "green"
 		title = "VPSGuard 通知通道测试"
+	} else if hasFuseWave {
+		title = "VPSGuard 熔断期拦截汇总"
+	} else if hasBlockedWave {
+		title = "VPSGuard 已拦截扫描汇总"
 	}
 
 	nodeSummary := "未标注"
@@ -862,7 +875,7 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 	const maxTotalBytes = 3000
 	ordered := append([]model.Event(nil), events...)
 	slices.SortStableFunc(ordered, func(a, b model.Event) int {
-		return cmp.Compare(feishuSeverityRank(a.Severity), feishuSeverityRank(b.Severity))
+		return cmp.Compare(feishuSeverityRank(feishuCardSeverity(a)), feishuSeverityRank(feishuCardSeverity(b)))
 	})
 	shown := 0
 	totalBytes := 0
@@ -871,7 +884,13 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 			break
 		}
 		label := feishuRuleLabel(ev.Rule)
-		headerLine := fmt.Sprintf("**[%s] %s**", ev.Severity, feishuCleanText(label, 64))
+		if isFeishuBlockedWave(ev) {
+			label = "已拦截扫描汇总"
+			if ev.Swarm.BlockedDuringFuse {
+				label = "熔断期拦截汇总"
+			}
+		}
+		headerLine := fmt.Sprintf("**[%s] %s**", feishuCardSeverity(ev), feishuCleanText(label, 64))
 		if ev.Rule != "" && label != ev.Rule {
 			headerLine += fmt.Sprintf(" (`%s`)", feishuCleanInline(ev.Rule, 40))
 		}
@@ -917,7 +936,7 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 			b.WriteByte('\n')
 			b.WriteString(strings.Join(metaParts, " ｜ "))
 		}
-		if msg := feishuCleanText(ev.Message, 260); msg != "" {
+		if msg := feishuEventMessage(ev); msg != "" {
 			b.WriteByte('\n')
 			b.WriteString(msg)
 		}

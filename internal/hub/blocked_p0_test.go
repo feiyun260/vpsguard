@@ -420,6 +420,174 @@ func TestBlockedP0Wave(t *testing.T) {
 	}
 }
 
+func TestFeishuScanSwarmPresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name, template string
+		status         int
+		liveBan        bool
+		want           []string
+	}{
+		{"verified blocked wave", "blue", 403, true, []string{"已拦截扫描汇总", "P2", "过去 24 小时内", "2 个不同 IP", "SQL 注入", "403", "实时封禁", "暂无需处理"}},
+		{"status 200", "red", 200, true, []string{"P0 紧急", "尚未确认全部拦截并封禁", "请立即核查"}},
+		{"status 302", "red", 302, true, []string{"P0 紧急", "请立即核查"}},
+		{"status 404", "red", 404, true, []string{"P0 紧急", "请立即核查"}},
+		{"status 500", "red", 500, true, []string{"P0 紧急", "请立即核查"}},
+		{"no live ban", "red", 403, false, []string{"P0 紧急", "请立即核查"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cardBodies, webhookBodies := make(chan string, 1), make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var raw json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if r.URL.Path == "/feishu" {
+					cardBodies <- string(raw)
+				} else {
+					webhookBodies <- string(raw)
+				}
+				_, _ = w.Write([]byte(`{"code":0}`))
+			}))
+			defer srv.Close()
+			h := newSwarmHub(t, func(cfg *config.Config) {
+				on := true
+				cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+				cfg.Hub.SwarmMinIPs = 2
+				cfg.Hub.AllowLocalNotifyURLs = []string{srv.URL}
+			})
+			h.channels = []config.Channel{
+				{ID: "feishu", Type: "feishu", URL: srv.URL + "/feishu", Severities: []string{"P0"}, MaxPerHour: 1},
+				{ID: "webhook", Type: "webhook", Format: "generic", URL: srv.URL + "/webhook", Severities: []string{"P0"}, MaxPerHour: 1},
+			}
+			now := time.Now().UTC()
+			for _, ip := range []string{"192.0.2.10", "192.0.2.11"} {
+				ev := blockedP0Event(now, ip, tc.status)
+				ev.Evidence.Path = "/fixtures/search?fixture=omitted"
+				if tc.liveBan {
+					postP0Heartbeat(t, h, "example-node", *ev.Ban)
+				} else {
+					ev.Ban, ev.Evidence.Action = nil, "alert_only"
+				}
+				postP0Events(t, h, "example-node", ev)
+			}
+			cardBatch, webhookBatch := takeP0Batch(h.swarmFeishuNotifyCh), takeP0Batch(h.swarmNotifyCh)
+			if len(cardBatch) != 1 || len(webhookBatch) != 1 {
+				t.Fatalf("expected one digest per swarm queue, got %d and %d", len(cardBatch), len(webhookBatch))
+			}
+			logErr := func(err error) { t.Error(err) }
+			h.dispatchFilteredNotifications(context.Background(), cardBatch, now, logErr, notifyFeishuOnly)
+			h.dispatchFilteredNotifications(context.Background(), webhookBatch, now, logErr, notifyNonFeishuOnly)
+			if len(cardBodies) != 1 || len(webhookBodies) != 1 {
+				t.Fatal("missing Feishu or webhook delivery on a P0-only channel")
+			}
+			cardBody, webhookBody := <-cardBodies, <-webhookBodies
+			for _, want := range append(tc.want, `"template":"`+tc.template+`"`, "/fixtures/search") {
+				if !strings.Contains(cardBody, want) {
+					t.Errorf("card is missing %q: %s", want, cardBody)
+				}
+			}
+			for _, hidden := range []string{"fixture=omitted", "distinct IPs", "distinct source IPs"} {
+				if strings.Contains(cardBody, hidden) {
+					t.Errorf("card contains %q: %s", hidden, cardBody)
+				}
+			}
+			var webhook struct{ Events []model.Event }
+			if err := json.Unmarshal([]byte(webhookBody), &webhook); err != nil || len(webhook.Events) != 1 {
+				t.Fatalf("expected compatible webhook digest: %v %s", err, webhookBody)
+			}
+			if got := webhook.Events[0]; got.Rule != SwarmRule || got.Severity != model.P0 || got.Message != webhookBatch[0].Message {
+				t.Fatalf("webhook event changed: %+v", got)
+			}
+			expectedMessage := "2 distinct source IPs probed /fixtures/search within 24h (1 nodes)"
+			if tc.template == "blue" {
+				expectedMessage = "Blocked and live-banned scan wave: 2 distinct IPs in 24h; rules: SQLI; HTTP: 403; paths (1): /fixtures/search"
+			}
+			if webhook.Events[0].Message != expectedMessage || strings.Contains(webhookBody, "BlockedAndBanned") {
+				t.Fatalf("webhook wire format changed: %s", webhookBody)
+			}
+			if !h.isSecurityEventLogged(cardBatch[0].ID) {
+				t.Fatal("synthesized event was not recorded in the security event log")
+			}
+			for _, ch := range h.channels {
+				st := h.channelState[ch.ID]
+				if st == nil || len(st.swarmSentTimes) != 1 || len(st.sentTimes) != 0 {
+					t.Errorf("channel %s did not use the independent swarm budget: %+v", ch.ID, st)
+				}
+			}
+			if tc.template == "blue" && (len(h.notifyCh) != 0 || len(h.feishuNotifyCh) != 0) {
+				t.Error("verified blocked wave must retain suppression")
+			}
+		})
+	}
+}
+
+func TestFusedBlockedP0Wave(t *testing.T) {
+	for _, mode := range []string{"active", "expired", "other node", "no evidence", "policy off"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newSwarmHub(t, func(cfg *config.Config) {
+				on := mode != "policy off"
+				cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+				cfg.Hub.SwarmMinIPs = 2
+			})
+			now := time.Now().UTC().Add(-time.Second)
+			postP0Heartbeat(t, h, "example-node")
+			fuseNode := "example-node"
+			if mode == "other node" {
+				fuseNode = "other-example"
+				postP0Heartbeat(t, h, fuseNode)
+			}
+			fuseAt := now.Add(-time.Minute)
+			if mode == "expired" {
+				fuseAt = now.Add(-2 * time.Hour)
+			}
+			postP0Events(t, h, fuseNode, model.Event{At: fuseAt, Rule: "BAN_FUSE", Severity: model.P0,
+				Evidence: &model.EventEvidence{BanFuseUntil: fuseAt.Add(time.Hour)}})
+			if batch := takeP0Batch(h.feishuNotifyCh); len(batch) != 1 || batch[0].Rule != "BAN_FUSE" || batch[0].Severity != model.P0 {
+				t.Fatalf("fuse transition must still send P0: %+v", batch)
+			}
+			if mode == "active" {
+				var err error
+				h, err = Open(h.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, status := range []int{403, 404, 200, 302, 500, 444} {
+				ev := blockedP0Event(now, fmt.Sprintf("192.0.2.%d", i+10), status)
+				if mode == "active" && status == 444 {
+					postP0Heartbeat(t, h, "example-node", *ev.Ban)
+				} else {
+					ev.Ban, ev.Evidence.Action = nil, "alert_only"
+					if mode != "no evidence" {
+						ev.Evidence.BanFuseSkippedAt = now
+					}
+				}
+				postP0Events(t, h, "example-node", ev)
+				batch := takeP0Batch(h.feishuNotifyCh)
+				if mode == "active" && (status == 403 || status == 404) {
+					if len(batch) != 0 {
+						t.Fatalf("status %d was not folded: %+v", status, batch)
+					}
+				} else if len(batch) != 1 || batch[0].Severity != model.P0 || batch[0].Evidence.Status != status {
+					t.Fatalf("status %d must still send raw P0: %+v", status, batch)
+				}
+			}
+			batch := takeP0Batch(h.swarmFeishuNotifyCh)
+			if mode == "active" {
+				if len(batch) != 1 || batch[0].Swarm == nil || !batch[0].Swarm.BlockedDuringFuse ||
+					strings.Join(batch[0].Swarm.Statuses, ",") != "403,404" || batch[0].Swarm.SourceCount != 2 {
+					t.Fatalf("expected an independent 403/404 fuse digest: %+v", batch)
+				}
+				batch = takeP0Batch(h.swarmFeishuNotifyCh)
+			}
+			if len(batch) != 1 || batch[0].Severity != model.P0 || batch[0].Swarm == nil || batch[0].Swarm.BlockedDuringFuse {
+				t.Fatalf("expected only the ordinary P0 swarm: %+v", batch)
+			}
+		})
+	}
+}
+
 func TestBlockedP0WaveFailOpen(t *testing.T) {
 	for _, fault := range []string{"state unavailable", "Feishu queue full"} {
 		t.Run(fault, func(t *testing.T) {

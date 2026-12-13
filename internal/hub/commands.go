@@ -84,6 +84,10 @@ func validEventEvidence(rule string, ev *model.EventEvidence) bool {
 	if len(ev.Method) > 16 || len(ev.Path) > 256 || ev.Status < 0 || ev.Status > 599 || ev.Bytes < 0 {
 		return false
 	}
+	if (!ev.BanFuseUntil.IsZero() && rule != "BAN_FUSE") ||
+		(!ev.BanFuseSkippedAt.IsZero() && (!isSQLIOrRCE(rule) || ev.Action != "alert_only")) {
+		return false
+	}
 	if ev.ObservationID != "" {
 		b, e := hex.DecodeString(ev.ObservationID)
 		if (rule != model.StaticQuarantine && rule != "WEBSHELL_DROP") || e != nil || len(b) != 16 || hex.EncodeToString(b) != ev.ObservationID {

@@ -611,3 +611,94 @@ func TestFeishuCardIncludesTargetGeoAndEscapesMarkdown(t *testing.T) {
 		t.Fatalf("TargetGeo must not serialize into wire JSON: %s", string(evJSON))
 	}
 }
+
+func TestFeishuCardLocalizedSecurityMessages(t *testing.T) {
+	for _, tc := range []struct {
+		rule, message, want string
+		severity            model.Severity
+		status              int
+	}{
+		{"SQLI", "SQL injection signature in HTTP request", "返回了 200，无法确认请求已被拦截", model.P0, 200},
+		{"RCE", "Code execution signature in HTTP request", "请立即核查", model.P0, 500},
+		{"BAN_FUSE", "Automatic and manual bans paused after reaching a rate or active-record limit", "暂停新增自动和手动封禁。请立即检查是否出现集中扫描或规则误封", model.P0, 0},
+		{model.ScanSwarm, "Blocked and live-banned scan wave: fixture", "尚未确认全部拦截并封禁", model.P0, 0},
+		{"WEBSHELL_DROP", `Recently changed executable script contains a dangerous function: "fixtures/check.php"`, "发现可能是木马的脚本", model.P0, 0},
+		{"SSH_UNKNOWN_KEY", "SSH accepted a public key without a matching allowlisted fingerprint", "SSH 已接受未列入白名单的公钥", model.P0, 0},
+		{"SSH_BRUTE", "Repeated SSH authentication failures", "SSH 多次登录失败", model.P1, 0},
+		{"ADMIN_BRUTE", "Repeated POST requests to an administrative login", "同一来源多次向后台登录页提交请求", model.P1, 403},
+		{"SENSITIVE_PROBE", "Repeated requests for sensitive files", "同一来源反复探测敏感文件", model.P1, 302},
+		{"SCAN_404", "Repeated HTTP 403/404 responses", "同一来源反复扫描网站路径", model.P1, 404},
+		{"NODE_OFFLINE", "No heartbeat received within the configured interval", "节点已超过心跳时限未上报", model.P1, 0},
+		{"SSH_PASSWORD_LOGIN", "SSH accepted a password while key-only access is expected", "SSH 已接受密码登录", model.P0, 0},
+		{"SSH_KEY_ADDED", "Unallowlisted authorized_keys addition: fixture", "发现未列入白名单的 SSH 授权公钥", model.P0, 0},
+		{"EVENT_LIMIT", "Findings exceeded the per-round event limit", "本轮发现的事件超过记录上限", model.P0, 0},
+		{"WEB_SCAN_LIMIT", "Web scan incomplete: 1 root(s) exceeded the entry cap; configure narrower web_roots", "部分目录达到文件扫描上限", model.P2, 0},
+		{model.StaticQuarantine, "record=fixture action=observe_only result=observe_only count=1", "在看板查看处置记录", model.P0, 0},
+		{"MANUAL_BAN", "manual ban fixture", "探针收到人工封禁操作", model.P2, 0},
+		{"TEST_NOTIFY", "VPSGuard notification test", "飞书通知通道可用", model.P2, 0},
+	} {
+		t.Run(tc.rule, func(t *testing.T) {
+			ev := model.Event{Rule: tc.rule, Severity: tc.severity, Message: tc.message, Evidence: &model.EventEvidence{Status: tc.status}}
+			card := buildFeishuCard([]model.Event{ev}, time.Now(), "")
+			event := card["body"].(map[string]any)["elements"].([]map[string]any)[2]["content"].(string)
+			if !strings.Contains(event, tc.want) || strings.Contains(event, tc.message) {
+				t.Errorf("unexpected event text: %s", event)
+			}
+			if tc.severity == model.P0 && card["header"].(map[string]any)["template"] != "red" {
+				t.Errorf("P0 card lost its red header: %v", card["header"])
+			}
+		})
+	}
+}
+
+func TestFeishuBlockedWaveCannotCrowdOutP0(t *testing.T) {
+	wave := model.Event{
+		Rule: model.ScanSwarm, Severity: model.P0,
+		Swarm: &model.ScanSwarmSummary{
+			BlockedAndBanned: true, Window: 90 * time.Minute, SourceCount: 2,
+			Rules: []string{"RCE", "SQLI"}, Statuses: []string{"403", "444"},
+			Paths: []string{"/fixture/example%3Dplaceholder/check?fixture=omitted"}, PathCount: 1,
+		},
+	}
+	events := make([]model.Event, 9)
+	for i := range events[:8] {
+		events[i] = wave
+	}
+	events[8] = model.Event{Rule: "BAN_FUSE", Severity: model.P0}
+	card := buildFeishuCard(events, time.Now(), "")
+	if card["header"].(map[string]any)["template"] != "red" {
+		t.Fatalf("verified wave changed the mixed P0 card color: %v", card["header"])
+	}
+	elements := card["body"].(map[string]any)["elements"].([]map[string]any)
+	if first := elements[2]["content"].(string); !strings.Contains(first, "[P0] 封禁熔断触发") {
+		t.Fatalf("the P0 event should appear before verified waves: %s", first)
+	}
+	waveMD := elements[3]["content"].(string)
+	for _, want := range []string{"[P2]", "1 小时 30 分钟", "403、444", "/fixture/[redacted]/check"} {
+		if !strings.Contains(waveMD, want) {
+			t.Errorf("missing %q in %s", want, waveMD)
+		}
+	}
+	if strings.Contains(waveMD, "placeholder") || strings.Contains(waveMD, "fixture=omitted") {
+		t.Errorf("path was not redacted: %s", waveMD)
+	}
+}
+
+func TestFeishuFusedBlockedWave(t *testing.T) {
+	ev := model.Event{Rule: model.ScanSwarm, Severity: model.P0, Swarm: &model.ScanSwarmSummary{
+		BlockedDuringFuse: true, Window: time.Hour, SourceCount: 2, Rules: []string{"SQLI"}, Statuses: []string{"403", "404"},
+	}}
+	card := buildFeishuCard([]model.Event{ev}, time.Now(), "")
+	if card["header"].(map[string]any)["template"] != "blue" {
+		t.Fatalf("expected a blue fuse digest: %v", card["header"])
+	}
+	event := card["body"].(map[string]any)["elements"].([]map[string]any)[2]["content"].(string)
+	for _, want := range []string{"[P2] 熔断期拦截汇总", "403、404 拦截", "未自动拉黑", "请关注封禁恢复"} {
+		if !strings.Contains(event, want) {
+			t.Errorf("missing %q in %s", want, event)
+		}
+	}
+	if strings.Contains(event, "已实时封禁") || strings.Contains(event, "暂无需处理") {
+		t.Errorf("fuse digest falsely implies bans were applied: %s", event)
+	}
+}

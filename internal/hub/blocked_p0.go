@@ -14,6 +14,7 @@ import (
 )
 
 const blockedP0WaveFile = "blocked_p0_waves.json"
+const fusedP0WaveFile = "fused_p0_waves.json"
 
 type blockedP0Observation struct {
 	At     time.Time `json:"at"`
@@ -27,17 +28,21 @@ type blockedP0Wave struct {
 	AlertedAt time.Time                       `json:"alerted_at,omitzero"`
 }
 
-func (h *Hub) recordBlockedP0Wave(node string, events []model.Event) error {
+func (h *Hub) recordBlockedP0Wave(node string, events []model.Event, duringFuse bool) error {
 	h.blockedP0WaveMu.Lock()
 	defer h.blockedP0WaveMu.Unlock()
-	lock, err := store.Lock(h.cfg.StateDir, "blocked_p0_waves")
+	filename := blockedP0WaveFile
+	if duringFuse {
+		filename = fusedP0WaveFile
+	}
+	lock, err := store.Lock(h.cfg.StateDir, strings.TrimSuffix(filename, ".json"))
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
 	now := time.Now().UTC()
 
-	path := filepath.Join(h.cfg.StateDir, blockedP0WaveFile)
+	path := filepath.Join(h.cfg.StateDir, filename)
 	waves := make(map[string]blockedP0Wave)
 	if err := store.Read(path, &waves); err != nil {
 		return err
@@ -87,7 +92,16 @@ func (h *Hub) recordBlockedP0Wave(node string, events []model.Event) error {
 	if len(wave.Sources) < h.swarmMinIPs() || now.Sub(wave.AlertedAt) < window {
 		return nil
 	}
-	digest := []model.Event{{At: now, Rule: SwarmRule, Severity: model.P0, NodeID: node, Message: wave.message(window)}}
+	summary := wave.summary(window)
+	summary.BlockedAndBanned, summary.BlockedDuringFuse = !duringFuse, duringFuse
+	description := "Blocked and live-banned scan wave"
+	if duringFuse {
+		description = "HTTP-blocked scan wave during ban fuse (new sources not banned)"
+	}
+	message := fmt.Sprintf("%s: %d distinct IPs in %s; rules: %s; HTTP: %s; paths (%d): %s",
+		description, summary.SourceCount, swarmWindowLabel(summary.Window), strings.Join(summary.Rules, "/"),
+		strings.Join(summary.Statuses, "/"), summary.PathCount, strings.Join(summary.Paths, ", "))
+	digest := []model.Event{{At: now, Rule: SwarmRule, Severity: model.P0, NodeID: node, Message: message, Swarm: summary}}
 	ensureEventIDs(digest)
 	if !h.enqueueNotificationBatch(digest, true) {
 		return errors.New("cannot enqueue blocked P0 wave in both notification queues")
@@ -105,7 +119,7 @@ func (h *Hub) recordBlockedP0Wave(node string, events []model.Event) error {
 	return nil
 }
 
-func (w blockedP0Wave) message(window time.Duration) string {
+func (w blockedP0Wave) summary(window time.Duration) *model.ScanSwarmSummary {
 	var rules, statuses, paths []string
 	for _, source := range w.Sources {
 		rules = append(rules, source.Rule)
@@ -118,7 +132,71 @@ func (w blockedP0Wave) message(window time.Duration) string {
 	slices.Sort(statuses)
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
-	return fmt.Sprintf("Blocked and live-banned scan wave: %d distinct IPs in %s; rules: %s; HTTP: %s; paths (%d): %s",
-		len(w.Sources), swarmWindowLabel(window), strings.Join(slices.Compact(rules), "/"),
-		strings.Join(slices.Compact(statuses), "/"), len(paths), strings.Join(paths[:min(3, len(paths))], ", "))
+	return &model.ScanSwarmSummary{
+		Window:      window,
+		SourceCount: len(w.Sources),
+		Rules:       slices.Compact(rules),
+		Statuses:    slices.Compact(statuses),
+		Paths:       paths[:min(3, len(paths))],
+		PathCount:   len(paths),
+	}
+}
+
+// latestBanFuse returns the most recent authenticated transition for this node.
+// An absent, expired or legacy transition leaves per-request P0 handling in force.
+func latestBanFuse(node string, now time.Time, events []model.Event) model.Event {
+	var latest model.Event
+	for _, ev := range events {
+		if ev.NodeID == node && ev.Rule == "BAN_FUSE" && ev.Severity == model.P0 &&
+			!ev.At.After(now) && !ev.At.Before(latest.At) {
+			latest = ev
+		}
+	}
+	return latest
+}
+
+func activeBanFuse(ev model.Event, now time.Time) bool {
+	return ev.Rule == "BAN_FUSE" && ev.Severity == model.P0 && !ev.At.IsZero() && !ev.At.After(now) &&
+		ev.Evidence != nil && ev.Evidence.BanFuseUntil.After(now) &&
+		ev.Evidence.BanFuseUntil.Sub(ev.At) <= 365*24*time.Hour
+}
+
+func isFuseBlockedP0(ev, fuse model.Event, now time.Time) bool {
+	if !isP0SQLIOrRCE(ev) || ev.Evidence == nil || ev.Ban != nil || ev.TargetIP == "" ||
+		(ev.Evidence.Status != 403 && ev.Evidence.Status != 404) || ev.NodeID != fuse.NodeID || !activeBanFuse(fuse, now) {
+		return false
+	}
+	skippedAt := ev.Evidence.BanFuseSkippedAt
+	return ev.Evidence.Action == "alert_only" && !skippedAt.IsZero() &&
+		!skippedAt.Before(fuse.At) && !skippedAt.After(now)
+}
+
+func (h *Hub) foldFusedBlockedP0(node string, events []model.Event) []model.Event {
+	h.triageMu.Lock()
+	defer h.triageMu.Unlock()
+	if !h.triagePolicyLocked().AutoSuppressBlockedBannedP0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	h.mu.Lock()
+	fuse := h.state.BanFuses[node]
+	snapshot, known := h.state.Nodes[node]
+	h.mu.Unlock()
+	if !known || (snapshot.DryRun != nil && *snapshot.DryRun) {
+		return nil
+	}
+	var folded []model.Event
+	for _, ev := range events {
+		if isFuseBlockedP0(ev, fuse, now) && h.isSecurityEventLogged(ev.ID) {
+			folded = append(folded, ev)
+		}
+	}
+	if len(folded) == 0 {
+		return nil
+	}
+	if err := h.recordBlockedP0Wave(node, folded, true); err != nil {
+		logError(fmt.Errorf("fused blocked P0 wave: %w", err))
+		return nil
+	}
+	return folded
 }

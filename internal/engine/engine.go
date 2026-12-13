@@ -397,6 +397,10 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 			event.Evidence.Action = "protected"
 		default:
 			event.Evidence.Action = "alert_only"
+			// A nil record with no error means the fuse skipped a new ban.
+			if err == nil && (event.Rule == detector.SQLI || event.Rule == detector.RCE) {
+				event.Evidence.BanFuseSkippedAt = now
+			}
 		}
 		if transition != nil {
 			transition.NodeID = cfg.NodeID

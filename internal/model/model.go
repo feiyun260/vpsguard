@@ -36,32 +36,48 @@ func IsBlockedHTTPStatus(status int) bool {
 const StaticQuarantine = "STATIC_QUARANTINE"
 
 type EventEvidence struct {
-	ObservationID   string `json:"observation_id,omitempty"`
-	RecordID        string `json:"record_id,omitempty"`
-	Result          string `json:"result,omitempty"`
-	Count           int    `json:"count,omitempty"`
-	Method          string `json:"method,omitempty"`
-	Path            string `json:"path,omitempty"`
-	Status          int    `json:"status,omitempty"`
-	Bytes           int    `json:"bytes,omitempty"`
-	Action          string `json:"action,omitempty"`           // "banned" | "dry_run" | "protected" | "alert_only"
-	DeployVerified  bool   `json:"deploy_verified,omitempty"`  // file is git-tracked, HEAD-clean, and non-web-owned
-	FileOwner       string `json:"file_owner,omitempty"`       // OS owner username or numeric UID
-	GitCommit       string `json:"git_commit,omitempty"`       // short HEAD commit hash when DeployVerified
-	UniformFallback bool   `json:"uniform_fallback,omitempty"` // >=3 distinct probed paths returned identical 2xx/3xx (status, bytes)
+	ObservationID    string    `json:"observation_id,omitempty"`
+	RecordID         string    `json:"record_id,omitempty"`
+	Result           string    `json:"result,omitempty"`
+	Count            int       `json:"count,omitempty"`
+	Method           string    `json:"method,omitempty"`
+	Path             string    `json:"path,omitempty"`
+	Status           int       `json:"status,omitempty"`
+	Bytes            int       `json:"bytes,omitempty"`
+	Action           string    `json:"action,omitempty"`             // "banned" | "dry_run" | "protected" | "alert_only"
+	DeployVerified   bool      `json:"deploy_verified,omitempty"`    // file is git-tracked, HEAD-clean, and non-web-owned
+	FileOwner        string    `json:"file_owner,omitempty"`         // OS owner username or numeric UID
+	GitCommit        string    `json:"git_commit,omitempty"`         // short HEAD commit hash when DeployVerified
+	UniformFallback  bool      `json:"uniform_fallback,omitempty"`   // >=3 distinct probed paths returned identical 2xx/3xx (status, bytes)
+	BanFuseUntil     time.Time `json:"ban_fuse_until,omitzero"`      // BAN_FUSE transition's configured window bound
+	BanFuseSkippedAt time.Time `json:"ban_fuse_skipped_at,omitzero"` // SQLI/RCE ban attempt skipped by the fuse
+}
+
+// ScanSwarmSummary is the in-memory detail of a Hub-generated scan digest.
+type ScanSwarmSummary struct {
+	BlockedAndBanned  bool
+	BlockedDuringFuse bool
+	Window            time.Duration
+	SourceCount       int
+	NodeCount         int
+	Rules             []string
+	Statuses          []string
+	Paths             []string
+	PathCount         int
 }
 
 type Event struct {
-	ID        string         `json:"id,omitempty"`
-	At        time.Time      `json:"at"`
-	Rule      string         `json:"rule"`
-	Severity  Severity       `json:"severity"`
-	TargetIP  string         `json:"target_ip,omitempty"`
-	TargetGeo string         `json:"-"` // Hub-resolved region/ISP display label for outbound notifications; never accepted from agent JSON
-	Message   string         `json:"message"`
-	NodeID    string         `json:"node_id,omitempty"`
-	Ban       *Ban           `json:"ban,omitempty"`
-	Evidence  *EventEvidence `json:"evidence,omitempty"`
+	ID        string            `json:"id,omitempty"`
+	At        time.Time         `json:"at"`
+	Rule      string            `json:"rule"`
+	Severity  Severity          `json:"severity"`
+	TargetIP  string            `json:"target_ip,omitempty"`
+	TargetGeo string            `json:"-"` // Hub-resolved region/ISP display label for outbound notifications; never accepted from agent JSON
+	Message   string            `json:"message"`
+	NodeID    string            `json:"node_id,omitempty"`
+	Ban       *Ban              `json:"ban,omitempty"`
+	Evidence  *EventEvidence    `json:"evidence,omitempty"`
+	Swarm     *ScanSwarmSummary `json:"-"` // Hub notification detail, never accepted from agent JSON
 }
 
 type Ban struct {
