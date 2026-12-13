@@ -353,7 +353,14 @@ func applyHubAllowlistSync(dir string, version string, entries []string, reqSeq 
 // generation even on a 204 ensures a later stale SyncAllowlist=true response
 // with a lower sequence is strictly discarded instead of overwriting the
 // confirmed cache.
-func advanceAppliedSeq(dir string, reqSeq uint64) error {
+//
+// The 204 only confirms the version this heartbeat carried (reqVersion). If a
+// stale response wrote a different snapshot to disk while the 204 was in
+// flight, the on-disk version no longer matches reqVersion, so the applied
+// generation must NOT be advanced against that foreign snapshot; it returns
+// without writing and lets the next heartbeat re-align from the on-disk
+// version.
+func advanceAppliedSeq(dir string, reqVersion string, reqSeq uint64) error {
 	path := filepath.Join(dir, "hub_allowlist.json")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		// No cache has ever been applied; there is nothing to protect yet.
@@ -365,7 +372,7 @@ func advanceAppliedSeq(dir string, reqSeq uint64) error {
 	if err != nil {
 		return err
 	}
-	if reqSeq <= current.SyncSeq {
+	if current.Version != reqVersion || reqSeq <= current.SyncSeq {
 		return nil
 	}
 	current.SyncSeq = reqSeq

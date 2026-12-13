@@ -64,8 +64,9 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 				} else {
 					// A 204 confirms the cache is up-to-date; advance the applied
 					// generation so a late stale SyncAllowlist=true response with a
-					// lower sequence is discarded.
-					syncErr = errors.Join(advanceAppliedSeq(cfg.StateDir, reqSeq), lock.Close())
+					// lower sequence is discarded. Only advance if the on-disk version
+					// still matches the one this heartbeat carried.
+					syncErr = errors.Join(advanceAppliedSeq(cfg.StateDir, allowVer, reqSeq), lock.Close())
 				}
 			} else {
 				syncErr = lerr

@@ -205,8 +205,8 @@ func TestRollbackDirRejectsAncestorSymlinkToTmp(t *testing.T) {
 	if err := os.MkdirAll(state, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkRollbackDir(state); err == nil {
-		t.Fatal("ancestor symlink into /tmp accepted")
+	if err := checkRollbackDir(state); err == nil || !strings.Contains(err.Error(), "temporary directory") {
+		t.Fatalf("ancestor symlink into /tmp must be rejected as a temporary directory, got %v", err)
 	}
 }
 

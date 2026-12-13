@@ -357,9 +357,9 @@ func TestAdvanceAppliedSeqOn204BlocksLateStaleSync(t *testing.T) {
 	if err := applyHubAllowlistSync(dir, verNew, []string{"192.0.2.2"}, 5); err != nil {
 		t.Fatal(err)
 	}
-	// A newer heartbeat (seq 7) gets a 204 (cache consistent): the applied
-	// generation advances even though no sync payload arrived.
-	if err := advanceAppliedSeq(dir, 7); err != nil {
+	// A newer heartbeat (seq 7, verNew) gets a 204 (cache consistent): the
+	// applied generation advances even though no sync payload arrived.
+	if err := advanceAppliedSeq(dir, verNew, 7); err != nil {
 		t.Fatal(err)
 	}
 	// A late SyncAllowlist=true response (seq 6) carrying the OLD snapshot must
@@ -370,6 +370,80 @@ func TestAdvanceAppliedSeqOn204BlocksLateStaleSync(t *testing.T) {
 	read, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
 	if err != nil || len(read.Entries) != 1 || read.Entries[0] != "192.0.2.2" || read.SyncSeq != 7 {
 		t.Fatalf("confirmed cache regressed: %+v %v", read, err)
+	}
+}
+
+func TestAdvanceAppliedSeqVersionGuard(t *testing.T) {
+	dir := t.TempDir()
+	verA := config.AllowlistVersion([]string{"192.0.2.1"})
+	verB := config.AllowlistVersion([]string{"192.0.2.2"})
+	// Current cache holds snapshot A at seq 7 (written by heartbeat seq 7).
+	if err := applyHubAllowlistSync(dir, verA, []string{"192.0.2.1"}, 7); err != nil {
+		t.Fatal(err)
+	}
+	// Meanwhile a stale response (seq 6) with snapshot B arrives and is
+	// discarded but the interleaving test still writes B manually to simulate
+	// a late write racing before the 204 arrives.
+	// Simulate: cache now holds B at seq 6 (a late write that slipped through
+	// before the version guard).
+	if err := store.Write(filepath.Join(dir, "hub_allowlist.json"), hubAllowlistState{Version: verB, Entries: []string{"192.0.2.2"}, SyncSeq: 6}); err != nil {
+		t.Fatal(err)
+	}
+	// Now the heartbeat seq 7 (sent with verA) gets a 204. The on-disk version
+	// is verB, NOT verA, so advanceAppliedSeq must NOT stamp seq 7 onto B.
+	if err := advanceAppliedSeq(dir, verA, 7); err != nil {
+		t.Fatal(err)
+	}
+	read, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
+	if err != nil || read.Version != verB || read.SyncSeq != 6 {
+		t.Fatalf("version guard failed to protect snapshot B: %+v %v", read, err)
+	}
+}
+
+func TestDeliver204AdvancesSeq(t *testing.T) {
+	// A real hub round-trip: the agent sends a heartbeat, the hub returns 204,
+	// and the applied generation is advanced so a late stale sync can't
+	// overwrite the confirmed cache.
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	verOne := config.AllowlistVersion([]string{"192.0.2.10"})
+	// Pre-seed a valid cache so the heartbeat carries a real version.
+	if err := saveHubAllowlist(cfg.StateDir, verOne, []string{"192.0.2.10"}); err != nil {
+		t.Fatal(err)
+	}
+	read, err := readHubAllowlistFile(filepath.Join(cfg.StateDir, "hub_allowlist.json"))
+	if err != nil || read.Version != verOne {
+		t.Fatalf("seed: %+v %v", read, err)
+	}
+	report := Report{DryRun: true, Events: nil, Bans: nil}
+	ctx := t.Context()
+	// Deliver is called inside Round when the lock is released. Round itself
+	// will try to open a hub connection; we test the internal 204 path by
+	// calling Deliver with a stub hub that returns 204 immediately.
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/heartbeat" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer stub.Close()
+	cfg.Hub.URL = stub.URL
+	cfg.Hub.WriteToken = strings.Repeat("w", 32)
+	if err := Deliver(ctx, cfg, report, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// After a 204, the applied generation must have advanced beyond the
+	// original seed.
+	read2, err := readHubAllowlistFile(filepath.Join(cfg.StateDir, "hub_allowlist.json"))
+	if err != nil || read2.Version != verOne || read2.SyncSeq == 0 || read2.SyncSeq <= read.SyncSeq {
+		t.Fatalf("deliver 204 did not advance seq: before=%d after=%d %v", read.SyncSeq, read2.SyncSeq, read2)
+	}
+	// A late SyncAllowlist=true response with a lower version must be discarded
+	// even though it arrives with a different snapshot.
+	verTwo := config.AllowlistVersion([]string{"192.0.2.20"})
+	if err := applyHubAllowlistSync(cfg.StateDir, verTwo, []string{"192.0.2.20"}, read.SyncSeq+1); err == nil {
+		t.Fatal("stale sync accepted after 204 from real deliver")
 	}
 }
 
