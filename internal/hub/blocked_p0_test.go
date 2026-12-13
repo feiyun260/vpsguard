@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,16 +28,26 @@ func blockedP0Event(now time.Time, ip string, status int) model.Event {
 
 func postP0Events(t *testing.T, h *Hub, node string, events ...model.Event) {
 	t.Helper()
-	body, err := json.Marshal(model.EventBatch{NodeID: node, Events: events})
+	postP0Report(t, h, "/api/v1/events", model.EventBatch{NodeID: node, Events: events})
+}
+
+func postP0Heartbeat(t *testing.T, h *Hub, node string, bans ...model.Ban) {
+	t.Helper()
+	postP0Report(t, h, "/api/v1/heartbeat", model.Heartbeat{NodeID: node, Bans: bans})
+}
+
+func postP0Report(t *testing.T, h *Hub, path string, payload any) {
+	t.Helper()
+	body, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/events", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+h.cfg.Hub.WriteToken)
 	w := httptest.NewRecorder()
 	h.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusNoContent {
-		t.Fatalf("event POST returned %d: %s", w.Code, w.Body)
+		t.Fatalf("POST %s returned %d: %s", path, w.Code, w.Body)
 	}
 }
 
@@ -57,6 +68,7 @@ func TestBlockedP0Suppression(t *testing.T) {
 		failFile   string
 		defaultOff bool
 		suppressed bool
+		snapshot   string
 	}{
 		{name: "403 real ban", status: 403, suppressed: true},
 		{name: "444 real ban RCE", status: 444, suppressed: true, mutate: func(ev *model.Event) { ev.Rule, ev.Ban.Rule = "RCE", "RCE" }},
@@ -73,6 +85,8 @@ func TestBlockedP0Suppression(t *testing.T) {
 			ev.At = ev.At.Add(-2 * time.Hour)
 			ev.Ban.CreatedAt, ev.Ban.ExpiresAt = ev.At, ev.At.Add(time.Hour)
 		}},
+		{name: "missing node snapshot", status: 403, snapshot: "absent"},
+		{name: "latest heartbeat removed the ban", status: 403, snapshot: "removed"},
 		{name: "other P0", status: 403, mutate: func(ev *model.Event) { ev.Rule, ev.Ban.Rule = "WEBSHELL_DROP", "WEBSHELL_DROP" }},
 		{name: "security log write failure", status: 403, failFile: "security_events.jsonl"},
 		{name: "audit write failure", status: 403, failFile: "audit_security.jsonl"},
@@ -95,6 +109,12 @@ func TestBlockedP0Suppression(t *testing.T) {
 			ev := blockedP0Event(time.Now().UTC(), "198.51.100.10", tc.status)
 			if tc.mutate != nil {
 				tc.mutate(&ev)
+			}
+			if ev.Ban != nil && !ev.Ban.DryRun && tc.snapshot != "absent" {
+				postP0Heartbeat(t, h, "node-a", *ev.Ban)
+			}
+			if tc.snapshot == "removed" {
+				postP0Heartbeat(t, h, "node-a")
 			}
 			postP0Events(t, h, "node-a", ev)
 			got := h.snapshot(time.Now()).Events[0]
@@ -121,6 +141,87 @@ func TestBlockedP0Suppression(t *testing.T) {
 	}
 }
 
+func TestAppendLineCheckedReportsSyncFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.jsonl")
+	previous := []byte("{}\n")
+	if err := os.WriteFile(path, previous, 0600); err != nil {
+		t.Fatal(err)
+	}
+	syncErr := errors.New("fixture sync failure")
+	err := appendLineWithSync(path, []byte("{\"fixture\":true}\n"), func(f *os.File) error {
+		got, readErr := os.ReadFile(f.Name())
+		if readErr != nil || !bytes.Equal(got, []byte("{}\n{\"fixture\":true}\n")) {
+			t.Fatalf("append must reach the file before syncing: %q %v", got, readErr)
+		}
+		return syncErr
+	})
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("sync error was lost: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, previous) {
+		t.Fatalf("failed append changed the previous record: %q %v", got, err)
+	}
+}
+
+func TestBlockedP0RechecksTTLAfterWaitingForAlertLock(t *testing.T) {
+	h := newSwarmHub(t, func(cfg *config.Config) {
+		on := true
+		cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+	})
+	now := time.Now().UTC()
+	ev := blockedP0Event(now, "198.51.100.10", 403)
+	ev.NodeID, ev.ID = "node-a", "ev-wait-ttl"
+	ev.Ban.ExpiresAt = now.Add(100 * time.Millisecond)
+	postP0Heartbeat(t, h, ev.NodeID, *ev.Ban)
+	if !h.appendSecurityEvent(ev) {
+		t.Fatal("failed to record fixture security evidence")
+	}
+	h.alertMu.Lock()
+	done := make(chan bool, 1)
+	go func() {
+		archived, suppressed := h.autoDisposeEvents([]model.Event{ev}, now, true)
+		done <- archived[ev.ID] || suppressed[ev.ID]
+	}()
+	<-time.After(time.Until(ev.Ban.ExpiresAt))
+	h.alertMu.Unlock()
+	if <-done {
+		t.Fatal("expired ban must keep the P0 open and eligible for notification")
+	}
+}
+
+func TestBlockedP0PolicyDisableWhileDispositionWaits(t *testing.T) {
+	h := newSwarmHub(t, func(cfg *config.Config) {
+		on := true
+		cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+	})
+	now := time.Now().UTC()
+	ev := blockedP0Event(now, "198.51.100.10", 403)
+	ev.NodeID, ev.ID = "node-a", "ev-wait-policy"
+	postP0Heartbeat(t, h, ev.NodeID, *ev.Ban)
+	if !h.appendSecurityEvent(ev) {
+		t.Fatal("failed to record fixture security evidence")
+	}
+	policy, generation := h.currentTriagePolicyGen()
+	h.alertMu.Lock()
+	done := make(chan bool, 1)
+	go func() {
+		archived, suppressed, stale := h.autoDisposeEventsChecked([]model.Event{ev}, policy, generation, false, now)
+		done <- stale && !archived[ev.ID] && !suppressed[ev.ID]
+	}()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPut, "/api/v1/settings/triage", strings.NewReader(`{"auto_suppress_blocked_banned_p0":false}`))
+	h.putTriageSettings(w, r)
+	h.alertMu.Unlock()
+	if w.Code != http.StatusOK || !<-done {
+		t.Fatal("a stale enabled policy must not archive or suppress the P0")
+	}
+	postP0Events(t, h, ev.NodeID, ev)
+	if got := takeP0Batch(h.notifyCh); len(got) != 1 || got[0].TargetIP != ev.TargetIP {
+		t.Fatalf("disabled policy should dispatch the next P0: %+v", got)
+	}
+}
+
 func TestBlockedP0DoorbellDelivery(t *testing.T) {
 	batches := make(chan []model.Event, 3)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +245,7 @@ func TestBlockedP0DoorbellDelivery(t *testing.T) {
 	passed := blockedP0Event(now, "198.51.100.12", 200)
 	dry := blockedP0Event(now, "198.51.100.13", 403)
 	dry.Ban.DryRun = true
+	postP0Heartbeat(t, h, "node-a", *blocked.Ban, *passed.Ban)
 	postP0Events(t, h, "node-a", blocked, passed, dry)
 	h.dispatchFilteredNotifications(context.Background(), takeP0Batch(h.notifyCh), now, func(err error) { t.Error(err) }, notifyNonFeishuOnly)
 	got := takeP0Batch(batches)
@@ -200,10 +302,14 @@ func TestBlockedP0Wave(t *testing.T) {
 		if i != 0 && i != 2 {
 			ev.Evidence.Path = fmt.Sprintf("/fixtures/path-%d?example=omitted", i)
 		}
+		postP0Heartbeat(t, h, "node-a", *ev.Ban)
 		postP0Events(t, h, "node-a", ev)
 		if i == 0 {
-			postP0Events(t, h, "node-b", blockedP0Event(now, "203.0.113.10", 403))
+			other := blockedP0Event(now, "203.0.113.10", 403)
+			postP0Heartbeat(t, h, "node-b", *other.Ban)
+			postP0Events(t, h, "node-b", other)
 			repeat := blockedP0Event(now, "::ffff:198.51.100.10", 403)
+			postP0Heartbeat(t, h, "node-a", *repeat.Ban)
 			postP0Events(t, h, "node-a", repeat)
 		}
 		if got := len(h.swarmNotifyCh); i < 2 && got != 0 || i >= 2 && got != 1 {
@@ -249,6 +355,7 @@ func TestBlockedP0WaveFailOpen(t *testing.T) {
 				}
 			}
 			a, b := blockedP0Event(now, "198.51.100.10", 403), blockedP0Event(now, "198.51.100.11", 403)
+			postP0Heartbeat(t, h, "node-a", *a.Ban, *b.Ban)
 			postP0Events(t, h, "node-a", a, b)
 			for _, q := range []chan []model.Event{h.notifyCh, h.feishuNotifyCh} {
 				got := takeP0Batch(q)
@@ -269,7 +376,9 @@ func TestBlockedP0WaveFailOpen(t *testing.T) {
 			for range cap(h.swarmFeishuNotifyCh) {
 				<-h.swarmFeishuNotifyCh
 			}
-			postP0Events(t, h, "node-a", blockedP0Event(now, "198.51.100.12", 403))
+			c := blockedP0Event(now, "198.51.100.12", 403)
+			postP0Heartbeat(t, h, "node-a", *a.Ban, *b.Ban, *c.Ban)
+			postP0Events(t, h, "node-a", c)
 			if len(h.swarmNotifyCh) != 1 || len(h.swarmFeishuNotifyCh) != 1 || len(h.notifyCh) != 0 {
 				t.Fatal("subsequent wave did not recover to one digest")
 			}
@@ -280,7 +389,9 @@ func TestBlockedP0WaveFailOpen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			postP0Events(t, reopened, "node-a", blockedP0Event(now, "198.51.100.13", 403))
+			d := blockedP0Event(now, "198.51.100.13", 403)
+			postP0Heartbeat(t, reopened, "node-a", *a.Ban, *b.Ban, *c.Ban, *d.Ban)
+			postP0Events(t, reopened, "node-a", d)
 			if len(reopened.swarmNotifyCh) != 0 || len(reopened.notifyCh) != 0 {
 				t.Fatal("restart reset the wave's notification window")
 			}

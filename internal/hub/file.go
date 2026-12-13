@@ -20,6 +20,10 @@ func EffectiveRetention(cfg config.Config) config.RetentionPolicy {
 }
 
 func appendLineChecked(path string, b []byte) error {
+	return appendLineWithSync(path, b, (*os.File).Sync)
+}
+
+func appendLineWithSync(path string, b []byte, syncFile func(*os.File) error) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -30,6 +34,9 @@ func appendLineChecked(path string, b []byte) error {
 	}
 	if err = f.Chmod(0600); err == nil {
 		_, err = f.Write(b)
+	}
+	if err == nil {
+		err = syncFile(f)
 	}
 	if err != nil {
 		_ = f.Truncate(origSize)

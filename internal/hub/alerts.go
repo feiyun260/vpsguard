@@ -237,16 +237,12 @@ func hasVerifiedDeployEvidence(ev model.Event) bool {
 }
 
 func hasLiveBannedEvidence(ev model.Event) bool {
-	if ev.Evidence == nil || ev.Evidence.Action != "banned" || ev.Ban == nil || ev.Ban.DryRun {
-		return false
-	}
-	if ev.Ban.IP == "" || ev.Ban.IP != ev.TargetIP || ev.Ban.Rule != ev.Rule {
-		return false
-	}
-	if ev.Ban.Backend == "" || ev.Ban.Backend == "noop" {
-		return false
-	}
-	return ev.Ban.Permanent || ev.Ban.ExpiresAt.After(ev.At)
+	return ev.Evidence != nil && ev.Evidence.Action == "banned" && matchingLiveBan(ev, ev.Ban, ev.At)
+}
+
+func matchingLiveBan(ev model.Event, ban *model.Ban, now time.Time) bool {
+	return ban != nil && !ban.DryRun && ban.IP != "" && ban.IP == ev.TargetIP && ban.Rule == ev.Rule &&
+		ban.Backend != "" && ban.Backend != "noop" && (ban.Permanent || ban.ExpiresAt.After(now))
 }
 
 func isP0SQLIOrRCE(ev model.Event) bool {
@@ -258,6 +254,21 @@ func hasBlockedBannedP0Evidence(ev model.Event, now time.Time) bool {
 	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && hasBlockedHTTPEvidence(ev) &&
 		(ev.Evidence.Status == 403 || ev.Evidence.Status == 444) && hasLiveBannedEvidence(ev) &&
 		(ev.Ban.Permanent || ev.Ban.ExpiresAt.After(now))
+}
+
+// hasCurrentBlockedBannedP0Locked verifies that the reporting node still lists
+// the same ban. Heartbeats and command acknowledgements replace this snapshot.
+func (h *Hub) hasCurrentBlockedBannedP0Locked(ev model.Event, now time.Time) bool {
+	if !hasBlockedBannedP0Evidence(ev, now) {
+		return false
+	}
+	node, exists := h.state.Nodes[ev.NodeID]
+	if !exists || (node.DryRun != nil && *node.DryRun) {
+		return false
+	}
+	return slices.ContainsFunc(node.Bans, func(ban model.Ban) bool {
+		return ban.CreatedAt.Equal(ev.Ban.CreatedAt) && ban.Backend == ev.Ban.Backend && matchingLiveBan(ev, &ban, now)
+	})
 }
 
 type autoDisposeMatch struct {
@@ -588,6 +599,7 @@ func (h *Hub) recordP0AutoCloseAudit(ids []string) error {
 
 func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool, bool) {
 	matches := make(map[string]autoDisposeMatch)
+	blockedP0s := make(map[string]model.Event)
 	order := make([]string, 0)
 	for _, ev := range events {
 		if !validEventID(ev.ID) {
@@ -605,24 +617,22 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 			order = append(order, ev.ID)
 		}
 		matches[ev.ID] = m
+		if m.suppressNotify && isP0SQLIOrRCE(ev) {
+			blockedP0s[ev.ID] = ev
+		}
 	}
 	if len(order) == 0 {
 		return nil, nil, false
 	}
 
-	// Snapshot active IDs without nesting the state and alert locks.
-	h.mu.Lock()
-	activeIDs := make(map[string]bool, len(h.state.Events))
-	for _, ev := range h.state.Events {
-		activeIDs[ev.ID] = true
-	}
-	h.mu.Unlock()
-
+	// Hold the policy generation through the disposition commit. For blocked
+	// P0 candidates, also serialize latest-ban validation with node updates.
+	// Lock order: alertMu -> triageMu -> mu. PUT releases triageMu before its sweep.
 	h.alertMu.Lock()
 	defer h.alertMu.Unlock()
-
-	// Abort if policy changed concurrently so a disabled switch cannot close alerts after PUT returned.
-	if _, curGen := h.currentTriagePolicyGen(); curGen != expectedGen {
+	h.triageMu.Lock()
+	defer h.triageMu.Unlock()
+	if h.triageGen != expectedGen {
 		return nil, nil, true
 	}
 
@@ -632,8 +642,19 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	}
 	candidateIDs := make([]string, 0, len(order))
 	p0CandidateIDs := make([]string, 0)
+	h.mu.Lock()
+	activeIDs := make(map[string]bool, len(h.state.Events))
+	for _, ev := range h.state.Events {
+		activeIDs[ev.ID] = true
+	}
+	checkedAt := time.Now().UTC()
 	for _, id := range order {
 		if _, exists := next[id]; exists {
+			delete(blockedP0s, id)
+			continue
+		}
+		if ev, ok := blockedP0s[id]; ok && !h.hasCurrentBlockedBannedP0Locked(ev, checkedAt) {
+			delete(blockedP0s, id)
 			continue
 		}
 		candidateIDs = append(candidateIDs, id)
@@ -641,6 +662,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 			p0CandidateIDs = append(p0CandidateIDs, id)
 		}
 	}
+	h.mu.Unlock()
 	if len(candidateIDs) == 0 {
 		return nil, nil, false
 	}
@@ -657,9 +679,18 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 
 	archivedIDs := make(map[string]bool, len(candidateIDs))
 	suppressNotifyIDs := make(map[string]bool, len(candidateIDs))
+	if len(blockedP0s) > 0 && allowP0 {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+	}
+	commitTime := time.Now().UTC()
 	for _, id := range candidateIDs {
 		m := matches[id]
 		if m.isP0 && !allowP0 {
+			continue
+		}
+		// Audit writes can wait on disk or the log mutex while a timed ban expires.
+		if ev, ok := blockedP0s[id]; ok && !h.hasCurrentBlockedBannedP0Locked(ev, commitTime) {
 			continue
 		}
 		note := m.note

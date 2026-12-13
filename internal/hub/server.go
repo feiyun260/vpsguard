@@ -471,15 +471,15 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	now := time.Now().UTC()
 	allowBlockedBannedP0 := h.currentTriagePolicy().AutoSuppressBlockedBannedP0
+	h.mu.Lock()
 	pathScans := filtered
 	if allowBlockedBannedP0 {
 		// Quiet candidates have their own node-level digest. Keep them out of the
 		// legacy per-path digest so a wave on one path does not alert twice.
 		pathScans = slices.DeleteFunc(slices.Clone(filtered), func(ev model.Event) bool {
-			return hasBlockedBannedP0Evidence(ev, now)
+			return h.hasCurrentBlockedBannedP0Locked(ev, now)
 		})
 	}
-	h.mu.Lock()
 	old := h.state.Events
 	oldSwarm := h.state.Swarm
 	filtered = append(h.detectSwarmLocked(pathScans, now), filtered...)
