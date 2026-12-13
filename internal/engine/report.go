@@ -59,15 +59,24 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 				events = append(events, ev)
 			}
 		}
-		if !fuseEvidence {
-			for i, ev := range events {
-				events[i] = ev.WithoutBanFuseEvidence()
-			}
-		}
 		for batch := range slices.Chunk(events, 128) {
-			hubErr = errors.Join(hubErr, post(ctx, client, cfg.Hub, "/api/v1/events", model.EventBatch{
-				NodeID: cfg.NodeID, Events: batch,
-			}))
+			payload := model.EventBatch{NodeID: cfg.NodeID, Events: batch}
+			if fuseEvidence {
+				status, err := post(ctx, client, cfg.Hub, "/api/v1/events", payload)
+				if status != http.StatusBadRequest || !slices.ContainsFunc(batch, func(ev model.Event) bool {
+					return ev.Evidence != nil && (!ev.Evidence.BanFuseUntil.IsZero() || !ev.Evidence.BanFuseSkippedAt.IsZero())
+				}) {
+					hubErr = errors.Join(hubErr, err)
+					continue
+				}
+				// Hub may have rolled back since the heartbeat. Retry this batch and downgrade the rest of this round.
+				fuseEvidence = false
+			}
+			for i, ev := range batch {
+				batch[i] = ev.WithoutBanFuseEvidence()
+			}
+			_, err := post(ctx, client, cfg.Hub, "/api/v1/events", payload)
+			hubErr = errors.Join(hubErr, err)
 		}
 		if len(hbResp.Commands) > 0 && ctx.Err() == nil {
 			hubErr = errors.Join(hubErr, handleRemoteCommands(ctx, client, cfg, report.DryRun, hbResp.Commands, now))
@@ -195,31 +204,32 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 	}
 	execErr = errors.Join(execErr, lock.Close())
 	for _, ack := range acks {
-		execErr = errors.Join(execErr, post(ctx, client, cfg.Hub, "/api/v1/commands/ack", ack))
+		_, err := post(ctx, client, cfg.Hub, "/api/v1/commands/ack", ack)
+		execErr = errors.Join(execErr, err)
 	}
 	return execErr
 }
 
-func post(ctx context.Context, client *http.Client, hub config.Hub, path string, value any) error {
+func post(ctx context.Context, client *http.Client, hub config.Hub, path string, value any) (int, error) {
 	data, err := json.Marshal(value)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub.URL, "/")+path, bytes.NewReader(data))
 	if err != nil {
-		return errors.New("cannot construct hub request")
+		return 0, errors.New("cannot construct hub request")
 	}
 	request.Header.Set("Authorization", "Bearer "+hub.WriteToken)
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("hub %s transport failed", path)
+		return 0, fmt.Errorf("hub %s transport failed", path)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("hub %s returned HTTP %d", path, response.StatusCode)
+		return response.StatusCode, fmt.Errorf("hub %s returned HTTP %d", path, response.StatusCode)
 	}
-	return nil
+	return response.StatusCode, nil
 }
 
 func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {

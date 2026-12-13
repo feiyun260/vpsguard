@@ -149,6 +149,11 @@ func (h *Hub) appendSecurityEvent(event model.Event) bool {
 	defer func() { lock.Close() }()
 	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
 	key := event.NodeID + "\x00" + event.Rule + "\x00" + event.TargetIP
+	if event.HasConfirmedHTTPBlock() {
+		key += "\x00blocked"
+	} else {
+		key += "\x00other"
+	}
 	if event.TargetIP == "" {
 		// Distinct IP-less security events (e.g. WEBSHELL_DROP, SSH_KEY_ADDED) must not collapse under a 1-minute dedup key.
 		if event.ID != "" {

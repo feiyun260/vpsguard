@@ -550,10 +550,19 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 			Action string `json:"action"`
 		} `json:"evidence"`
 	}
-	for _, heartbeatStatus := range []int{http.StatusNoContent, http.StatusOK} {
-		t.Run(fmt.Sprint(heartbeatStatus), func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		heartbeatStatus int
+		rollback        bool
+	}{
+		{"204", http.StatusNoContent, false},
+		{"200", http.StatusOK, false},
+		{"rollback-after-heartbeat", http.StatusNoContent, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var reports [][]legacyEvent
 			var webhook []legacyEvent
+			var eventRequests int
 			useP0TestTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/heartbeat":
@@ -561,12 +570,16 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 					if !decode(w, r, &hb) {
 						return
 					}
-					w.WriteHeader(heartbeatStatus)
-					if heartbeatStatus == http.StatusOK {
+					if tc.rollback {
+						w.Header().Set(model.BanFuseEvidenceHeader, "1")
+					}
+					w.WriteHeader(tc.heartbeatStatus)
+					if tc.heartbeatStatus == http.StatusOK {
 						_, _ = w.Write([]byte("{}"))
 					}
 					return
 				case "/api/v1/events":
+					eventRequests++
 					var batch struct {
 						NodeID string        `json:"node_id"`
 						Events []legacyEvent `json:"events"`
@@ -605,6 +618,9 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 			for len(events) < 128 {
 				events = append(events, model.Event{At: now, Rule: "SCAN_404", Severity: model.P1})
 			}
+			events[127] = model.Event{At: now, Rule: "RCE", Severity: model.P0, Evidence: &model.EventEvidence{
+				Status: 444, BanFuseSkippedAt: now,
+			}}
 			events = append(events, model.Event{At: now, Rule: "BAN_FUSE", Severity: model.P0, Evidence: &model.EventEvidence{
 				BanFuseUntil: now.Add(time.Hour),
 			}})
@@ -613,6 +629,13 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 			}
 			if len(reports) != 2 || len(reports[0]) != 128 || len(reports[1]) != 1 {
 				t.Fatalf("expected batches of 128 and 1 accepted by legacy Hub: %v", reports)
+			}
+			wantRequests := 2
+			if tc.rollback {
+				wantRequests++
+			}
+			if eventRequests != wantRequests || reports[1][0].Rule != "RCE" {
+				t.Fatalf("expected %d event requests and the next batch intact, got %d requests and %+v", wantRequests, eventRequests, reports[1])
 			}
 			head := reports[0]
 			if head[0].Rule != "BAN_FUSE" || head[0].Evidence != nil || head[1].Evidence == nil ||
