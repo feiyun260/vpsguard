@@ -349,6 +349,30 @@ func TestAllowlistSyncSeqDifferentSnapshotsNeverOverwrite(t *testing.T) {
 	}
 }
 
+func TestAdvanceAppliedSeqOn204BlocksLateStaleSync(t *testing.T) {
+	dir := t.TempDir()
+	verOld := config.AllowlistVersion([]string{"192.0.2.1"})
+	verNew := config.AllowlistVersion([]string{"192.0.2.2"})
+	// Current cache holds the newer snapshot at applied seq 5.
+	if err := applyHubAllowlistSync(dir, verNew, []string{"192.0.2.2"}, 5); err != nil {
+		t.Fatal(err)
+	}
+	// A newer heartbeat (seq 7) gets a 204 (cache consistent): the applied
+	// generation advances even though no sync payload arrived.
+	if err := advanceAppliedSeq(dir, 7); err != nil {
+		t.Fatal(err)
+	}
+	// A late SyncAllowlist=true response (seq 6) carrying the OLD snapshot must
+	// be strictly discarded.
+	if err := applyHubAllowlistSync(dir, verOld, []string{"192.0.2.1"}, 6); err == nil {
+		t.Fatal("late stale sync accepted after 204")
+	}
+	read, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
+	if err != nil || len(read.Entries) != 1 || read.Entries[0] != "192.0.2.2" || read.SyncSeq != 7 {
+		t.Fatalf("confirmed cache regressed: %+v %v", read, err)
+	}
+}
+
 func TestAllocateSyncSeqIsStrictlyMonotonic(t *testing.T) {
 	dir := t.TempDir()
 	seen := map[uint64]bool{}

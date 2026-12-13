@@ -57,9 +57,16 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		})
 		hubErr = errors.Join(hubErr, err)
 		var syncErr error = seqErr
-		if err == nil && seqErr == nil && hbResp.SyncAllowlist {
+		if err == nil && seqErr == nil {
 			if lock, lerr := agentLock(cfg); lerr == nil {
-				syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, reqSeq), lock.Close())
+				if hbResp.SyncAllowlist {
+					syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, reqSeq), lock.Close())
+				} else {
+					// A 204 confirms the cache is up-to-date; advance the applied
+					// generation so a late stale SyncAllowlist=true response with a
+					// lower sequence is discarded.
+					syncErr = errors.Join(advanceAppliedSeq(cfg.StateDir, reqSeq), lock.Close())
+				}
 			} else {
 				syncErr = lerr
 			}

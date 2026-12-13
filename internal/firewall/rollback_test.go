@@ -188,6 +188,28 @@ func TestRollbackDirAndMissingStateFailClosed(t *testing.T) {
 	}
 }
 
+func TestRollbackDirRejectsAncestorSymlinkToTmp(t *testing.T) {
+	target, err := os.MkdirTemp("/tmp", "vpsguard-target-*")
+	if err != nil {
+		t.Skip("/tmp unavailable")
+	}
+	defer os.RemoveAll(target)
+	parent := t.TempDir()
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlink unsupported")
+	}
+	// The state dir has a literal path outside /tmp, but its ancestor is a
+	// symlink resolving into /tmp: it must still be rejected.
+	state := filepath.Join(link, "state")
+	if err := os.MkdirAll(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRollbackDir(state); err == nil {
+		t.Fatal("ancestor symlink into /tmp accepted")
+	}
+}
+
 func TestPermanentUpgradeNeedsIndependentRollback(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

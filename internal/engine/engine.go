@@ -348,6 +348,30 @@ func applyHubAllowlistSync(dir string, version string, entries []string, reqSeq 
 	return store.Write(path, st)
 }
 
+// advanceAppliedSeq records that a heartbeat was acknowledged as up-to-date
+// (204 / no change) for the given request sequence. Advancing the applied
+// generation even on a 204 ensures a later stale SyncAllowlist=true response
+// with a lower sequence is strictly discarded instead of overwriting the
+// confirmed cache.
+func advanceAppliedSeq(dir string, reqSeq uint64) error {
+	path := filepath.Join(dir, "hub_allowlist.json")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		// No cache has ever been applied; there is nothing to protect yet.
+		return nil
+	} else if err != nil {
+		return err
+	}
+	current, err := readHubAllowlistFile(path)
+	if err != nil {
+		return err
+	}
+	if reqSeq <= current.SyncSeq {
+		return nil
+	}
+	current.SyncSeq = reqSeq
+	return store.Write(path, current)
+}
+
 // syncSeqCounter is persisted separately from the allowlist cache so that a
 // request sequence can be allocated even before the first valid sync lands.
 type syncSeqCounter struct {

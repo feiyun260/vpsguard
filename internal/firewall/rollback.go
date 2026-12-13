@@ -161,19 +161,35 @@ func checkRollbackState(dir string) error {
 
 // verifyRollbackDir rejects state directories that a PrivateTmp=yes service
 // cannot reliably share with the independent systemd timer, or that are not
-// owned by root. The transient rollback unit runs outside the agent's private
-// /tmp namespace, so any path under a temporary directory would resolve to a
-// different location (or be missing) and leave an unconfirmed ban without a
-// rollback.
+// owned by root. Both the literal path and its fully-resolved real path are
+// checked so a symlinked ancestor cannot redirect the directory into a
+// temporary location that the timer cannot see.
 func verifyRollbackDir(dir string, fi os.FileInfo) error {
-	clean := filepath.Clean(dir)
-	for _, tmp := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
-		if clean == tmp || strings.HasPrefix(clean, tmp+string(filepath.Separator)) {
-			return errors.New("rollback state directory must not be under a temporary directory")
-		}
+	if err := rejectTempDir(filepath.Clean(dir)); err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return errors.New("rollback state directory cannot be resolved")
+	}
+	if err := rejectTempDir(real); err != nil {
+		return err
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
 		return errors.New("rollback state directory must be owned by root")
+	}
+	return nil
+}
+
+// rejectTempDir rejects paths that resolve under a temporary directory. A
+// transient systemd timer runs outside the agent's PrivateTmp namespace, so
+// such a path would resolve to a different location (or be missing) for the
+// timer and leave an unconfirmed ban without a rollback.
+func rejectTempDir(path string) error {
+	for _, tmp := range []string{"/tmp", "/var/tmp", "/dev/shm", "/private/tmp"} {
+		if path == tmp || strings.HasPrefix(path, tmp+string(filepath.Separator)) {
+			return errors.New("rollback state directory must not be under a temporary directory")
+		}
 	}
 	return nil
 }
