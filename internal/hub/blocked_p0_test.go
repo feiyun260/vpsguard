@@ -650,6 +650,54 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 			}
 		})
 	}
+	t.Run("capable-hub-400-does-not-downgrade", func(t *testing.T) {
+		var eventRequests int
+		var secondBatch []model.Event
+		useP0TestTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/heartbeat":
+				w.Header().Set(model.BanFuseEvidenceHeader, "1")
+				w.WriteHeader(http.StatusNoContent)
+			case "/api/v1/events":
+				w.Header().Set(model.BanFuseEvidenceHeader, "1")
+				eventRequests++
+				if eventRequests == 1 {
+					http.Error(w, "invalid event", http.StatusBadRequest)
+					return
+				}
+				var batch model.EventBatch
+				if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+					t.Errorf("decode second batch: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				secondBatch = batch.Events
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		cfg := config.Defaults()
+		cfg.StateDir, cfg.NodeID = t.TempDir(), "example-node"
+		cfg.Hub.URL = "https://hub.example.invalid"
+		now := time.Now().UTC()
+		events := make([]model.Event, 129)
+		events[0] = model.Event{At: now, Rule: "BAN_FUSE", Severity: model.P0, Evidence: &model.EventEvidence{BanFuseUntil: now.Add(time.Hour)}}
+		for i := 1; i < 128; i++ {
+			events[i] = model.Event{At: now, Rule: "SCAN_404", Severity: model.P1}
+		}
+		events[128] = model.Event{At: now, Rule: "RCE", Severity: model.P0, Evidence: &model.EventEvidence{Status: 444, BanFuseSkippedAt: now}}
+		err := engine.Deliver(t.Context(), cfg, engine.Report{Events: events}, now)
+		if err == nil {
+			t.Fatal("expected error from capable Hub 400 on first batch")
+		}
+		if eventRequests != 2 {
+			t.Fatalf("capable Hub 400 should not trigger legacy retry; got %d requests", eventRequests)
+		}
+		if len(secondBatch) != 1 || secondBatch[0].Evidence == nil || secondBatch[0].Evidence.BanFuseSkippedAt.IsZero() {
+			t.Fatalf("capable Hub 400 stripped fuse evidence from subsequent batch: %+v", secondBatch)
+		}
+	})
 }
 
 func TestProbeFuseCooldownKeepsSameSourceP0(t *testing.T) {

@@ -428,6 +428,7 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 }
 
 func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
+	w.Header().Set(model.BanFuseEvidenceHeader, "1")
 	var batch model.EventBatch
 	if !decode(w, r, &batch) {
 		return
