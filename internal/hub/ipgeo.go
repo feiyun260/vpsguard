@@ -92,7 +92,7 @@ func isDocTestIP(ip string) bool {
 // synchronously under a bounded 2s total budget so urgent P0 alerts are never stalled by GeoIP.
 func (h *Hub) resolveIPGeoForNotify(ctx context.Context, ips []string) map[string]string {
 	out := make(map[string]string)
-	if len(ips) == 0 {
+	if !h.cfg.Hub.IPGeoEnabled || len(ips) == 0 {
 		return out
 	}
 	now := time.Now().UTC()
@@ -210,7 +210,7 @@ func pruneIPGeoLocked(m map[string]IPGeo) {
 }
 
 func (h *Hub) enqueueIPGeo(ips ...string) {
-	if h.ipGeoCh == nil || len(ips) == 0 {
+	if !h.cfg.Hub.IPGeoEnabled || h.ipGeoCh == nil || len(ips) == 0 {
 		return
 	}
 	now := time.Now().UTC()
@@ -285,6 +285,9 @@ func (h *Hub) ipGeoSnapshotFor(ips []string) map[string]IPGeo {
 }
 
 func (h *Hub) ipGeoWorker(ctx context.Context) {
+	if !h.cfg.Hub.IPGeoEnabled {
+		return
+	}
 	// Warm cache for IPs already present in Hub state at startup (newest events first).
 	h.mu.Lock()
 	var seed []string
@@ -368,6 +371,9 @@ func (h *Hub) ipGeoWorker(ctx context.Context) {
 }
 
 func (h *Hub) resolveIPGeo(ctx context.Context, ip string) (IPGeo, error) {
+	if !h.cfg.Hub.IPGeoEnabled {
+		return IPGeo{}, errors.New("external IP geolocation is disabled")
+	}
 	if h.ipGeoLookupFn != nil {
 		return h.ipGeoLookupFn(ctx, ip)
 	}

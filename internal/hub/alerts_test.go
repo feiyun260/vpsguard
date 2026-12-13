@@ -35,6 +35,7 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 			defer webhook.Close()
 
 			h, cookie, cfg := makeAdminHub(t, []string{webhook.URL + "/"})
+			h.cfg.Hub.IPGeoEnabled = true
 			if optOut {
 				if err := json.Unmarshal([]byte(`{"auto_archive_scan_noise":false}`), &h.cfg.Hub); err != nil {
 					t.Fatal(err)

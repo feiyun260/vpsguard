@@ -153,7 +153,7 @@ func TestManagerPersistenceTTLAndRateFuse(t *testing.T) {
 	fake := &memoryFirewall{active: make(map[netip.Addr]bool)}
 	open := func(dry bool) *Manager {
 		t.Helper()
-		manager, err := Open(dir, cfg, dry, nil)
+		manager, err := openGuardedTest(dir, cfg, dry, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -261,6 +261,9 @@ func TestUFWOwnershipAndArguments(t *testing.T) {
 			return status, nil
 		}
 		mutations = append(mutations, args)
+		if len(args) > 2 && args[1] == "delete" && args[2] == "deny" {
+			status = strings.ReplaceAll(status, "[ 3] Anywhere DENY IN 192.0.2.21 # VPSGUARD\n", "")
+		}
 		if len(args) == 3 && args[1] == "delete" && args[2] == "2" {
 			status = strings.ReplaceAll(status, "[ 2] 22/tcp ALLOW IN 192.0.2.22 # VPSGUARD\n", "")
 		}
@@ -474,7 +477,7 @@ func TestReapIgnoresOnlyUnavailableIPv6Table(t *testing.T) {
 		t.Run(fixture.name, func(t *testing.T) {
 			cfg := config.Defaults().Firewall
 			cfg.Backend, cfg.DryRun = "iptables", false
-			m, err := Open(t.TempDir(), cfg, false, nil)
+			m, err := openGuardedTest(t.TempDir(), cfg, false, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -511,7 +514,7 @@ func TestRemoteBanOnActiveBanReportsExistingTTL(t *testing.T) {
 	cfg := config.Defaults().Firewall
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
-	m, err := Open(t.TempDir(), cfg, false, nil)
+	m, err := openGuardedTest(t.TempDir(), cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +551,7 @@ func TestRemotePermanentUpgradesLiveBanWithoutDuplicateRule(t *testing.T) {
 	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
 	open := func() *Manager {
 		t.Helper()
-		m, err := Open(dir, cfg, false, nil)
+		m, err := openGuardedTest(dir, cfg, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -571,7 +574,10 @@ func TestRemotePermanentUpgradesLiveBanWithoutDuplicateRule(t *testing.T) {
 	if mem.bans != 1 || !mem.active[netip.MustParseAddr("198.51.100.91")] {
 		t.Fatalf("upgrade must not re-apply the kernel rule: bans=%d active=%v", mem.bans, mem.active)
 	}
-	// The upgrade must survive a restart and never be reaped by TTL.
+	if err := m.Confirm(m.Pending()[upgraded.IP].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	// The confirmed upgrade must survive a restart and never be reaped by TTL.
 	m2 := open()
 	if err := m2.Reap(ctx, now.Add(10*365*24*time.Hour)); err != nil {
 		t.Fatal(err)
@@ -590,7 +596,7 @@ func TestDryRunUpgradeKeepsStateUntouched(t *testing.T) {
 	cfg.DryRun = true
 	cfg.Backend = "iptables"
 	dir := t.TempDir()
-	m, err := Open(dir, cfg, true, nil)
+	m, err := openGuardedTest(dir, cfg, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +614,7 @@ func TestDryRunUpgradeKeepsStateUntouched(t *testing.T) {
 	if got := m.state.Active[live.IP]; got.Permanent || !got.ExpiresAt.Equal(live.ExpiresAt) {
 		t.Fatalf("dry-run upgrade must not mutate the record, state=%+v", got)
 	}
-	reopened, err := Open(dir, cfg, true, nil)
+	reopened, err := openGuardedTest(dir, cfg, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +629,7 @@ func TestStaleRecordIsReappliedInsteadOfPromoted(t *testing.T) {
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
 	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
-	m, err := Open(t.TempDir(), cfg, false, nil)
+	m, err := openGuardedTest(t.TempDir(), cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +657,7 @@ func TestFirewalldRebootDropsStaleRecordBeforePermanentUpgrade(t *testing.T) {
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
 	mem := &memoryFirewall{active: make(map[netip.Addr]bool)}
-	m, err := Open(t.TempDir(), cfg, false, nil)
+	m, err := openGuardedTest(t.TempDir(), cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +690,7 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	cfg := config.Defaults().Firewall
 	cfg.DryRun = false
 	cfg.Backend = "iptables"
-	m, err := Open(dir, cfg, false, nil)
+	m, err := openGuardedTest(dir, cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +712,10 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	if _, _, err := m.Ban(ctx, "198.51.100.77", "REMOTE_BAN", "dup", PermanentTTL, now); !errors.Is(err, ErrAlreadyBanned) || !strings.Contains(err.Error(), "permanently") {
 		t.Fatalf("duplicate remote ban over a permanent ban must report ErrAlreadyBanned, got %v", err)
 	}
-	// Permanent ban MUST survive Reap even far in the future.
+	if err := m.Confirm(m.Pending()[ban.IP].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	// Confirmed permanent bans survive Reap even far in the future.
 	if err := m.Reap(ctx, now.Add(10*365*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +724,7 @@ func TestPermanentBanLifecycleAndAllowlistOverride(t *testing.T) {
 	}
 	// Adding the IP to allowlist MUST still override and revoke the permanent ban on Reap.
 	cfg.AllowIPs = []string{"198.51.100.77"}
-	m2, err := Open(dir, cfg, false, nil)
+	m2, err := openGuardedTest(dir, cfg, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,7 +745,7 @@ func TestDryRunNeverSyncsFirewalldBoot(t *testing.T) {
 	cfg.DryRun = true
 	cfg.Backend = "iptables"
 	dir := t.TempDir()
-	m, err := Open(dir, cfg, true, nil)
+	m, err := openGuardedTest(dir, cfg, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -756,5 +765,14 @@ func TestDryRunNeverSyncsFirewalldBoot(t *testing.T) {
 	}
 	if m.state.FirewalldBoot != "boot-old" || m.state.Active[stale.IP].Permanent {
 		t.Fatalf("dry-run must not write state: %+v", m.state)
+	}
+}
+
+func TestUnbanMustVerifyDeletion(t *testing.T) {
+	b := backend{name: "ufw", run: func(context.Context, string, ...string) (string, error) {
+		return "Status: active\n[ 1] Anywhere DENY IN 192.0.2.20 # VPSGUARD\n", nil
+	}}
+	if err := b.unban(context.Background(), netip.MustParseAddr("192.0.2.20")); err == nil {
+		t.Fatal("unverified removal succeeded")
 	}
 }

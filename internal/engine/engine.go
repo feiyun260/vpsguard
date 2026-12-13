@@ -56,9 +56,10 @@ func saveEvents(dir string, s state, events []model.Event) error {
 }
 
 type Report struct {
-	Events []model.Event `json:"events"`
-	Bans   []model.Ban   `json:"bans"`
-	DryRun bool          `json:"dry_run"`
+	Pending map[string]firewall.Receipt `json:"pending,omitempty"`
+	Events  []model.Event               `json:"events"`
+	Bans    []model.Ban                 `json:"bans"`
+	DryRun  bool                        `json:"dry_run"`
 }
 
 type source struct {
@@ -259,25 +260,51 @@ type hubAllowlistState struct {
 	Entries []string `json:"entries"`
 }
 
-func readHubAllowlist(dir string) hubAllowlistState {
-	var st hubAllowlistState
-	if err := store.Read(filepath.Join(dir, "hub_allowlist.json"), &st); err != nil {
-		return hubAllowlistState{}
+var errAllowlist = errors.New("Hub allowlist missing or invalid: live bans suspended until a verified sync")
+
+func checkedAllowlist(version string, entries []string) (hubAllowlistState, error) {
+	if len(entries) > config.MaxAllowlistEntries {
+		return hubAllowlistState{}, errAllowlist
 	}
-	return st
+	clean := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		_, canon, err := config.ParseStrictAllow(raw)
+		if err != nil {
+			return hubAllowlistState{}, errAllowlist
+		}
+		clean = append(clean, canon)
+	}
+	if config.AllowlistVersion(clean) != version {
+		return hubAllowlistState{}, errAllowlist
+	}
+	return hubAllowlistState{Version: version, Entries: clean}, nil
+}
+
+func readHubAllowlist(cfg config.Config) (hubAllowlistState, error) {
+	path := filepath.Join(cfg.StateDir, "hub_allowlist.json")
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && (cfg.Hub.URL == "" || cfg.Firewall.DryRun || cfg.Firewall.Backend == "noop") {
+		return hubAllowlistState{}, nil
+	}
+	if err != nil || !fi.Mode().IsRegular() {
+		return hubAllowlistState{}, errAllowlist
+	}
+	var st struct {
+		Version *string
+		Entries []string
+	}
+	if err := store.Read(path, &st); err != nil || st.Version == nil || st.Entries == nil {
+		return hubAllowlistState{}, errAllowlist
+	}
+	return checkedAllowlist(*st.Version, st.Entries)
 }
 
 func saveHubAllowlist(dir string, version string, entries []string) error {
-	clean := make([]string, 0, len(entries))
-	for _, raw := range entries {
-		if _, canon, err := config.ParseStrictAllow(raw); err == nil {
-			clean = append(clean, canon)
-		}
+	st, err := checkedAllowlist(version, entries)
+	if err != nil {
+		return err
 	}
-	return store.Write(filepath.Join(dir, "hub_allowlist.json"), hubAllowlistState{
-		Version: version,
-		Entries: clean,
-	})
+	return store.Write(filepath.Join(dir, "hub_allowlist.json"), st)
 }
 
 // selfHosts lists the Hub hosts this node talks to or advertises. The firewall
@@ -351,22 +378,29 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 	if err != nil {
 		return Report{}, err
 	}
-	hubAllow := readHubAllowlist(cfg.StateDir)
+	hubAllow, allowErr := readHubAllowlist(cfg)
 	manager, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry, selfHosts(cfg))
 	if err != nil {
 		return Report{}, err
 	}
-	result := manager.Reap(ctx, now)
+	if allowErr != nil {
+		manager.Suspend(allowErr)
+	}
+	result := errors.Join(allowErr, manager.Reap(ctx, now))
 	events, err := collect(ctx, cfg, s, now)
 	result = errors.Join(result, err)
 	events = filterIgnoredEvents(events, compileIgnorePrefixes(cfg, hubAllow.Entries))
-	qEvents, qErr := quarantineRound(ctx, cfg, forceDry || cfg.Firewall.DryRun, now)
+	qEvents, qErr := quarantineRound(ctx, cfg, manager.FilePreview(), now)
 	result = errors.Join(result, qErr)
 	if s.StaticCooldown == nil {
 		s.StaticCooldown = map[string]time.Time{}
 	}
 	qEvents = notify.Filter(qEvents, s.StaticCooldown, config.Duration(cfg.Cooldown), now)
 	events = append(notify.Filter(events, s.Cooldown, config.Duration(cfg.Cooldown), now), qEvents...)
+	if allowErr != nil {
+		warning := detector.Event(now, "HUB_ALLOWLIST_INVALID", model.P0, "", errAllowlist.Error())
+		events = append(events, notify.Filter([]model.Event{warning}, s.Cooldown, config.Duration(cfg.Cooldown), now)...)
+	}
 	var fuse *model.Event
 	if ctx.Err() != nil {
 		return Report{}, result
@@ -374,7 +408,7 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 	for i := range events {
 		event := &events[i]
 		event.NodeID = cfg.NodeID
-		if !detector.BanEligible(event.Rule) {
+		if allowErr != nil || !detector.BanEligible(event.Rule) {
 			if event.Evidence != nil && event.Evidence.Action == "" {
 				event.Evidence.Action = "alert_only"
 			}
@@ -403,13 +437,18 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 			fuse = transition
 		}
 	}
+	if manager.Suspended() && allowErr == nil {
+		warning := detector.Event(now, "FIREWALL_SUSPENDED", model.P0, "", "Live rollback protection unavailable; new bans simulated")
+		warning.NodeID = cfg.NodeID
+		events = append(events, notify.Filter([]model.Event{warning}, s.Cooldown, config.Duration(cfg.Cooldown), now)...)
+	}
 	if fuse != nil {
 		events = append(events, *fuse)
 	}
 	if err := saveEvents(cfg.StateDir, s, events); err != nil {
 		return Report{}, errors.Join(result, err)
 	}
-	return Report{Events: events, Bans: manager.Active(), DryRun: manager.Dry()}, result
+	return Report{Events: events, Bans: manager.Active(), DryRun: manager.Dry(), Pending: manager.Pending()}, result
 }
 
 func Status(cfg config.Config) (Report, error) {
@@ -422,14 +461,44 @@ func Status(cfg config.Config) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	hubAllow := readHubAllowlist(cfg.StateDir)
+	hubAllow, allowErr := readHubAllowlist(cfg)
 	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false, selfHosts(cfg))
 	if err != nil {
 		return Report{}, err
 	}
+	if allowErr != nil {
+		m.Suspend(allowErr)
+	}
 	bans := m.Active()
 	slices.SortFunc(bans, func(a, b model.Ban) int { return b.CreatedAt.Compare(a.CreatedAt) })
-	return Report{Events: s.Events, Bans: bans, DryRun: m.Dry()}, nil
+	return Report{Events: s.Events, Bans: bans, DryRun: m.Dry(), Pending: m.Pending()}, nil
+}
+
+// ChangeMode is an explicit local operation, never invoked by a Hub command.
+func ChangeMode(ctx context.Context, cfg config.Config, action, id string) error {
+	lock, err := agentLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	allow, allowErr := readHubAllowlist(cfg)
+	if action != "enter-dry-run" && allowErr != nil {
+		return allowErr
+	}
+	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, allow.Entries), false, selfHosts(cfg))
+	if err != nil {
+		return err
+	}
+	switch action {
+	case "enter-dry-run":
+		return m.EnterDryRun(ctx)
+	case "resume-live":
+		return m.ResumeLive(ctx)
+	case "confirm":
+		return m.Confirm(id, time.Now())
+	default:
+		return errors.New("unknown mode operation")
+	}
 }
 
 func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, ttl time.Duration) (*model.Ban, error) {
@@ -437,10 +506,13 @@ func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, t
 	if err != nil {
 		return nil, err
 	}
-	hubAllow := readHubAllowlist(cfg.StateDir)
+	hubAllow, allowErr := readHubAllowlist(cfg)
 	m, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), false, selfHosts(cfg))
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
+	}
+	if allowErr != nil {
+		m.Suspend(allowErr)
 	}
 	var ban *model.Ban
 	var events []model.Event

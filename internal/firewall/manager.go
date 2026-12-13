@@ -28,6 +28,8 @@ var (
 )
 
 type registry struct {
+	Pending       map[string]Receipt   `json:"pending,omitempty"`
+	Simulate      bool                 `json:"simulate,omitempty"`
 	Active        map[string]model.Ban `json:"active"`
 	Recent        []time.Time          `json:"recent"`
 	Fused         bool                 `json:"fused"`
@@ -35,9 +37,16 @@ type registry struct {
 }
 
 type Manager struct {
+	preview        bool
+	checkLive      func(context.Context) error
+	arm            func(context.Context, string, string) error
+	armed          func(context.Context, string) error
+	batch          Receipt
+	checked        bool
 	guard          Guard
 	cfg            config.Firewall
 	dry            bool
+	suspended      error
 	path           string
 	state          registry
 	selectBackend  func(context.Context, string) (Firewall, error)
@@ -59,9 +68,10 @@ func Open(dir string, cfg config.Firewall, forceDry bool, selfHosts []string) (*
 		return nil, err
 	}
 	m := &Manager{
-		guard: guard, cfg: cfg, dry: forceDry || cfg.DryRun || cfg.Backend == "noop",
+		preview: forceDry, guard: guard, cfg: cfg, dry: forceDry || cfg.DryRun || cfg.Backend == "noop",
 		path: filepath.Join(dir, "bans.json"), state: registry{Active: make(map[string]model.Ban)},
 		selectBackend: Select, resolve: recorded, bootID: readBootID,
+		checkLive: livePreflight, arm: armRollback, armed: timerActive,
 	}
 	if err := store.Read(m.path, &m.state); err != nil {
 		return nil, err
@@ -69,10 +79,30 @@ func Open(dir string, cfg config.Firewall, forceDry bool, selfHosts []string) (*
 	if m.state.Active == nil {
 		return nil, errors.New("invalid active ban registry")
 	}
+	if m.state.Pending == nil {
+		m.state.Pending = make(map[string]Receipt)
+	}
+	for ip, r := range m.state.Pending {
+		if ban, ok := m.state.Active[ip]; !ok || ban.IP != ip || !validBatch(r.ID) || r.Deadline.IsZero() {
+			return nil, errors.New("invalid pending rollback")
+		}
+	}
+	if m.state.Simulate {
+		m.dry = true
+	}
 	return m, nil
 }
 
-func (m *Manager) Dry() bool { return m.dry }
+func (m *Manager) Suspended() bool { return m.suspended != nil }
+
+func (m *Manager) FilePreview() bool {
+	return m.preview || m.cfg.DryRun || m.state.Simulate || m.Suspended()
+}
+
+func (m *Manager) Dry() bool { return m.dry || m.suspended != nil }
+
+// Suspend forbids new rules and reconciliation without blocking safety removals.
+func (m *Manager) Suspend(reason error) { m.suspended = reason }
 
 func (m *Manager) Active() []model.Ban {
 	bans := make([]model.Ban, 0, len(m.state.Active))
@@ -99,6 +129,9 @@ func (m *Manager) prune(now time.Time) {
 // Ban returns a record for newly applied or simulated bans and a one-time
 // P0 transition event when the persisted rate fuse opens.
 func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Duration, now time.Time) (*model.Ban, *model.Event, error) {
+	if !m.dry {
+		m.preflight(ctx)
+	}
 	permanent := ttl == PermanentTTL
 	if (!permanent && (ttl < time.Second || ttl > 365*24*time.Hour)) || len(reason) > 512 {
 		return nil, nil, errors.New("ban requires TTL 1s–8760h (or permanent) and reason up to 512 bytes")
@@ -113,7 +146,7 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	// A host reboot drops firewalld rules, so refresh that boot marker before
 	// trusting a stored record; otherwise a dead rule would be promoted.
 	existing, exists := m.state.Active[ip.String()]
-	if !m.dry && exists && existing.Backend == "firewalld" {
+	if !m.Dry() && exists && existing.Backend == "firewalld" {
 		if err := m.syncFirewalldBoot(); err != nil {
 			return nil, nil, err
 		}
@@ -124,7 +157,7 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	// promoting a stale record into a rule-less permanent ban.
 	if exists && (existing.Permanent || existing.ExpiresAt.After(now)) {
 		switch {
-		case permanent && !existing.Permanent && m.dry:
+		case permanent && !existing.Permanent && m.Dry():
 			// A simulation never touches the state file; report the widened result
 			// without persisting it.
 			if !m.previewChecked {
@@ -136,7 +169,7 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 			}
 			simulated := existing
 			simulated.Permanent, simulated.ExpiresAt, simulated.DryRun = true, time.Time{}, true
-			return &simulated, nil, nil
+			return &simulated, nil, m.suspended
 		case permanent && !existing.Permanent:
 			// Widening a live ban is a new, durable commitment: re-verify active SSH
 			// peers before making it irreversible.
@@ -163,11 +196,11 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 			return nil, nil, fmt.Errorf("%w until %s", ErrAlreadyBanned, existing.ExpiresAt.UTC().Format(time.RFC3339))
 		}
 	}
-	ban := model.Ban{IP: ip.String(), Rule: rule, Reason: reason, CreatedAt: now, Permanent: permanent, Backend: "noop", DryRun: m.dry}
+	ban := model.Ban{IP: ip.String(), Rule: rule, Reason: reason, CreatedAt: now, Permanent: permanent, Backend: "noop", DryRun: m.Dry()}
 	if !permanent {
 		ban.ExpiresAt = now.Add(ttl)
 	}
-	if m.dry {
+	if m.Dry() {
 		if !m.previewChecked {
 			m.previewChecked = true
 			m.previewPeers, _ = m.guard.Peers(ctx)
@@ -175,7 +208,7 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 		if m.previewPeers[ip] {
 			return nil, nil, ErrProtected
 		}
-		return &ban, nil, nil
+		return &ban, nil, m.suspended
 	}
 	m.prune(now)
 	if len(m.state.Recent) >= m.cfg.Limit || len(m.state.Active) >= 512 {
@@ -197,20 +230,29 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	if _, err := m.guard.Check(ctx, ban.IP, true); err != nil {
 		return nil, nil, err
 	}
+	if err := m.armBatch(ctx); err != nil {
+		ban.DryRun = true
+		return &ban, nil, err
+	}
 	ban.Backend = target.Name()
+	m.state.Pending[ban.IP] = m.batch
 	m.state.Recent = append(m.state.Recent, now)
 	m.state.Active[ban.IP] = ban
 	// Persist the rollback record before invoking a kernel mutation.
 	if err := store.Write(m.path, m.state); err != nil {
+		m.Suspend(err)
 		return nil, nil, err
 	}
 	// Recheck as close to the IP rule mutation as the backend permits.
 	before := func() error {
+		if err := m.checkArmed(ctx, m.batch); err != nil {
+			return err
+		}
 		_, err := m.guard.Check(ctx, ban.IP, true)
 		return err
 	}
 	if err := target.ban(ctx, ip, before); err != nil {
-		return nil, nil, errors.Join(err, m.Unban(ctx, ip.String()))
+		return nil, nil, errors.Join(err, m.remove(ctx, ip.String(), true))
 	}
 	if len(m.state.Recent) >= m.cfg.Limit || len(m.state.Active) >= 512 {
 		_, event, err := m.fuse(now)
@@ -237,6 +279,9 @@ func (m *Manager) Unban(ctx context.Context, raw string) error {
 	if m.dry {
 		return ErrDryRun
 	}
+	return m.remove(ctx, raw, false)
+}
+func (m *Manager) remove(ctx context.Context, raw string, exact bool) error {
 	ip, err := ParseIP(raw)
 	if err != nil {
 		return err
@@ -250,13 +295,27 @@ func (m *Manager) Unban(ctx context.Context, raw string) error {
 		if err != nil {
 			return err
 		}
+		if exact {
+			if b, ok := target.(backend); ok {
+				if b.Name() == "noop" {
+					return errors.New("no rollback backend")
+				}
+				b.exactOnly = true
+				target = b
+			}
+		}
 		if err := target.unban(ctx, ip); err != nil {
 			return fmt.Errorf("unban %s via %s: %w", ip, ban.Backend, err)
 		}
 	}
+	receipt, pending := m.state.Pending[ip.String()]
+	delete(m.state.Pending, ip.String())
 	delete(m.state.Active, ip.String())
 	if err := store.Write(m.path, m.state); err != nil {
 		m.state.Active[ip.String()] = ban
+		if pending {
+			m.state.Pending[ip.String()] = receipt
+		}
 		return err
 	}
 	return nil
@@ -303,9 +362,16 @@ func (m *Manager) sweepLegacySSH(ctx context.Context) error {
 
 func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 	if m.dry {
+		if !m.preview && len(m.state.Active) > 0 {
+			return errors.New("live rules still tracked: run enter-dry-run to remove and verify them")
+		}
 		return nil
 	}
-	result := m.sweepLegacySSH(ctx)
+	m.preflight(ctx)
+	result := m.suspended
+	if m.suspended == nil {
+		result = m.sweepLegacySSH(ctx)
+	}
 	if len(m.state.Active) == 0 {
 		return result
 	}
@@ -316,6 +382,10 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 	var candidates []netip.Addr
 	for _, ban := range m.Active() {
 		ip, err := m.guard.Check(ctx, ban.IP, false)
+		if r, ok := m.state.Pending[ban.IP]; ok && !r.Deadline.After(now) {
+			result = errors.Join(result, m.remove(ctx, ban.IP, true))
+			continue
+		}
 		expired := !ban.Permanent && !ban.ExpiresAt.After(now)
 		if errors.Is(err, ErrProtected) || peers[ip] || expired {
 			result = errors.Join(result, m.Unban(ctx, ban.IP))
@@ -324,7 +394,7 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 		if ban.DryRun || !ip.IsValid() {
 			continue
 		}
-		if err == nil && ban.Backend == "firewalld" && inspectErr == nil {
+		if m.suspended == nil && err == nil && ban.Backend == "firewalld" && inspectErr == nil {
 			candidates = append(candidates, ip)
 		}
 	}
@@ -354,6 +424,9 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 		return errors.Join(result, errors.New("firewalld reconciliation is unavailable"))
 	}
 	return errors.Join(result, reconciler.reconcileRichRules(ctx, ips, func(ip netip.Addr) error {
+		if err := m.protectRepair(ctx, ip.String()); err != nil {
+			return err
+		}
 		_, err := m.guard.Check(ctx, ip.String(), true)
 		return err
 	}))
@@ -382,9 +455,11 @@ func (m *Manager) syncFirewalldBoot() error {
 	next.FirewalldBoot = id
 	if m.state.FirewalldBoot != "" {
 		next.Active = maps.Clone(m.state.Active)
+		next.Pending = maps.Clone(m.state.Pending)
 		for key, ban := range next.Active {
 			if ban.Backend == "firewalld" {
 				delete(next.Active, key)
+				delete(next.Pending, key)
 			}
 		}
 	}

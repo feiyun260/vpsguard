@@ -33,11 +33,12 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 ## 命令与默认值
 
 - `hash-password [--stdin]` 从标准输入读取密码，以 PBKDF2-SHA256 生成哈希；明文不得作为参数传递。Hub 用户配置位于 `hub.ui_users`，哈希验证、会话时长 `hub.session_ttl` 与可信代理选项 `hub.trust_proxy` 均在本机配置中管理。代理地址仅在可信代理边界明确时读取。
-- `GET /api/v1/session` 返回 `authenticated`、`username`、`auth_method`、`password_login_enabled` 与 `version`；`POST /api/v1/login` 接收 `{username,password,remember}` 或 `{token,remember}` 并签发 `vpsguard_session` HttpOnly、SameSite=Strict Cookie；`POST /api/v1/logout` 需 `X-VPSGuard-Action: 1` 并返回 204。读接口允许 Cookie 会话或单一读令牌 Bearer。UI 仅将 `vpsguard_theme` 和 `vpsguard_lang` 保存在 `localStorage`，不存密码、令牌或会话 ID。
+- `GET /api/v1/session` 返回 `authenticated`、`username`、`auth_method`、`password_login_enabled` 与 `version`；`POST /api/v1/login` 接收 `{username,password,remember}` 或 `{token,remember}` 并签发 `vpsguard_session` HttpOnly、SameSite=Strict Cookie；`POST /api/v1/logout` 需 `X-VPSGuard-Action: 1` 并返回 204。读接口允许 Cookie 会话或单一读令牌 Bearer；写接口一律要求管理员密码会话，只读令牌与只读 Bearer 仅能读，未配置 `hub.ui_users` 时所有写操作拒绝。UI 仅将 `vpsguard_theme` 和 `vpsguard_lang` 保存在 `localStorage`，不存密码、令牌或会话 ID。
 - 审计分级模型与活动日志文件名为 `audit_security.jsonl`、`audit_normal.jsonl`；安全等级默认永久保留。Hub UI 提供双语界面、系统/浅/深三态主题、登录页、全宽响应式自适应看台（宽屏总览左右分栏、移动端单栏自动居中横滑标签与热区 ≥44px）、节点分组筛选管理、按节点查询页（左侧可搜节点目录 + 右侧单节点档案，支持从总览与告警列表点击节点名直达，聚合该节点 P0/P1/P2 告警日志与永久归档取证、告警处置、远程封禁/解封指令、活跃封禁及关联审计，支持内联二次确认解封）、告警 4 态分级处置闭环与渐进式引导的多渠道 AI 只读研判工作台（BYOK，默认关闭），静态资源内嵌且无 CDN。
 - `init --mode agent|hub` 生成 0600 JSON，拒绝覆盖。Hub 模式生成两个随机令牌。Agent 模式识别 BaoTa 配置并填充日志 glob。配置依次使用 JSON 显式值和内建默认。未知字段、无效类型和范围拒绝运行。
 - `agent [--once] [--dry-run]` 常驻或单轮。默认每轮等 15 秒再次巡检。默认告警冷却 30 分钟，配置中的 dry-run 默认打开，CLI 可将其强制打开。
 - `doctor [--mode agent|hub]` 验证配置、日志读取和后端探测；Agent 实封时检查 SSH 来源探测。无日志匹配会报告警告。若含凭据配置的组或其他用户权限未关闭，提示 `chmod 600`。
+- 本地显式运维命令：`enter-dry-run`（先按归属撤销并核验自有实封后切入模拟）、`resume-live`（预检通过后切回实封）、`confirm <batch-id>`（在 2 分钟窗口内确认待回滚批次，防止超时守护撤掉刚下的实封）、`rollback-batch --state-dir <dir> <batch-id>`（仅供独立 systemd 定时器调用，撤销未确认批次；批次 ID 不进入 Hub 或通知协议）。
 - `ban <ip> [--ttl 24h|permanent] [--reason "..."]`、`unban <ip>`、`cleanup`、`status`、`test-notify`、`hub`、`version`。除 version 外可用 `--config`，默认 `vpsguard.json`。相对状态目录以配置文件目录为基准；相对监控路径以进程工作目录为基准。
 - 通知支持飞书签名、通用 Webhook、钉钉/企业微信/Slack 格式、自定义 HTTP 短信模板和 Telegram。HTTP 单次超时 5 秒，不跟随 3xx。送达失败写服务错误日志，当前版本无持久重试队列。
 
@@ -57,15 +58,16 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 - Web 根目录只读扫描改动窗口内的脚本（默认 10 分钟）。默认跳过目录 `runtime`、`vendor`、`.git`、`node_modules`、`cache` 和符号链接，并支持通过 `web_exclude_dirs` 追加自定义忽略目录名（如 `"tests"`，任意深度大小写不敏感匹配）或相对子路径（如 `"site-a/extend/payments"`，仅跳过指定子目录，拒绝绝对路径、`..` 与通配符）。每根目录每轮最多检查 50,000 个条目，读取单个文件前 64 KiB。规则是启发式，应用发布时可能产生告警。
 - 封禁 IP 经 `netip.ParseAddr` 校验后以参数方式传给系统命令。自动和手动入口共享回环、私网、链路本地、运营商级 NAT、IETF 保留网络、受限广播网段、静态 IP/CIDR、`SSH_CONNECTION`、`SSH_CLIENT` 和活跃会话豁免。实封前读取 `ss`，失败时保守豁免 proc TCP 表中的活动对端。无法读取时拒绝实封。SSH 会话快照与防火墙命令之间存在系统级时间差。本机网卡地址及 `hub.url`、`hub.public_url` 的解析地址同样豁免；快照在单次管理器生命周期内最多缓存5 分钟，枚举或解析失败时拒绝新增及补齐封禁，检测与告警仍继续。未配置在网卡或 Hub URL 中的其他 NAT 地址须显式加入 `allow_ips`。
 - 默认 TTL 1 小时，手动或远程封禁支持 `permanent` 永久封禁（不自动过期，可随时 `unban` / 远程解封，且若命中白名单或活跃 SSH 会话仍自动撤销）。1 小时内达到 50 次实封尝试，或活跃封禁记录达到 512 条时，暂停新增封禁并记录一次 P0 `BAN_FUSE`。写入回滚记录后才调用后端。到期或出现豁免时，运行中的 agent 尝试解封，失败留记录重试。模拟记录可出现在告警，永不成为活跃规则。回滚针对登记过的规则，UFW 需避免同时外部改规则，iptables 保留专用空链及跳转。规则到期依赖 agent 持续运行。firewalld 后端依赖 rich rule 的 `priority="-100"`，需要上游 0.7.0 或已回移植该功能的发行版。探针对全部活跃 zone 下发并查验运行时规则。如果没有活跃 zone，则使用默认 zone。agent 对本次主机启动内的未过期规则补齐重载漂移，补齐前重新核实活跃 SSH。主机重启不恢复上一轮启动的 firewalld 封禁。iptables 的专用跳转若被放在 INPUT 的 ACCEPT 之后，将在下发时移到链首。
-- TCP/22 管理通道：封禁阻断该来源的全部入站流量，不新增 SSH 放行。避免锁死依赖 `allow_ips`、活跃 SSH 会话和 Hub URL／本机网卡地址豁免；启用实封前确认有独立管理通道。新增封禁、解封、清理和对账会清扫对应后端的精确旧版 TCP/22 放行规则，包括已不在封禁登记中的来源；其他放行保持不变。iptables 未通过清扫复查不得前移跳转；firewalld 清扫失败会报告，但不阻止合规的 DROP 补齐。回退前先停用写规则并使用本版清理、复核存量；旧版不会识别所有历史放行规则，曾安装 TCP/22 放行的构建不可直接回退。
-- 免报警白名单：支持在探针配置 `ignore_ips`（IPv4 `≥/16`、IPv6 `≥/48`）及 Hub 看台集中管理免报警白名单（`StateDir/allowlist.json`），命中白名单的来源 IP 既不触发告警/通知、也不被封禁；Hub 侧即时过滤上报事件并通过心跳增量版本号（`allowlist_version`）同步至在线探针（持久化于 `StateDir/hub_allowlist.json`）。
+- 实封抗锁机护栏：每次新实封批次先落盘回滚凭据（`bans.json` 的 `pending`，ID 为 128 位随机、仅本地使用）并通过 `systemd-run` 布置独立超时回滚定时器（`vpsguard-rollback-<id>`，2 分钟窗口、`AccuracySec=1s`、`Restart=on-failure`），到点由定时器调用 `rollback-batch` 仅撤销本批次未确认的封禁；操作员须在窗口内本地执行 `confirm <batch-id>` 确认。无法布置或核验独立回滚时强制仅模拟并记 P0 `FIREWALL_SUSPENDED`。实封前执行监听端口预检（`ss -Hlnut` 盘点，Linux root、`systemd-run`、`systemctl` 可用），预检失败同样降级为仅模拟；端口盘点只是目录，绝不据此放行 SSH 端口。切入模拟（`enter-dry-run`）前先按所属后端撤销并核验自有实封，仍有残留则拒绝切换。
+- TCP/22 管理通道：封禁阻断该来源的全部入站流量，不新增 SSH 放行；监听端口预检仅盘点监听端口，绝不据此新增 SSH 放行。避免锁死依赖 `allow_ips`、活跃 SSH 会话和 Hub URL／本机网卡地址豁免；启用实封前确认有独立管理通道。新增封禁、解封、清理和对账会清扫对应后端的精确旧版 TCP/22 放行规则，包括已不在封禁登记中的来源；其他放行保持不变。iptables 未通过清扫复查不得前移跳转；firewalld 清扫失败会报告，但不阻止合规的 DROP 补齐。回退前先停用写规则并使用本版清理、复核存量；旧版不会识别所有历史放行规则，曾安装 TCP/22 放行的构建不可直接回退。
+- 免报警白名单：支持在探针配置 `ignore_ips`（IPv4 `≥/16`、IPv6 `≥/48`）及 Hub 看台集中管理免报警白名单（`StateDir/allowlist.json`），命中白名单的来源 IP 既不触发告警/通知、也不被封禁；Hub 侧即时过滤上报事件并通过心跳增量版本号（`allowlist_version`）同步至在线探针（持久化于 `StateDir/hub_allowlist.json`）。该缓存按 fail-closed 读取：实封模式下缺失、内容非法、条目越界或版本不匹配时绝不当作空名单，暂停新增实封并记 P0 `HUB_ALLOWLIST_INVALID`，心跳置 `allowlist_version` 为 `resync` 强制重同步，恢复可用前仅模拟。
 - 单轮最多 128 条告警，持久历史保留最近 512 条。按规则与 IP 去重，无源 IP 的文件和密钥事件区分各变动对象。检测规则、事件正文和命令均不得含实际业务域名、服务器 IP 或凭据。
 
 ## Hub HTTP
 
 同规则同脱敏路径的 `SQLI`/`RCE` 在窗口内达到不同来源 IP 阈值时，Hub 合成 `SCAN_SWARM` P0，无单一封禁目标。`hub.swarm_detect` 默认开启，`hub.swarm_window` 默认 `24h`（`1m`–`8760h`），`hub.swarm_min_ips` 默认 `5`（`2`–`64`）；旧配置不必补键。聚合不替代原始 P0，不参与自动归档或自动解决，探针不得直接上报此保留规则。聚合走独立通知队列和小时预算（`swarm_sent_this_hour`），通道总发送量可达 `2 × max_per_hour`。
 
-默认监听 `localhost:18990`，上报与查询使用各自的 Bearer 令牌。可配置 `hub.node_tokens`，将独立令牌绑定到 `node_id`。映射非空时仅接受节点令牌，匹配的令牌上报其他节点时返回 403。映射为空时使用共享 `hub.write_token`。探针将选定的写令牌配置为本机 `hub.write_token`。Body 上限 1 MiB，单 hub 64 个节点，默认 1 分钟无心跳判为离线。状态文件保留最新心跳和 512 条近期事件。认证采用 PBKDF2-SHA256 密码哈希，登录按来源 IP 与用户名分别限速，成功登录写审计。掉线转换写入 `NODE_OFFLINE`，重启保留离线通知标记，收到新心跳后清除标记。
+默认监听 `localhost:18990`，上报与查询使用各自的 Bearer 令牌。可配置 `hub.node_tokens`，将独立令牌绑定到 `node_id`。映射非空时仅接受节点令牌，匹配的令牌上报其他节点时返回 403。映射为空时使用共享 `hub.write_token`。探针将选定的写令牌配置为本机 `hub.write_token`。Body 上限 1 MiB，单 hub 64 个节点，默认 1 分钟无心跳判为离线。状态文件保留最新心跳和 512 条近期事件。认证采用 PBKDF2-SHA256 密码哈希，登录按来源 IP 与用户名分别限速，成功登录写审计。掉线转换写入 `NODE_OFFLINE`，重启保留离线通知标记，收到新心跳后清除标记。表内「管理员会话」一律指「管理员密码会话」：只读令牌登录仅可读，未配置 `hub.ui_users` 时所有写操作返回 403。
 
 | 方法与路径 | 访问 | 内容 |
 | --- | --- | --- |
@@ -82,7 +84,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 | GET `/api/v1/session` | 公开 | 返回当前会话状态、密码登录是否启用及 Hub 版本 |
 | POST `/api/v1/login` | 登录凭据 | 密码账号或只读令牌登录，成功时设置 HttpOnly、SameSite=Strict Cookie；失败 5 次触发 15 分钟 IP/用户锁定并返回 429 与 `Retry-After` |
 | POST `/api/v1/logout` | Cookie 会话 | 需要 `X-VPSGuard-Action: 1`；清除会话并返回 204 |
-| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events, groups, ai_ready, commands, ip_geo}`，节点按 `node_id` 自然排序，含 `online`、`last_seen`、`dry_run`、`supports_commands`、生效分组和活跃 `bans`；事件含 `id`、处置元数据、脱敏 `evidence` 与可选研判结果 `ai`；`commands` 为近期远程封禁/解封指令状态；`ip_geo` 为来源 IP 的异步地域与服务商/ASN 缓存（内网/回环本地标注不发外网请求，公网通过纯 HTTPS 后台队列查询并持久化于 `StateDir/ip_geo.json`，0600 权限，7 天 TTL、失败 10 分钟冷却、不阻塞看板响应，同步供 AI 研判参考与前端关键词搜索） |
+| GET `/api/v1/overview` | Cookie 会话或读令牌 Bearer | `{nodes, events, groups, ai_ready, commands, ip_geo}`，节点按 `node_id` 自然排序，含 `online`、`last_seen`、`dry_run`、`supports_commands`、生效分组和活跃 `bans`；事件含 `id`、处置元数据、脱敏 `evidence` 与可选研判结果 `ai`；`commands` 为近期远程封禁/解封指令状态；`ip_geo` 为来源 IP 的异步地域与服务商/ASN 缓存（内网/回环本地标注不发外网请求，公网归属外联查询默认关闭，仅当 `hub.ip_geo_enabled: true` 显式开启时才通过纯 HTTPS 后台队列查询（启动预热、事件入队、飞书通知标注三处均受此开关约束）并持久化于 `StateDir/ip_geo.json`，0600 权限，7 天 TTL、失败 10 分钟冷却、不阻塞看板响应，同步供 AI 研判参考与前端关键词搜索） |
 | PUT `/api/v1/alerts/status` | 管理员会话 + `X-VPSGuard-Action: 1` | 告警 4 态闭环更新（`open` / `investigating` / `resolved` / `ignored`），持久化于 `StateDir/alert_states.json`（0600 原子写，不修改或删除 `security_events.jsonl` 永久取证日志）；支持按 `event_ids` 精准更新或按 `filter` 批量更新 P1/P2；涉及 P0 关闭（`resolved`/`ignored`）强制要求显式点选 `event_ids` 且填写快捷结论（`blocked_ip`/`verified_safe`/`normal_deploy`/`false_positive`/`other`）或备注并写入永久 `security` 级审计 `ALERT_STATUS_UPDATED` |
 | POST `/api/v1/alerts/{id}/analyze` | 管理员会话 + `X-VPSGuard-Action: 1` | 对单条告警调用已启用的 AI 渠道生成白话结构化研判建议（持久化于 `StateDir/ai_triage.json`），受单条在途去重与每小时调用上限熔断保护；开启 `auto_resolve_low_risk` 时仅允许对高置信无害 P1/P2 自动标记处置并写入 `ALERT_AI_AUTO_HANDLED` 审计，代码硬拦截绝不自动关闭 P0 或修改防火墙 |
 | POST `/api/v1/alerts/analyze-batch` | 管理员会话 + `X-VPSGuard-Action: 1` | 对当前筛选范围内的待处理告警批量执行 AI 研判（单批上限 20 条、3 并发、受每小时调用上限熔断及 35s 软预算 / 48s 硬上限保护，超时前优雅收口并返回 `partial:true` 与已完成结果，避免触发常见 60s 反向代理 504；看板 UI 按每片 3 条顺序推进并展示实时进度，同时清洗网关/上游 HTML 错误页），高置信无害 P1/P2 自动消警并留痕，P0 高危与低/中置信告警保留待人工拍板，记入 `ALERT_AI_BATCH_ANALYZED` 审计 |

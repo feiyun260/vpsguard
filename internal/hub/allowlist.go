@@ -2,7 +2,7 @@ package hub
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
+
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	maxAllowlistEntries = 256
+	maxAllowlistEntries = config.MaxAllowlistEntries
 	maxAllowlistNote    = 120
 )
 
@@ -67,9 +67,7 @@ func compileAllowlist(entries []AllowlistEntry) ([]netip.Prefix, string) {
 	if len(cidrs) == 0 {
 		return nil, ""
 	}
-	slices.Sort(cidrs)
-	sum := sha256.Sum256([]byte(strings.Join(cidrs, "\n")))
-	return prefixes, hex.EncodeToString(sum[:8])
+	return prefixes, config.AllowlistVersion(cidrs)
 }
 
 func (h *Hub) loadAllowlist() error {

@@ -153,7 +153,10 @@ func (b backend) sweepRichSSH(ctx context.Context, strictIP netip.Addr) error {
 }
 
 func (b backend) firewalldRemove(ctx context.Context, ip netip.Addr) error {
-	legacyErr := b.sweepRichSSH(ctx, netip.Addr{})
+	var legacyErr error
+	if !b.exactOnly {
+		legacyErr = b.sweepRichSSH(ctx, netip.Addr{})
+	}
 	zones, err := b.configuredZones(ctx)
 	if err != nil {
 		return errors.Join(legacyErr, err)
@@ -164,6 +167,12 @@ func (b backend) firewalldRemove(ctx context.Context, ip netip.Addr) error {
 		present, err := b.hasRichRule(ctx, zone, rule)
 		if err == nil && present {
 			_, err = b.zoneCommand(ctx, zone, "--remove-rich-rule", rule)
+			if err == nil {
+				present, err = b.hasRichRule(ctx, zone, rule)
+				if present {
+					err = errors.New("firewalld drop removal not verified")
+				}
+			}
 		}
 		result = errors.Join(result, err)
 	}

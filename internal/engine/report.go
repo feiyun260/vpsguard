@@ -29,7 +29,12 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 	if cfg.Hub.URL != "" {
 		client := notify.Client()
 		dry := report.DryRun
-		allowVer := readHubAllowlist(cfg.StateDir).Version
+		cached, cacheErr := readHubAllowlist(cfg)
+		allowVer := cached.Version
+		// An invalid cache must force replacement even when the hub has an empty list.
+		if cacheErr != nil || cached.Entries == nil {
+			allowVer = "resync"
+		}
 		hbResp, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
 			NodeID:           cfg.NodeID,
 			Alias:            cfg.NodeAlias(),
@@ -40,13 +45,15 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 			AllowlistVersion: allowVer,
 		})
 		hubErr = errors.Join(hubErr, err)
+		var syncErr error
 		if err == nil && hbResp.SyncAllowlist {
 			if lock, lerr := agentLock(cfg); lerr == nil {
-				hubErr = errors.Join(hubErr, saveHubAllowlist(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist), lock.Close())
+				syncErr = errors.Join(saveHubAllowlist(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist), lock.Close())
 			} else {
-				hubErr = errors.Join(hubErr, lerr)
+				syncErr = lerr
 			}
 		}
+		hubErr = errors.Join(hubErr, syncErr)
 		// 普通检测与只读巡检同轮累加时仍遵守 Hub 每批上限。
 		for batch := range slices.Chunk(report.Events, 128) {
 			hubErr = errors.Join(hubErr, post(ctx, client, cfg.Hub, "/api/v1/events", model.EventBatch{
@@ -54,7 +61,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 			}))
 		}
 		if len(hbResp.Commands) > 0 && ctx.Err() == nil {
-			hubErr = errors.Join(hubErr, handleRemoteCommands(ctx, client, cfg, report.DryRun, hbResp.Commands, now))
+			hubErr = errors.Join(hubErr, handleRemoteCommands(ctx, client, cfg, report.DryRun || syncErr != nil, hbResp.Commands, now))
 		}
 	}
 	return errors.Join(hubErr, <-channel)
@@ -100,11 +107,14 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 	if err != nil {
 		return err
 	}
-	hubAllow := readHubAllowlist(cfg.StateDir)
+	hubAllow, allowErr := readHubAllowlist(cfg)
 	manager, openErr := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, hubAllow.Entries), forceDry, selfHosts(cfg))
 	if openErr != nil {
 		_ = lock.Close()
 		return openErr
+	}
+	if allowErr != nil {
+		manager.Suspend(allowErr)
 	}
 	for _, cmd := range cmds {
 		if ctx.Err() != nil {
@@ -238,6 +248,17 @@ func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {
 	}
 	lines = append(lines, fmt.Sprintf("allowlist: %d valid static entries plus built-in protections", len(cfg.Firewall.AllowIPs)))
 	dry := cfg.Firewall.DryRun || cfg.Firewall.Backend == "noop"
+	if ports, err := firewall.Listeners(ctx); err != nil {
+		lines = append(lines, "listener inventory unavailable; live mode requires ss")
+		if !dry {
+			result = errors.Join(result, err)
+		}
+	} else {
+		lines = append(lines, "listeners (inventory only): "+strings.Join(ports, ", "))
+	}
+	if _, err := readHubAllowlist(cfg); err != nil {
+		result = errors.Join(result, err)
+	}
 	backend, backendErr := firewall.Select(ctx, cfg.Firewall.Backend)
 	if backendErr == nil {
 		lines = append(lines, fmt.Sprintf("firewall: %s (dry_run=%t)", backend.Name(), dry))

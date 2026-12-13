@@ -47,6 +47,7 @@ func TestIPGeoHelpers(t *testing.T) {
 func TestIPGeoPrivateAndAsyncPersistence(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Defaults()
+	cfg.Hub.IPGeoEnabled = true
 	cfg.StateDir = dir
 	cfg.Hub.WriteToken = strings.Repeat("w", 32)
 	cfg.Hub.ReadToken = strings.Repeat("r", 32)
@@ -168,5 +169,31 @@ func TestIPGeoPrivateAndAsyncPersistence(t *testing.T) {
 	}
 	if lookups2.Load() != 0 {
 		t.Fatalf("unexpected lookup after reload")
+	}
+}
+
+func TestIPGeoOptIn(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "192.0.2.32"
+	var calls atomic.Int32
+	h.ipGeoLookupFn = func(context.Context, string) (IPGeo, error) { calls.Add(1); return IPGeo{Country: "test"}, nil }
+	h.enqueueIPGeo(ip)
+	h.ipGeoSnapshotFor([]string{ip})
+	h.resolveIPGeoForNotify(context.Background(), []string{ip})
+	if calls.Load() != 0 || len(h.ipGeoCh) != 0 {
+		t.Errorf("disabled geo: lookups=%d queued=%d", calls.Load(), len(h.ipGeoCh))
+	}
+	h.state.Events = []model.Event{{TargetIP: ip}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.ipGeoWorker(ctx)
+	if calls.Load() != 0 || len(h.ipGeoCh) != 0 {
+		t.Error("disabled startup allowed geo work")
 	}
 }

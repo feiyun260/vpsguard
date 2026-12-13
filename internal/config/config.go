@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -122,6 +124,7 @@ func DefaultMaxPerHour(chType string) int {
 }
 
 type Hub struct {
+	IPGeoEnabled                bool              `json:"ip_geo_enabled"`
 	Listen                      string            `json:"listen"`
 	URL                         string            `json:"url,omitempty"`
 	PublicURL                   string            `json:"public_url,omitempty"`
@@ -669,6 +672,19 @@ func ParseAllow(item string) (netip.Prefix, error) {
 		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 	}
 	return prefix.Masked(), nil
+}
+
+const MaxAllowlistEntries = 256
+
+// AllowlistVersion fingerprints a canonical snapshot without changing the wire order.
+func AllowlistVersion(entries []string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	ordered := slices.Clone(entries)
+	slices.Sort(ordered)
+	sum := sha256.Sum256([]byte(strings.Join(ordered, "\n")))
+	return hex.EncodeToString(sum[:8])
 }
 
 // ParseStrictAllow parses a single IP or bounded CIDR (IPv4 /16..32, IPv6 /48..128)

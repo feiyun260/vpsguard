@@ -379,6 +379,7 @@ func TestSMSBodyAccessAndSecretClearRoutes(t *testing.T) {
 
 func TestResolveIPGeoForNotifyUsesCacheAndSyncLookup(t *testing.T) {
 	cfg := config.Defaults()
+	cfg.Hub.IPGeoEnabled = true
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
 	h, err := Open(cfg)
@@ -409,6 +410,7 @@ func TestResolveIPGeoForNotifyUsesCacheAndSyncLookup(t *testing.T) {
 
 func TestSMSNotDelayedWhenFeishuGeoIPBlocks(t *testing.T) {
 	cfg := config.Defaults()
+	cfg.Hub.IPGeoEnabled = true
 	cfg.StateDir = t.TempDir()
 	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
 

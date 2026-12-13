@@ -263,3 +263,30 @@ func TestAuthorizedKeysBaselineBeginsWhenFileAppears(t *testing.T) {
 		})
 	}
 }
+
+func TestBrokenAllowlistRaisesAlertAndRejectsReplacement(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	p := filepath.Join(cfg.StateDir, "hub_allowlist.json")
+	for _, bad := range []string{"{", "null", "{}", `{"version":"v1","entries":["not-an-address"]}`} {
+		if err := os.WriteFile(p, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		report, err := Round(context.Background(), cfg, false, time.Now())
+		if err == nil || !report.DryRun || len(report.Events) != 1 || report.Events[0].Rule != "HUB_ALLOWLIST_INVALID" || report.Events[0].Severity != model.P0 {
+			t.Errorf("bad cache not reported: %+v %v", report, err)
+		}
+		cfg.StateDir = t.TempDir()
+		p = filepath.Join(cfg.StateDir, "hub_allowlist.json")
+	}
+	if err := saveHubAllowlist(cfg.StateDir, config.AllowlistVersion([]string{"192.0.2.1"}), []string{"192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	original, _ := os.ReadFile(p)
+	if err := saveHubAllowlist(cfg.StateDir, "v2", []string{"broken"}); err == nil {
+		t.Fatal("invalid update accepted")
+	}
+	if got, _ := os.ReadFile(p); string(got) != string(original) {
+		t.Fatal("valid cache overwritten")
+	}
+}

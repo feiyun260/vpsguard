@@ -227,3 +227,36 @@ type testLoginPayload struct {
 	Username   string `json:"username"`
 	Credential string `json:"password"`
 }
+
+func TestReadOnlyWithoutAdmin(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := h.Handler()
+	login := httptest.NewRecorder()
+	handler.ServeHTTP(login, httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(`{"token":"`+cfg.Hub.ReadToken+`"}`)))
+	if login.Code != 200 || len(login.Result().Cookies()) == 0 {
+		t.Fatal(login.Code)
+	}
+	for _, route := range []string{"POST /api/v1/nodes/node-1/actions", "POST /api/v1/nodes/batch-actions", "POST /api/v1/settings/allowlist", "DELETE /api/v1/settings/allowlist/al-1", "POST /api/v1/settings/notifications", "PUT /api/v1/settings/triage"} {
+		method, path, _ := strings.Cut(route, " ")
+		for _, bearer := range []bool{true, false} {
+			r := httptest.NewRequest(method, path, strings.NewReader("{}"))
+			r.Header.Set("X-VPSGuard-Action", "1")
+			if bearer {
+				r.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+			} else {
+				r.AddCookie(login.Result().Cookies()[0])
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("%s bearer=%t: got %d", route, bearer, w.Code)
+			}
+		}
+	}
+}

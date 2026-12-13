@@ -224,7 +224,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings/retention", h.protected(h.putRetention))
 	mux.HandleFunc("POST /api/v1/settings/retention/cleanup", h.protected(h.manualCleanup))
 	mux.HandleFunc("GET /api/v1/settings/triage", h.protected(h.getTriageSettings))
-	mux.HandleFunc("PUT /api/v1/settings/triage", h.passwordAdminWrite(h.putTriageSettings))
+	mux.HandleFunc("PUT /api/v1/settings/triage", h.adminWrite(h.putTriageSettings))
 	mux.HandleFunc("GET /api/v1/settings/notifications", h.protected(h.getNotifications))
 	mux.HandleFunc("POST /api/v1/settings/notifications", h.adminWrite(h.createNotification))
 	mux.HandleFunc("PUT /api/v1/settings/notifications/{id}", h.adminWrite(h.updateNotification))
@@ -620,14 +620,6 @@ func (h *Hub) snapshot(now time.Time) Overview {
 	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds, Allowlist: allowlist, IPGeo: ipGeo}
 }
 
-func (h *Hub) readTokenDigest() [sha256.Size]byte {
-	return sha256.Sum256([]byte("Bearer " + h.cfg.Hub.ReadToken))
-}
-
-func constantEqualDigest(a, b [sha256.Size]byte) bool {
-	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
-}
-
 func (h *Hub) protected(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if vals := r.Header.Values("Authorization"); len(vals) > 0 {
@@ -735,7 +727,9 @@ func (h *Hub) Run(ctx context.Context, logError func(error)) error {
 	go h.notifyWorker(ctx, logError)
 	go h.feishuNotifyWorker(ctx, logError)
 	go h.aiWorker(ctx, logError)
-	go h.ipGeoWorker(ctx)
+	if h.cfg.Hub.IPGeoEnabled {
+		go h.ipGeoWorker(ctx)
+	}
 	ticker := time.NewTicker(min(15*time.Second, config.Duration(h.cfg.Hub.OfflineAfter)))
 	cleanupTicker := time.NewTicker(config.Duration(h.policy.CleanupInterval))
 	defer ticker.Stop()

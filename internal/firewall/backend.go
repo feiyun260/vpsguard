@@ -26,8 +26,9 @@ type Firewall interface {
 type runner func(context.Context, string, ...string) (string, error)
 
 type backend struct {
-	name string
-	run  runner
+	name      string
+	run       runner
+	exactOnly bool
 }
 
 func (b backend) Name() string { return b.name }
@@ -238,7 +239,10 @@ func (b backend) sweepUFW(ctx context.Context) error {
 }
 
 func (b backend) ufw(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
-	legacyErr := b.sweepUFW(ctx)
+	var legacyErr error
+	if !b.exactOnly {
+		legacyErr = b.sweepUFW(ctx)
+	}
 	if legacyErr != nil && add {
 		return legacyErr
 	}
@@ -248,6 +252,13 @@ func (b backend) ufw(ctx context.Context, ip netip.Addr, add bool, before func()
 	}
 	if !add && deny {
 		_, err := b.run(ctx, "ufw", "--force", "delete", "deny", "from", ip.String(), "comment", tag)
+		if err == nil {
+			var present bool
+			present, _, err = b.ufwRules(ctx, ip, false)
+			if present {
+				err = errors.New("UFW deny removal not verified")
+			}
+		}
 		return errors.Join(legacyErr, err)
 	}
 	if add && !deny {
@@ -388,7 +399,10 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before f
 	if err != nil {
 		return err
 	}
-	out, legacyErr := sweepIPTablesSSH(run, out)
+	var legacyErr error
+	if !b.exactOnly {
+		out, legacyErr = sweepIPTablesSSH(run, out)
+	}
 	if add && legacyErr != nil {
 		return legacyErr
 	}
@@ -496,7 +510,13 @@ func removeIPTablesDrop(run func(...string) (string, error), ip netip.Addr) erro
 	if err != nil || !present {
 		return err
 	}
-	_, err = run(append([]string{"-D"}, drop...)...)
+	if _, err = run(append([]string{"-D"}, drop...)...); err != nil {
+		return err
+	}
+	present, err = iptablesPresent(run, drop)
+	if present {
+		return errors.New("iptables drop removal not verified")
+	}
 	return err
 }
 

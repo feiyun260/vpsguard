@@ -313,7 +313,7 @@ func (h *Hub) channelViewsLocked(now time.Time) []channelView {
 	return out
 }
 
-func (h *Hub) passwordAdminWrite(next http.HandlerFunc) http.HandlerFunc {
+func (h *Hub) adminWrite(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !actionAllowed(w, r) {
 			return
@@ -335,57 +335,13 @@ func (h *Hub) passwordAdminWrite(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (h *Hub) adminWrite(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !actionAllowed(w, r) {
-			return
-		}
-		if len(h.cfg.Hub.UIUsers) > 0 {
-			if len(r.Header.Values("Authorization")) > 0 {
-				http.Error(w, "admin password session required", http.StatusForbidden)
-				return
-			}
-			_, method, ok := h.session(r)
-			if !ok {
-				unauthorized(w)
-				return
-			}
-			if method != "password" {
-				http.Error(w, "admin password session required", http.StatusForbidden)
-				return
-			}
-		} else {
-			if vals := r.Header.Values("Authorization"); len(vals) > 0 {
-				got, ok := authorizationDigest(r)
-				want := h.readTokenDigest()
-				if !ok || !constantEqualDigest(got, want) {
-					unauthorized(w)
-					return
-				}
-			} else if _, _, ok := h.session(r); !ok {
-				unauthorized(w)
-				return
-			}
-		}
-		next(w, r)
-	}
-}
-
 func (h *Hub) getNotifications(w http.ResponseWriter, r *http.Request) {
 	h.notifyMu.Lock()
 	views := h.channelViewsLocked(time.Now())
 	src := h.notifySource
 	h.notifyMu.Unlock()
-	canEdit := false
-	if len(r.Header.Values("Authorization")) > 0 {
-		if len(h.cfg.Hub.UIUsers) == 0 {
-			got, ok := authorizationDigest(r)
-			canEdit = ok && constantEqualDigest(got, h.readTokenDigest())
-		}
-	} else {
-		_, method, ok := h.session(r)
-		canEdit = ok && (len(h.cfg.Hub.UIUsers) == 0 || method == "password")
-	}
+	_, method, ok := h.session(r)
+	canEdit := len(h.cfg.Hub.UIUsers) > 0 && len(r.Header.Values("Authorization")) == 0 && ok && method == "password"
 	if !canEdit {
 		for i := range views {
 			if views[i].Type == "sms" {

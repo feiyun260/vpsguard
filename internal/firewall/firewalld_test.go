@@ -189,7 +189,7 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	boot := "first-boot"
 	open := func(dry bool) *Manager {
 		t.Helper()
-		manager, err := Open(dir, cfg, dry, nil)
+		manager, err := openGuardedTest(dir, cfg, dry, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

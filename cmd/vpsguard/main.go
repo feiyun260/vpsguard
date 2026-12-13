@@ -30,7 +30,7 @@ import (
 
 const version = model.Version
 
-const usage = "usage: vpsguard <agent|hub|init|quarantine-init|quarantine-restore|quarantine-verify|quarantine-resume|doctor|ban|unban|cleanup|status|test-notify|hash-password|version> [options]"
+const usage = "usage: vpsguard <agent|hub|init|quarantine-init|quarantine-restore|quarantine-verify|quarantine-resume|doctor|ban|unban|cleanup|enter-dry-run|resume-live|confirm|rollback-batch|status|test-notify|hash-password|version> [options]"
 
 func hashPassword(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("hash-password", flag.ContinueOnError)
@@ -110,8 +110,10 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	path := flags.String("config", "vpsguard.json", "JSON configuration path")
 	var once, dry bool
-	var mode, ttlText, reason, ip string
+	var mode, ttlText, reason, ip, rollbackDir string
 	switch command {
+	case "rollback-batch":
+		flags.StringVar(&rollbackDir, "state-dir", "", "absolute path to the agent state")
 	case "agent":
 		flags.BoolVar(&once, "once", false, "run one poll and exit")
 		flags.BoolVar(&dry, "dry-run", false, "do not modify firewall rules or move files")
@@ -125,14 +127,21 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			flags.StringVar(&ttlText, "ttl", "", "duration, defaults to firewall.ttl")
 			flags.StringVar(&reason, "reason", "Operator-requested ban", "audit reason")
 		}
-	case "hub", "status", "cleanup", "test-notify", "quarantine-init", "quarantine-restore", "quarantine-verify", "quarantine-resume":
+	case "enter-dry-run", "resume-live", "confirm", "hub", "status", "cleanup", "test-notify", "quarantine-init", "quarantine-restore", "quarantine-verify", "quarantine-resume":
 	default:
 		return errors.New(usage)
 	}
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if command == "ban" || command == "unban" {
+	if command == "rollback-batch" || command == "confirm" {
+		if flags.NArg() != 1 {
+			return errors.New("exactly one batch ID is required")
+		}
+		if command == "rollback-batch" {
+			return firewall.RollbackBatch(ctx, rollbackDir, flags.Arg(0))
+		}
+	} else if command == "ban" || command == "unban" {
 		if ip == "" && flags.NArg() == 1 {
 			ip = flags.Arg(0)
 		} else if ip == "" || flags.NArg() != 0 {
@@ -197,6 +206,17 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			fmt.Fprintln(out, line)
 		}
 		return err
+	case "enter-dry-run", "resume-live", "confirm":
+		err := engine.ChangeMode(ctx, cfg, command, flags.Arg(0))
+		result := "success"
+		if err != nil {
+			result = "failed"
+		}
+		auditErr := appendCLIAudit(cfg, map[string]any{"at": time.Now().UTC(), "level": "security", "action": "CLI_" + strings.ToUpper(strings.ReplaceAll(command, "-", "_")), "actor": "cli", "result": result})
+		if err == nil {
+			fmt.Fprintln(out, "completed; inspect local status for effective mode and pending batches")
+		}
+		return errors.Join(err, auditErr)
 	case "ban", "unban", "cleanup":
 		if ttlText == "" {
 			ttlText = cfg.Firewall.TTL

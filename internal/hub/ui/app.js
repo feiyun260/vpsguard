@@ -475,7 +475,7 @@ function nodeJumpButton(nodeObj, fallbackId, subText){
 function named(names,code){return names.has(code)?stacked(names.get(code)[localeIndex()],code):mono(code);}
 function table(id,heading,columns,rows,empty){const root=$(id),scroll=element("div",undefined,"table-scroll");scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label",t(heading));const grid=element("table"),header=grid.createTHead().insertRow();for(const column of columns){const th=element("th",t(column));th.scope="col";header.append(th);}const body=grid.createTBody();if(!rows.length){const cell=body.insertRow().insertCell();cell.colSpan=columns.length;cell.className="empty";cell.textContent=t(empty);}for(const row of rows){const tr=body.insertRow();for(const item of row)tr.insertCell().append(item instanceof Node?item:item||"—");}scroll.append(grid);const old=root.firstElementChild,position=old?.scrollLeft??0,focused=document.activeElement===old;root.replaceChildren(scroll);scroll.scrollLeft=position;if(focused&&!root.closest("[hidden]"))scroll.focus({preventScroll:true});}
 function nodeText(node){return node.alias||node.node_id;}
-function canWriteAdmin(){return !(session?.password_login_enabled&&session?.auth_method!=="password");}
+function canWriteAdmin(){return Boolean(session?.password_login_enabled && session?.auth_method==="password");}
 function alertStatusOf(ev){return ev.status||"open";}
 function isPendingAlert(ev){const st=alertStatusOf(ev);return st==="open"||st==="investigating";}
 function ruleLabel(code){return rules.has(code)?rules.get(code)[localeIndex()]:code;}
