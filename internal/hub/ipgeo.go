@@ -245,6 +245,7 @@ func (h *Hub) ipGeoSnapshotFor(ips []string) map[string]IPGeo {
 	out := make(map[string]IPGeo)
 	var missing []string
 	now := time.Now().UTC()
+	enabled := h.cfg.Hub.IPGeoEnabled
 
 	h.geoMu.Lock()
 	for _, raw := range ips {
@@ -257,6 +258,11 @@ func (h *Hub) ipGeoSnapshotFor(ips []string) map[string]IPGeo {
 		}
 		if isHubProtectedIP(ip) {
 			out[ip] = IPGeo{IP: ip, Private: true}
+			continue
+		}
+		// When external geolocation is disabled, never serve stale cached public
+		// lookups (e.g. into AI triage prompts); only local private labels remain.
+		if !enabled {
 			continue
 		}
 		if cached, ok := h.ipGeo[ip]; ok && (cached.Country != "" || cached.ISP != "") {

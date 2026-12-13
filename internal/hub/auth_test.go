@@ -242,7 +242,7 @@ func TestReadOnlyWithoutAdmin(t *testing.T) {
 	if login.Code != 200 || len(login.Result().Cookies()) == 0 {
 		t.Fatal(login.Code)
 	}
-	for _, route := range []string{"POST /api/v1/nodes/node-1/actions", "POST /api/v1/nodes/batch-actions", "POST /api/v1/settings/allowlist", "DELETE /api/v1/settings/allowlist/al-1", "POST /api/v1/settings/notifications", "PUT /api/v1/settings/triage"} {
+	for _, route := range []string{"POST /api/v1/nodes/node-1/actions", "POST /api/v1/nodes/batch-actions", "POST /api/v1/settings/allowlist", "DELETE /api/v1/settings/allowlist/al-1", "POST /api/v1/settings/notifications", "PUT /api/v1/settings/triage", "PUT /api/v1/settings/retention", "POST /api/v1/settings/retention/cleanup"} {
 		method, path, _ := strings.Cut(route, " ")
 		for _, bearer := range []bool{true, false} {
 			r := httptest.NewRequest(method, path, strings.NewReader("{}"))

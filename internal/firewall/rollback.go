@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"vpsguard/internal/config"
@@ -28,6 +29,11 @@ const confirmationWindow = 2 * time.Minute
 type Receipt struct {
 	ID       string    `json:"id"`
 	Deadline time.Time `json:"deadline"`
+	// Boot records the kernel boot ID when the transient rollback timer was
+	// armed. systemd transient timers do not survive a reboot, so a changed
+	// boot ID means the independent rollback guarantee was lost and the
+	// unconfirmed rules must be revoked unconditionally.
+	Boot string `json:"boot,omitempty"`
 }
 
 func (m *Manager) Pending() map[string]Receipt { return maps.Clone(m.state.Pending) }
@@ -117,8 +123,12 @@ func armRollback(ctx context.Context, dir, id string) error {
 			return errors.New("rollback path must be canonical")
 		}
 	}
-	if fi, e := os.Stat(dir); e != nil || !fi.IsDir() || fi.Mode().Perm()&0077 != 0 {
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0077 != 0 {
 		return errors.New("rollback requires private state directory")
+	}
+	if err := verifyRollbackDir(dir, fi); err != nil {
+		return err
 	}
 	// The transient unit is outside the agent cgroup. It requires neither the
 	// original config file nor a running Hub. systemd retries a busy agent lock.
@@ -126,6 +136,25 @@ func armRollback(ctx context.Context, dir, id string) error {
 		"--on-active="+strconv.Itoa(int(confirmationWindow/time.Second))+"s", "--timer-property=AccuracySec=1s",
 		"--property=Restart=on-failure", "--property=RestartSec=5s", "--", exe, "rollback-batch", "--state-dir", dir, id)
 	return err
+}
+
+// verifyRollbackDir rejects state directories that a PrivateTmp=yes service
+// cannot reliably share with the independent systemd timer, or that are not
+// owned by root. The transient rollback unit runs outside the agent's private
+// /tmp namespace, so any path under a temporary directory would resolve to a
+// different location (or be missing) and leave an unconfirmed ban without a
+// rollback.
+func verifyRollbackDir(dir string, fi os.FileInfo) error {
+	clean := filepath.Clean(dir)
+	for _, tmp := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
+		if clean == tmp || strings.HasPrefix(clean, tmp+string(filepath.Separator)) {
+			return errors.New("rollback state directory must not be under a temporary directory")
+		}
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+		return errors.New("rollback state directory must be owned by root")
+	}
+	return nil
 }
 func (m *Manager) checkArmed(ctx context.Context, r Receipt) error {
 	if !time.Now().Before(r.Deadline) {
@@ -147,6 +176,9 @@ func (m *Manager) armBatch(ctx context.Context) error {
 		if err := m.arm(ctx, filepath.Dir(m.path), m.batch.ID); err != nil {
 			m.Suspend(fmt.Errorf("cannot arm independent rollback; simulation only: %w", err))
 			return m.suspended
+		}
+		if boot, err := m.bootID(); err == nil {
+			m.batch.Boot = boot
 		}
 	}
 	return m.checkArmed(ctx, m.batch)
@@ -210,10 +242,17 @@ func (m *Manager) rollback(ctx context.Context, id string) error {
 }
 
 // RollbackBatch is the only timer entry point. A stale timer after confirmation,
-// cleanup or re-ban is harmless because IDs are never reused.
+// cleanup or re-ban is harmless because IDs are never reused. It fails closed:
+// a missing state directory or bans registry must not be silently recreated.
 func RollbackBatch(ctx context.Context, dir, id string) error {
 	if !filepath.IsAbs(dir) || !validBatch(id) {
 		return errors.New("invalid rollback target")
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return errors.New("rollback state directory missing or invalid")
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "bans.json")); err != nil || !fi.Mode().IsRegular() {
+		return errors.New("rollback ban registry missing or invalid")
 	}
 	lock, err := store.Lock(dir, "agent")
 	if err != nil {
@@ -239,7 +278,13 @@ func (m *Manager) setSimulation(enabled bool) error {
 }
 
 // This explicit operation is separate from a read-only --dry-run preview.
+// The dry-run latch is persisted FIRST so that even a partial unban failure
+// can never leave the node adding new live rules; existing rules are then
+// revoked and verified one by one.
 func (m *Manager) EnterDryRun(ctx context.Context) error {
+	if err := m.setSimulation(true); err != nil {
+		return err
+	}
 	var result error
 	for ip := range m.state.Active {
 		result = errors.Join(result, m.remove(ctx, ip, true))
@@ -250,7 +295,7 @@ func (m *Manager) EnterDryRun(ctx context.Context) error {
 	if len(m.state.Active) != 0 || len(m.state.Pending) != 0 {
 		return errors.New("unverified active rules remain")
 	}
-	return m.setSimulation(true)
+	return nil
 }
 func (m *Manager) ResumeLive(ctx context.Context) error {
 	if m.cfg.DryRun || m.cfg.Backend == "noop" || !m.state.Simulate {

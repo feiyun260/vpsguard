@@ -196,4 +196,12 @@ func TestIPGeoOptIn(t *testing.T) {
 	if calls.Load() != 0 || len(h.ipGeoCh) != 0 {
 		t.Error("disabled startup allowed geo work")
 	}
+	// A stale cached public lookup must never be served once geolocation is
+	// disabled (e.g. into AI triage prompts or node records).
+	h.geoMu.Lock()
+	h.ipGeo[ip] = IPGeo{IP: ip, Country: "stale", UpdatedAt: time.Now().UTC()}
+	h.geoMu.Unlock()
+	if snap := h.ipGeoSnapshotFor([]string{ip}); len(snap) != 0 {
+		t.Fatalf("disabled geo served stale cached lookup: %+v", snap)
+	}
 }

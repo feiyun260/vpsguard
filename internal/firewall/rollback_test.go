@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -71,8 +73,8 @@ func TestIndependentRollbackOnlyPending(t *testing.T) {
 		t.Fatal("old timer removed re-ban")
 	}
 	fw.failUnban = true
-	if e := open().EnterDryRun(ctx); e == nil || open().Dry() || len(open().Active()) != 3 {
-		t.Fatal("unverified mode switch")
+	if e := open().EnterDryRun(ctx); e == nil || !open().Dry() || len(open().Active()) != 3 {
+		t.Fatal("failed switch must still latch dry-run and keep tracked rules")
 	}
 	fw.failUnban = false
 	if e := open().EnterDryRun(ctx); e != nil || !open().Dry() || len(fw.active) != 0 || len(open().Active()) != 0 {
@@ -118,5 +120,116 @@ func TestListenInspection(t *testing.T) {
 		if _, err := listenPorts(s); err == nil {
 			t.Fatal("invalid port table")
 		}
+	}
+}
+
+func TestRebootedPendingRevokedEvenInDryRun(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	fw := &memoryFirewall{active: map[netip.Addr]bool{}}
+	openLive := func() *Manager {
+		m, err := openGuardedTest(dir, cfg, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+		m.selectBackend = func(context.Context, string) (Firewall, error) { return fw, nil }
+		m.resolve = func(string) (Firewall, error) { return fw, nil }
+		m.bootID = func() (string, error) { return "boot-a", nil }
+		return m
+	}
+	ctx := t.Context()
+	now := time.Now().UTC()
+	// A live ban arms a pending batch and records the boot ID at arm time.
+	m := openLive()
+	if b, _, err := m.Ban(ctx, "192.0.2.60", "TEST", "", time.Hour, now); err != nil || b == nil || b.DryRun {
+		t.Fatalf("live ban failed: %v %v", b, err)
+	}
+	if len(m.Pending()) != 1 || len(fw.active) != 1 {
+		t.Fatalf("expected one pending live ban: pending=%d active=%d", len(m.Pending()), len(fw.active))
+	}
+	// Reboot: the transient systemd timer is gone and the boot ID changed. A
+	// dry-run restart must still revoke the unconfirmed rule unconditionally.
+	dry, err := openGuardedTest(dir, cfg, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dry.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+	dry.resolve = func(string) (Firewall, error) { return fw, nil }
+	dry.bootID = func() (string, error) { return "boot-b", nil }
+	if err := dry.Reap(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatalf("dry-run Reap must revoke stale pending: %v", err)
+	}
+	if len(fw.active) != 0 || len(dry.Active()) != 0 {
+		t.Fatalf("stale unconfirmed rule survived reboot: active=%v registry=%v", fw.active, dry.Active())
+	}
+}
+
+func TestRollbackDirAndMissingStateFailClosed(t *testing.T) {
+	// Temporary state directories are rejected (PrivateTmp mismatch), regardless
+	// of ownership, because the independent timer cannot share the agent's /tmp.
+	fi, err := os.Stat("/tmp")
+	if err != nil {
+		t.Skip("no /tmp available")
+	}
+	if err := verifyRollbackDir("/tmp/vpsguard-state", fi); err == nil {
+		t.Fatal("temporary state directory accepted")
+	}
+	// A missing state directory must fail closed, not be silently recreated.
+	if err := RollbackBatch(t.Context(), filepath.Join(t.TempDir(), "missing"), strings.Repeat("a", 32)); err == nil {
+		t.Fatal("missing state directory accepted")
+	}
+	// An existing directory without a bans registry must also fail closed.
+	if err := RollbackBatch(t.Context(), t.TempDir(), strings.Repeat("a", 32)); err == nil {
+		t.Fatal("missing ban registry accepted")
+	}
+}
+
+func TestPermanentUpgradeNeedsIndependentRollback(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	cfg := config.Defaults().Firewall
+	cfg.DryRun = false
+	cfg.Backend = "iptables"
+	fw := &memoryFirewall{active: map[netip.Addr]bool{}}
+	open := func() *Manager {
+		m, err := openGuardedTest(dir, cfg, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+		m.selectBackend = func(context.Context, string) (Firewall, error) { return fw, nil }
+		m.resolve = func(string) (Firewall, error) { return fw, nil }
+		return m
+	}
+	now := time.Now().UTC()
+	// Seed a confirmed limited ban.
+	m := open()
+	first, _, err := m.Ban(ctx, "198.51.100.96", "REMOTE_BAN", "scanner", time.Hour, now)
+	if err != nil || first == nil {
+		t.Fatal(err)
+	}
+	firstID := m.Pending()[first.IP].ID
+	if err := m.Confirm(firstID, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Pending()) != 0 {
+		t.Fatalf("confirmed ban should have no pending, got %v", m.Pending())
+	}
+	// Upgrading to permanent in a fresh manager must arm its own rollback batch.
+	up := open()
+	upgraded, _, err := up.Ban(ctx, first.IP, "REMOTE_BAN", "scanner", PermanentTTL, now.Add(time.Minute))
+	if err != nil || upgraded == nil || !upgraded.Permanent {
+		t.Fatalf("upgrade failed: %+v %v", upgraded, err)
+	}
+	pid := up.Pending()[upgraded.IP].ID
+	if pid == "" || pid == firstID {
+		t.Fatalf("upgrade must arm a fresh rollback batch, got %q vs %q", pid, firstID)
+	}
+	// An unconfirmed upgrade is revoked by its rollback batch.
+	if err := open().rollback(ctx, pid); err != nil || len(fw.active) != 0 || len(open().Active()) != 0 {
+		t.Fatalf("unconfirmed upgrade not revoked: %v active=%v registry=%v", err, fw.active, open().Active())
 	}
 }

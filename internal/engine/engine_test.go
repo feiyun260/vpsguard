@@ -16,6 +16,7 @@ import (
 	"vpsguard/internal/config"
 	"vpsguard/internal/detector"
 	"vpsguard/internal/model"
+	"vpsguard/internal/store"
 )
 
 func TestRoundCheckpointsAndReportsDryRun(t *testing.T) {
@@ -288,5 +289,32 @@ func TestBrokenAllowlistRaisesAlertAndRejectsReplacement(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(p); string(got) != string(original) {
 		t.Fatal("valid cache overwritten")
+	}
+}
+
+func TestAllowlistSyncSeqPreventsStaleOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	// Seed a valid allowlist with sync seq 5.
+	ver := config.AllowlistVersion([]string{"192.0.2.1"})
+	st := hubAllowlistState{Version: ver, Entries: []string{"192.0.2.1"}, SyncSeq: 5}
+	if err := store.Write(filepath.Join(dir, "hub_allowlist.json"), st); err != nil {
+		t.Fatal(err)
+	}
+	// A stale heartbeat response (seq=3) must be discarded and the on-disk file
+	// must remain at seq=5.
+	if err := applyHubAllowlistSync(dir, ver, []string{"192.0.2.1"}, 3); err == nil {
+		t.Fatal("stale seq accepted")
+	}
+	read, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
+	if err != nil || read.SyncSeq != 5 {
+		t.Fatalf("stale response corrupted state: %+v %v", read, err)
+	}
+	// A fresher response (seq=7) must be accepted.
+	if err := applyHubAllowlistSync(dir, ver, []string{"192.0.2.1"}, 7); err != nil {
+		t.Fatal(err)
+	}
+	read2, err := readHubAllowlistFile(filepath.Join(dir, "hub_allowlist.json"))
+	if err != nil || read2.SyncSeq != 7 {
+		t.Fatalf("fresher response rejected: %+v %v", read2, err)
 	}
 }

@@ -465,6 +465,39 @@ func TestIPTablesHookPositionChangedBeforeDeletion(t *testing.T) {
 	}
 }
 
+func TestIPTablesJumpRefusedWhenProtectedChainDrop(t *testing.T) {
+	// An owned DROP for a protected management address sits in the VPSGUARD
+	// chain behind an early ACCEPT in INPUT, so it was never active. Moving the
+	// jump to position 1 would activate it and lock out that management source.
+	input := "-N VPSGUARD\n-A INPUT -p tcp -j ACCEPT\n-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n-A VPSGUARD -s 203.0.113.77 -m comment --comment VPSGUARD -j DROP\n"
+	b := backend{name: "iptables", run: func(_ context.Context, _ string, args ...string) (string, error) {
+		cmd := strings.Join(args[2:], " ")
+		if cmd == "-S" {
+			return input, nil
+		}
+		if cmd == "-S INPUT" {
+			return "-A INPUT -p tcp -j ACCEPT\n-A INPUT -m comment --comment VPSGUARD -j VPSGUARD\n", nil
+		}
+		if strings.HasPrefix(cmd, "-C ") {
+			return "", commandStatus(1)
+		}
+		if args[2] == "-I" || args[2] == "-A" || args[2] == "-N" {
+			return "", errors.New("jump must not move after protected source check")
+		}
+		t.Fatalf("unexpected command: %s", cmd)
+		return "", nil
+	}}
+	b.checkSrc = func(_ context.Context, ip netip.Addr) error {
+		if ip.String() == "203.0.113.77" {
+			return ErrProtected
+		}
+		return nil
+	}
+	if err := b.ban(context.Background(), netip.MustParseAddr("192.0.2.62"), func() error { return nil }); err == nil || !strings.Contains(err.Error(), "protected source DROP") {
+		t.Fatalf("jump move must be refused when chain contains a protected source: %v", err)
+	}
+}
+
 func TestReapIgnoresOnlyUnavailableIPv6Table(t *testing.T) {
 	for _, fixture := range []struct {
 		name, output string

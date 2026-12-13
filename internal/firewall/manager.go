@@ -104,6 +104,20 @@ func (m *Manager) Dry() bool { return m.dry || m.suspended != nil }
 // Suspend forbids new rules and reconciliation without blocking safety removals.
 func (m *Manager) Suspend(reason error) { m.suspended = reason }
 
+// guarded attaches the protection check to a concrete backend so it can verify
+// chain sources against allowlist/self/active peers before moving the shared
+// VPSGUARD jump. Wrapped backends are used for the live ban path only.
+func (m *Manager) guarded(b Firewall) Firewall {
+	if concrete, ok := b.(backend); ok {
+		concrete.checkSrc = func(ctx context.Context, ip netip.Addr) error {
+			_, err := m.guard.Check(ctx, ip.String(), true)
+			return err
+		}
+		return concrete
+	}
+	return b
+}
+
 func (m *Manager) Active() []model.Ban {
 	bans := make([]model.Ban, 0, len(m.state.Active))
 	for _, ban := range m.state.Active {
@@ -171,22 +185,31 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 			simulated.Permanent, simulated.ExpiresAt, simulated.DryRun = true, time.Time{}, true
 			return &simulated, nil, m.suspended
 		case permanent && !existing.Permanent:
-			// Widening a live ban is a new, durable commitment: re-verify active SSH
-			// peers before making it irreversible.
+			// Widening a live ban to permanent is a new, durable commitment that
+			// needs its own pending credential and independent rollback window, so
+			// an unconfirmed upgrade can still be revoked.
 			if _, err := m.guard.Check(ctx, ip.String(), true); err != nil {
 				return nil, nil, err
 			}
 			if err := m.removeLegacySSH(ctx, ip, existing.Backend); err != nil {
 				return nil, nil, err
 			}
+			if err := m.armBatch(ctx); err != nil {
+				simulated := existing
+				simulated.Permanent, simulated.ExpiresAt, simulated.DryRun = true, time.Time{}, true
+				return &simulated, nil, err
+			}
 			// Backend rules carry no TTL (expiry is reaped by the running agent),
 			// so widening a live ban to permanent only needs the state record:
 			// no duplicate kernel rule and no unban window.
 			upgraded := existing
 			upgraded.Permanent, upgraded.ExpiresAt = true, time.Time{}
+			m.state.Pending[ip.String()] = m.batch
 			m.state.Active[ip.String()] = upgraded
 			if err := store.Write(m.path, m.state); err != nil {
 				m.state.Active[ip.String()] = existing
+				delete(m.state.Pending, ip.String())
+				m.Suspend(err)
 				return nil, nil, err
 			}
 			return &upgraded, nil, nil
@@ -221,7 +244,7 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	if m.backendErr != nil {
 		return nil, nil, m.backendErr
 	}
-	target := m.backend
+	target := m.guarded(m.backend)
 	if target.Name() == "firewalld" {
 		if err := m.syncFirewalldBoot(); err != nil {
 			return nil, nil, err
@@ -334,6 +357,29 @@ func (m *Manager) removeLegacySSH(ctx context.Context, ip netip.Addr, backend st
 	return nil
 }
 
+// reconcilePending revokes any unconfirmed rule whose independent rollback
+// guarantee is gone: either its confirmation deadline has passed, or a reboot
+// changed the boot ID and the transient systemd timer no longer exists. It runs
+// in both live and dry-run modes so a restart can never strand a UFW rule that
+// survives the reboot but has no timer to undo it.
+func (m *Manager) reconcilePending(ctx context.Context, now time.Time) error {
+	if len(m.state.Pending) == 0 {
+		return nil
+	}
+	boot, bootErr := m.bootID()
+	var result error
+	for ip, r := range m.state.Pending {
+		stale := !r.Deadline.After(now)
+		if !stale && r.Boot != "" && bootErr == nil && boot != r.Boot {
+			stale = true
+		}
+		if stale {
+			result = errors.Join(result, m.remove(ctx, ip, true))
+		}
+	}
+	return result
+}
+
 // Sweep once per recorded backend, plus the selected backend even with an empty registry.
 func (m *Manager) sweepLegacySSH(ctx context.Context) error {
 	names := make(map[string]bool)
@@ -361,16 +407,21 @@ func (m *Manager) sweepLegacySSH(ctx context.Context) error {
 }
 
 func (m *Manager) Reap(ctx context.Context, now time.Time) error {
+	// Unconfirmed pending rules must be revocable unconditionally: a systemd
+	// transient timer does not survive a reboot, and UFW rules do, so a restart
+	// (including a dry-run restart) must revoke stale unconfirmed bans instead
+	// of leaving a rule with no independent rollback in place.
+	reconcileErr := m.reconcilePending(ctx, now)
 	if m.dry {
 		if !m.preview && len(m.state.Active) > 0 {
-			return errors.New("live rules still tracked: run enter-dry-run to remove and verify them")
+			return errors.Join(reconcileErr, errors.New("live rules still tracked: run enter-dry-run to remove and verify them"))
 		}
-		return nil
+		return reconcileErr
 	}
 	m.preflight(ctx)
-	result := m.suspended
+	result := errors.Join(reconcileErr, m.suspended)
 	if m.suspended == nil {
-		result = m.sweepLegacySSH(ctx)
+		result = errors.Join(result, m.sweepLegacySSH(ctx))
 	}
 	if len(m.state.Active) == 0 {
 		return result
@@ -382,10 +433,6 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 	var candidates []netip.Addr
 	for _, ban := range m.Active() {
 		ip, err := m.guard.Check(ctx, ban.IP, false)
-		if r, ok := m.state.Pending[ban.IP]; ok && !r.Deadline.After(now) {
-			result = errors.Join(result, m.remove(ctx, ban.IP, true))
-			continue
-		}
 		expired := !ban.Permanent && !ban.ExpiresAt.After(now)
 		if errors.Is(err, ErrProtected) || peers[ip] || expired {
 			result = errors.Join(result, m.Unban(ctx, ban.IP))

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -159,14 +160,7 @@ func TestRetentionImmutableAndCleanupPreservesSecurity(t *testing.T) {
 }
 
 func TestRetentionZeroCleanupAndRealActor(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.StateDir = t.TempDir()
-	cfg.Hub.ReadToken = strings.Repeat("r", 32)
-	cfg.Hub.WriteToken = strings.Repeat("w", 32)
-	h, err := Open(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h, cookie, cfg := makeAdminHub(t, nil)
 	handler := h.Handler()
 	// GET before any cleanup returns null last_cleanup_at and JSON Content-Type.
 	req := httptest.NewRequest("GET", "/api/v1/settings/retention", nil)
@@ -180,18 +174,27 @@ func TestRetentionZeroCleanupAndRealActor(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got["last_cleanup_at"] != nil {
 		t.Fatalf("expected null last_cleanup_at before first cleanup, got %v (body=%s)", got["last_cleanup_at"], w.Body.String())
 	}
-	// PUT retention with Bearer token records actor="read_token".
+	// Read-only Bearer token is forbidden from changing retention.
+	ro := httptest.NewRequest("PUT", "/api/v1/settings/retention", strings.NewReader(`{"normal_days":14}`))
+	ro.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
+	ro.Header.Set("X-VPSGuard-Action", "1")
+	roW := httptest.NewRecorder()
+	handler.ServeHTTP(roW, ro)
+	if roW.Code != http.StatusForbidden {
+		t.Fatalf("read token PUT retention expected 403, got %d body=%s", roW.Code, roW.Body.String())
+	}
+	// Admin password session records actor as the username.
 	put := httptest.NewRequest("PUT", "/api/v1/settings/retention", strings.NewReader(`{"normal_days":14}`))
-	put.Header.Set("Authorization", "Bearer "+cfg.Hub.ReadToken)
 	put.Header.Set("X-VPSGuard-Action", "1")
+	put.AddCookie(cookie)
 	pw := httptest.NewRecorder()
 	handler.ServeHTTP(pw, put)
 	if pw.Code != 200 {
 		t.Fatalf("putRetention status=%d body=%s", pw.Code, pw.Body.String())
 	}
 	rows := readAudit(h.auditPath("security"))
-	if len(rows) == 0 || rows[len(rows)-1].Actor != "read_token" || rows[len(rows)-1].Action != "RETENTION_UPDATED" {
-		t.Fatalf("expected real actor read_token in RETENTION_UPDATED, got %+v", rows)
+	if len(rows) == 0 || rows[len(rows)-1].Actor != "admin" || rows[len(rows)-1].Action != "RETENTION_UPDATED" {
+		t.Fatalf("expected real actor admin in RETENTION_UPDATED, got %+v", rows)
 	}
 }
 

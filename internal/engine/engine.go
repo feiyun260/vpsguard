@@ -258,6 +258,9 @@ func Round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time)
 type hubAllowlistState struct {
 	Version string   `json:"version"`
 	Entries []string `json:"entries"`
+	// SyncSeq is the monotonically increasing sync generation last applied.
+	// A heartbeat response with a lower generation is stale and discarded.
+	SyncSeq uint64 `json:"sync_seq,omitempty"`
 }
 
 var errAllowlist = errors.New("Hub allowlist missing or invalid: live bans suspended until a verified sync")
@@ -289,14 +292,33 @@ func readHubAllowlist(cfg config.Config) (hubAllowlistState, error) {
 	if err != nil || !fi.Mode().IsRegular() {
 		return hubAllowlistState{}, errAllowlist
 	}
+	return readHubAllowlistFile(path)
+}
+
+func readHubAllowlistFile(path string) (hubAllowlistState, error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return hubAllowlistState{}, nil
+	}
+	if err != nil || !fi.Mode().IsRegular() {
+		return hubAllowlistState{}, errAllowlist
+	}
 	var st struct {
-		Version *string
-		Entries []string
+		Version *string  `json:"version"`
+		Entries []string `json:"entries"`
+		SyncSeq *uint64  `json:"sync_seq"`
 	}
 	if err := store.Read(path, &st); err != nil || st.Version == nil || st.Entries == nil {
 		return hubAllowlistState{}, errAllowlist
 	}
-	return checkedAllowlist(*st.Version, st.Entries)
+	result, err := checkedAllowlist(*st.Version, st.Entries)
+	if err != nil {
+		return result, err
+	}
+	if st.SyncSeq != nil {
+		result.SyncSeq = *st.SyncSeq
+	}
+	return result, nil
 }
 
 func saveHubAllowlist(dir string, version string, entries []string) error {
@@ -305,6 +327,25 @@ func saveHubAllowlist(dir string, version string, entries []string) error {
 		return err
 	}
 	return store.Write(filepath.Join(dir, "hub_allowlist.json"), st)
+}
+
+// applyHubAllowlistSync persists a synced allowlist only when its generation is
+// not older than the one already applied, discarding stale out-of-order
+// heartbeat responses. It is called while holding the agent lock. A missing or
+// unreadable cache carries no trusted generation, so the freshly validated sync
+// replaces it (this is how a corrupted cache recovers).
+func applyHubAllowlistSync(dir string, version string, entries []string, seq uint64) error {
+	st, err := checkedAllowlist(version, entries)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "hub_allowlist.json")
+	current, readErr := readHubAllowlistFile(path)
+	if readErr == nil && seq < current.SyncSeq {
+		return errors.New("stale allowlist sync response discarded")
+	}
+	st.SyncSeq = seq
+	return store.Write(path, st)
 }
 
 // selfHosts lists the Hub hosts this node talks to or advertises. The firewall

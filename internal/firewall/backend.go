@@ -29,6 +29,11 @@ type backend struct {
 	name      string
 	run       runner
 	exactOnly bool
+	// checkSrc, when set, reports whether a chain rule source is protected
+	// (allowlist, self address or active SSH peer). It is consulted before the
+	// shared VPSGUARD jump is moved or inserted, so activating a previously
+	// bypassed chain DROP can never lock out a management source.
+	checkSrc func(context.Context, netip.Addr) error
 }
 
 func (b backend) Name() string { return b.name }
@@ -388,6 +393,25 @@ func verifyIPTablesHooks(run func(...string) (string, error), hook int, want str
 	return nil
 }
 
+// chainDropSources lists the source addresses of owned DROP rules already in
+// the VPSGUARD chain. Moving the shared jump to the front activates every one
+// of them, so each must be checked against protected sources first.
+func chainDropSources(out string) []netip.Addr {
+	var sources []netip.Addr
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "-A "+tag+" ") || !strings.HasSuffix(line, " -j DROP") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && fields[2] == "-s" {
+			if ip, err := ParseIP(fields[3]); err == nil {
+				sources = append(sources, ip)
+			}
+		}
+	}
+	return sources
+}
+
 func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before func() error) error {
 	bin := "ip6tables"
 	if ip.Is4() {
@@ -456,6 +480,21 @@ func (b backend) iptables(ctx context.Context, ip netip.Addr, add bool, before f
 		return err
 	}
 	if hook == 0 || priorAccept {
+		// Moving or inserting the shared VPSGUARD jump at position 1 activates
+		// every DROP already present in the chain, including rules that were
+		// previously bypassed by an earlier ACCEPT. Refuse if any of them targets
+		// a protected source, so a batch rollback can never leave a management
+		// address locked out by a stale old rule.
+		if b.checkSrc != nil {
+			for _, src := range chainDropSources(out) {
+				if err := b.checkSrc(ctx, src); err != nil {
+					if errors.Is(err, ErrProtected) {
+						return errors.New("refusing to move VPSGUARD jump: chain contains a protected source DROP")
+					}
+					return fmt.Errorf("cannot verify VPSGUARD chain sources before moving jump: %w", err)
+				}
+			}
+		}
 		jump := []string{"-m", "comment", "--comment", tag, "-j", tag}
 		if err := before(); err != nil {
 			return err

@@ -221,8 +221,8 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/session", h.sessionEndpoint)
 	mux.HandleFunc("GET /api/v1/audit", h.protected(h.audit))
 	mux.HandleFunc("GET /api/v1/settings/retention", h.protected(h.getRetention))
-	mux.HandleFunc("PUT /api/v1/settings/retention", h.protected(h.putRetention))
-	mux.HandleFunc("POST /api/v1/settings/retention/cleanup", h.protected(h.manualCleanup))
+	mux.HandleFunc("PUT /api/v1/settings/retention", h.adminWrite(h.putRetention))
+	mux.HandleFunc("POST /api/v1/settings/retention/cleanup", h.adminWrite(h.manualCleanup))
 	mux.HandleFunc("GET /api/v1/settings/triage", h.protected(h.getTriageSettings))
 	mux.HandleFunc("PUT /api/v1/settings/triage", h.adminWrite(h.putTriageSettings))
 	mux.HandleFunc("GET /api/v1/settings/notifications", h.protected(h.getNotifications))
@@ -415,6 +415,7 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 				resp.SyncAllowlist = true
 				resp.AllowlistVersion = allowVer
 				resp.Allowlist = allowCIDRs
+				resp.AllowlistSyncSeq = hb.AllowlistSyncSeq
 			}
 			_ = json.NewEncoder(w).Encode(resp)
 			return

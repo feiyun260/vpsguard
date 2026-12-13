@@ -35,6 +35,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		if cacheErr != nil || cached.Entries == nil {
 			allowVer = "resync"
 		}
+		reqSeq := cached.SyncSeq + 1
 		hbResp, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
 			NodeID:           cfg.NodeID,
 			Alias:            cfg.NodeAlias(),
@@ -43,12 +44,13 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 			DryRun:           &dry,
 			SupportsCommands: true,
 			AllowlistVersion: allowVer,
+			AllowlistSyncSeq: reqSeq,
 		})
 		hubErr = errors.Join(hubErr, err)
 		var syncErr error
 		if err == nil && hbResp.SyncAllowlist {
 			if lock, lerr := agentLock(cfg); lerr == nil {
-				syncErr = errors.Join(saveHubAllowlist(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist), lock.Close())
+				syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, hbResp.AllowlistSyncSeq), lock.Close())
 			} else {
 				syncErr = lerr
 			}
