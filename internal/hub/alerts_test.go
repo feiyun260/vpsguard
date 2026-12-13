@@ -683,7 +683,7 @@ func TestAutoDispositionEngineAndTriageSettingsAPI(t *testing.T) {
 
 	// Prerequisite check: P0 NOT logged in security_events.jsonl MUST NEVER auto-close.
 	unloggedP0 := model.Event{ID: "ev-unlogged999", At: now.Add(9 * time.Second), Rule: "WEBSHELL_DROP", Severity: model.P0, Message: "unlogged p0", Evidence: &model.EventEvidence{FileOwner: "root", DeployVerified: true, GitCommit: "40395d26"}}
-	archived, suppressed := h.autoDisposeEvents([]model.Event{unloggedP0}, now.Add(10*time.Second))
+	archived, suppressed := h.autoDisposeEvents([]model.Event{unloggedP0}, now.Add(10*time.Second), false)
 	if archived[unloggedP0.ID] || suppressed[unloggedP0.ID] {
 		t.Fatalf("P0 without confirmed security_events.jsonl record must NEVER auto-close: archived=%v suppressed=%v", archived, suppressed)
 	}

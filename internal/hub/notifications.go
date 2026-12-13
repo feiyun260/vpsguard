@@ -764,31 +764,42 @@ func isFeishuChannelType(t string) bool {
 	return t == "feishu" || t == "feishu_app"
 }
 
-func (h *Hub) enqueueNotify(events []model.Event) {
+func (h *Hub) enqueueNotify(events []model.Event) bool {
+	return h.enqueueNotificationBatch(events, false)
+}
+
+func (h *Hub) enqueueNotificationBatch(events []model.Event, requireBothSwarmQueues bool) bool {
 	if len(events) == 0 {
-		return
+		return false
 	}
 	swarmOnly := isSwarmOnlyBatch(events) && h.swarmNotifyCh != nil && h.swarmFeishuNotifyCh != nil
-	if !swarmOnly && h.notifyCh == nil && h.feishuNotifyCh == nil {
-		return
+	plainCh, feishuCh := h.notifyCh, h.feishuNotifyCh
+	if swarmOnly {
+		plainCh, feishuCh = h.swarmNotifyCh, h.swarmFeishuNotifyCh
+	}
+	if plainCh == nil && feishuCh == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// All producers share this mutex; consumers can only free slots. Reserve
+	// room in both queues before dispatch so failure leaves both untouched.
+	if requireBothSwarmQueues && (!swarmOnly || len(plainCh) == cap(plainCh) || len(feishuCh) == cap(feishuCh)) {
+		return false
 	}
 	cloned := make([]model.Event, len(events))
-	h.mu.Lock()
 	for i, ev := range events {
 		if node, ok := h.state.Nodes[ev.NodeID]; ok && node.Alias != "" && node.Alias != ev.NodeID {
 			ev.NodeID = node.Alias + " (" + ev.NodeID + ")"
 		}
 		cloned[i] = ev
 	}
-	h.mu.Unlock()
-	plainCh, feishuCh := h.notifyCh, h.feishuNotifyCh
-	if swarmOnly {
-		plainCh, feishuCh = h.swarmNotifyCh, h.swarmFeishuNotifyCh
-	}
+	ok := true
 	if plainCh != nil {
 		select {
 		case plainCh <- cloned:
 		default:
+			ok = false
 			logError(errors.New("notification queue full; dropping event batch"))
 		}
 	}
@@ -797,9 +808,11 @@ func (h *Hub) enqueueNotify(events []model.Event) {
 		select {
 		case feishuCh <- feishuCopy:
 		default:
+			ok = false
 			logError(errors.New("feishu notification queue full; dropping event batch"))
 		}
 	}
+	return ok
 }
 
 func (h *Hub) notifyWorker(ctx context.Context, logFn func(error)) {

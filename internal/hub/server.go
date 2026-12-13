@@ -90,6 +90,7 @@ type Hub struct {
 	// occupy the slot a raw P0 notification needs.
 	swarmNotifyCh       chan []model.Event
 	swarmFeishuNotifyCh chan []model.Event
+	blockedP0WaveMu     sync.Mutex
 	groupsMu            sync.Mutex
 	groups              []NodeGroup
 	nodeGroups          map[string]string
@@ -468,11 +469,20 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	now := time.Now().UTC()
+	allowBlockedBannedP0 := h.currentTriagePolicy().AutoSuppressBlockedBannedP0
+	pathScans := filtered
+	if allowBlockedBannedP0 {
+		// Quiet candidates have their own node-level digest. Keep them out of the
+		// legacy per-path digest so a wave on one path does not alert twice.
+		pathScans = slices.DeleteFunc(slices.Clone(filtered), func(ev model.Event) bool {
+			return hasBlockedBannedP0Evidence(ev, now)
+		})
+	}
 	h.mu.Lock()
 	old := h.state.Events
 	oldSwarm := h.state.Swarm
-	startIdx := len(h.state.Events)
-	filtered = append(h.detectSwarmLocked(filtered, time.Now().UTC()), filtered...)
+	filtered = append(h.detectSwarmLocked(pathScans, now), filtered...)
 	h.appendEvents(filtered)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
@@ -482,7 +492,6 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		return
 	}
 	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(filtered)):]...)
-	_ = startIdx
 	h.mu.Unlock()
 	for _, event := range persisted {
 		if isSecurityEvent(event) {
@@ -492,7 +501,22 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			h.enqueueIPGeo(event.TargetIP)
 		}
 	}
-	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, time.Now().UTC())
+	now = time.Now().UTC()
+	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, now, allowBlockedBannedP0)
+	var blockedP0s []model.Event
+	for _, event := range persisted {
+		if suppressNotifyIDs[event.ID] && isP0SQLIOrRCE(event) {
+			blockedP0s = append(blockedP0s, event)
+		}
+	}
+	if len(blockedP0s) > 0 {
+		if err := h.recordBlockedP0Wave(batch.NodeID, blockedP0s); err != nil {
+			logError(fmt.Errorf("blocked P0 wave: %w", err))
+			for _, event := range blockedP0s {
+				delete(suppressNotifyIDs, event.ID)
+			}
+		}
+	}
 	notifyBatch := persisted
 	if len(suppressNotifyIDs) > 0 {
 		notifyBatch = make([]model.Event, 0, len(persisted))

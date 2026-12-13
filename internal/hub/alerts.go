@@ -76,6 +76,7 @@ type TriagePolicy struct {
 	AutoArchiveBanned           bool `json:"auto_archive_banned"`
 	AutoArchiveVerifiedDeployP0 bool `json:"auto_archive_verified_deploy_p0"`
 	AutoResolveBannedP0         bool `json:"auto_resolve_banned_p0"`
+	AutoSuppressBlockedBannedP0 bool `json:"auto_suppress_blocked_banned_p0"`
 }
 
 func triagePolicyFromConfig(cfg config.Hub) TriagePolicy {
@@ -85,6 +86,7 @@ func triagePolicyFromConfig(cfg config.Hub) TriagePolicy {
 		AutoArchiveBanned:           cfg.AutoArchiveBannedEnabled(),
 		AutoArchiveVerifiedDeployP0: cfg.AutoArchiveVerifiedDeployP0Enabled(),
 		AutoResolveBannedP0:         cfg.AutoResolveBannedP0Enabled(),
+		AutoSuppressBlockedBannedP0: cfg.AutoSuppressBlockedBannedP0Enabled(),
 	}
 }
 
@@ -118,10 +120,14 @@ func (h *Hub) currentTriagePolicy() TriagePolicy {
 func (h *Hub) currentTriagePolicyGen() (TriagePolicy, uint64) {
 	h.triageMu.Lock()
 	defer h.triageMu.Unlock()
+	return h.triagePolicyLocked(), h.triageGen
+}
+
+func (h *Hub) triagePolicyLocked() TriagePolicy {
 	if !h.triageFromDisk {
-		return triagePolicyFromConfig(h.cfg.Hub), h.triageGen
+		return triagePolicyFromConfig(h.cfg.Hub)
 	}
-	return h.triagePolicy, h.triageGen
+	return h.triagePolicy
 }
 
 func (h *Hub) saveTriagePolicyLocked(pol TriagePolicy) error {
@@ -170,11 +176,19 @@ func (h *Hub) getTriageSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) putTriageSettings(w http.ResponseWriter, r *http.Request) {
-	var req TriagePolicy
-	if !decode(w, r, &req) {
+	var input struct {
+		TriagePolicy
+		AutoSuppressBlockedBannedP0 *bool `json:"auto_suppress_blocked_banned_p0"`
+	}
+	if !decode(w, r, &input) {
 		return
 	}
 	h.triageMu.Lock()
+	req := input.TriagePolicy
+	req.AutoSuppressBlockedBannedP0 = h.triagePolicyLocked().AutoSuppressBlockedBannedP0
+	if input.AutoSuppressBlockedBannedP0 != nil {
+		req.AutoSuppressBlockedBannedP0 = *input.AutoSuppressBlockedBannedP0
+	}
 	if err := h.saveTriagePolicyLocked(req); err != nil {
 		h.triageMu.Unlock()
 		http.Error(w, "cannot persist triage policy", http.StatusInternalServerError)
@@ -187,16 +201,18 @@ func (h *Hub) putTriageSettings(w http.ResponseWriter, r *http.Request) {
 	h.triageMu.Unlock()
 
 	h.appendAudit("security", "TRIAGE_POLICY_UPDATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success",
-		fmt.Sprintf("scan_noise=%t verified_deploy=%t banned=%t verified_deploy_p0=%t banned_p0=%t",
+		fmt.Sprintf("scan_noise=%t verified_deploy=%t banned=%t verified_deploy_p0=%t banned_p0=%t suppress_blocked_banned_p0=%t",
 			req.AutoArchiveScanNoise, req.AutoArchiveVerifiedDeploy, req.AutoArchiveBanned,
-			req.AutoArchiveVerifiedDeployP0, req.AutoResolveBannedP0))
+			req.AutoArchiveVerifiedDeployP0, req.AutoResolveBannedP0, req.AutoSuppressBlockedBannedP0))
 
 	// Retroactively apply this exact policy snapshot to currently open alerts.
 	// Note: AutoResolveBannedP0 only closes live-banned P0s after confirmed notification delivery.
 	h.mu.Lock()
 	events := append([]model.Event{}, h.state.Events...)
 	h.mu.Unlock()
-	archived, _ := h.autoDisposeEventsWithPolicy(events, req, gen, false, time.Now().UTC())
+	sweep := req
+	sweep.AutoSuppressBlockedBannedP0 = false
+	archived, _, _ := h.autoDisposeEventsChecked(events, sweep, gen, false, time.Now().UTC())
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -233,6 +249,17 @@ func hasLiveBannedEvidence(ev model.Event) bool {
 	return ev.Ban.Permanent || ev.Ban.ExpiresAt.After(ev.At)
 }
 
+func isP0SQLIOrRCE(ev model.Event) bool {
+	return ev.Severity == model.P0 && isSQLIOrRCE(ev.Rule)
+}
+
+func hasBlockedBannedP0Evidence(ev model.Event, now time.Time) bool {
+	// The authenticated batch supplies NodeID and the event's own ban evidence.
+	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && hasBlockedHTTPEvidence(ev) &&
+		(ev.Evidence.Status == 403 || ev.Evidence.Status == 444) && hasLiveBannedEvidence(ev) &&
+		(ev.Ban.Permanent || ev.Ban.ExpiresAt.After(now))
+}
+
 type autoDisposeMatch struct {
 	resolution     string
 	note           string
@@ -245,10 +272,10 @@ type autoDisposeMatch struct {
 // so live-banned P0 attacks stay open until at least one P0 notification channel confirms delivery.
 // Synthetic rules (SCAN_SWARM) intentionally match nothing: they carry no single source IP, so
 // no ban-based or deploy-based disposition may close them automatically.
-func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDelivered bool) (autoDisposeMatch, bool) {
+func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDelivered bool, now time.Time) (autoDisposeMatch, bool) {
 	if ev.Severity == model.P0 {
 		if postNotifyDelivered {
-			if pol.AutoResolveBannedP0 && (ev.Rule == "SQLI" || ev.Rule == "RCE") && hasLiveBannedEvidence(ev) {
+			if pol.AutoResolveBannedP0 && isP0SQLIOrRCE(ev) && hasLiveBannedEvidence(ev) {
 				return autoDisposeMatch{
 					resolution:     "blocked_ip",
 					note:           "Live-banned P0 attack auto-resolved after P0 notification delivery",
@@ -257,6 +284,14 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 				}, true
 			}
 			return autoDisposeMatch{}, false
+		}
+		if pol.AutoSuppressBlockedBannedP0 && hasBlockedBannedP0Evidence(ev, now) {
+			return autoDisposeMatch{
+				resolution:     "blocked_ip",
+				note:           "HTTP request denied and source IP live-banned by agent",
+				suppressNotify: true,
+				isP0:           true,
+			}, true
 		}
 		if pol.AutoArchiveVerifiedDeployP0 && ev.Rule == "WEBSHELL_DROP" && hasVerifiedDeployEvidence(ev) {
 			return autoDisposeMatch{
@@ -512,9 +547,10 @@ func pruneAlertStates(states map[string]AlertResolution, activeIDs map[string]bo
 	}
 }
 
-func (h *Hub) autoDisposeEvents(events []model.Event, now time.Time) (map[string]bool, map[string]bool) {
+func (h *Hub) autoDisposeEvents(events []model.Event, now time.Time, allowBlockedBannedP0 bool) (map[string]bool, map[string]bool) {
 	for attempt := 0; attempt < 2; attempt++ {
 		pol, gen := h.currentTriagePolicyGen()
+		pol.AutoSuppressBlockedBannedP0 = allowBlockedBannedP0 && pol.AutoSuppressBlockedBannedP0
 		archived, suppressed, stale := h.autoDisposeEventsChecked(events, pol, gen, false, now)
 		if !stale {
 			return archived, suppressed
@@ -537,11 +573,6 @@ func (h *Hub) autoResolveDeliveredBannedP0(events []model.Event, now time.Time) 
 	return nil
 }
 
-func (h *Hub) autoDisposeEventsWithPolicy(events []model.Event, pol TriagePolicy, gen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool) {
-	archived, suppressed, _ := h.autoDisposeEventsChecked(events, pol, gen, postNotifyDelivered, now)
-	return archived, suppressed
-}
-
 func (h *Hub) recordP0AutoCloseAudit(ids []string) error {
 	// Record every single closed P0 event ID across bounded audit lines (never truncating IDs).
 	const chunkSize = 8
@@ -562,7 +593,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		if !validEventID(ev.ID) {
 			continue
 		}
-		m, ok := evaluateAutoDisposition(ev, pol, postNotifyDelivered)
+		m, ok := evaluateAutoDisposition(ev, pol, postNotifyDelivered, now)
 		if !ok {
 			continue
 		}
@@ -719,7 +750,7 @@ func (h *Hub) autoResolveNodeOffline(eventIDs []string, now time.Time) int {
 }
 
 func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) map[string]bool {
-	archived, _ := h.autoDisposeEvents(events, now)
+	archived, _ := h.autoDisposeEvents(events, now, false)
 	return archived
 }
 
