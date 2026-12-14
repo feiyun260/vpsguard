@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"vpsguard/internal/config"
 	"vpsguard/internal/model"
@@ -757,5 +758,34 @@ func TestWebshellDropEventJSONCompatibleWithStrictOldHub(t *testing.T) {
 	}
 	if len(decoded.Events) != 1 || !strings.Contains(decoded.Events[0].Message, "(deploy_unverified: ") {
 		t.Fatalf("reason not carried in message after strict decode: %+v", decoded)
+	}
+}
+
+func TestAppendDeployUnverifiedReasonClampsTo2048(t *testing.T) {
+	reason := ".git repository missing or failed ownership/permission trust checks"
+	suffix := " (deploy_unverified: " + reason + ")"
+
+	// A base message under the limit must remain unchanged.
+	short := `Recently changed executable script: "app/shell.php"`
+	got := appendDeployUnverifiedReason(short, reason)
+	if got != short+suffix {
+		t.Fatalf("short message mutated: %q", got)
+	}
+
+	// A very long base message must be clamped to <= 2048 bytes with the suffix intact.
+	longBase := `Recently changed executable script: "` + strings.Repeat("x", 3000) + `"`
+	got = appendDeployUnverifiedReason(longBase, reason)
+	if len(got) > 2048 {
+		t.Fatalf("message exceeds 2048 bytes: %d", len(got))
+	}
+	if !strings.HasSuffix(got, suffix) || !utf8.ValidString(got) {
+		t.Fatalf("suffix or UTF-8 validity broken: len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+
+	// Multi-byte base: truncation must land on a rune boundary, never split one.
+	multi := strings.Repeat("好", 1500) // 3 bytes each
+	got = appendDeployUnverifiedReason(multi, reason)
+	if len(got) > 2048 || !utf8.ValidString(got) || !strings.HasSuffix(got, suffix) {
+		t.Fatalf("multibyte truncation invalid: len=%d valid=%v", len(got), utf8.ValidString(got))
 	}
 }

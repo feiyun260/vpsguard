@@ -23,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"vpsguard/internal/model"
 )
@@ -302,7 +303,7 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 				// message rather than sent as a new JSON field, so old Hubs that
 				// reject unknown fields keep accepting the whole batch.
 				if !verified && reason != "" {
-					ev.Message = baseMsg + " (deploy_unverified: " + reason + ")"
+					ev.Message = appendDeployUnverifiedReason(baseMsg, reason)
 				}
 				ev.Evidence = &model.EventEvidence{
 					FileOwner:      owner,
@@ -456,6 +457,31 @@ type gitRepoSnapshot struct {
 	ok     bool
 	commit string
 	blobs  map[string]string // slash-normalized repo-relative path -> git blob SHA-1
+}
+
+// maxEventMessageBytes mirrors the Hub's 2048-byte event message limit; a
+// message longer than this makes the whole event batch rejected with 400.
+const maxEventMessageBytes = 2048
+
+// appendDeployUnverifiedReason appends a static deploy-unverified reason to the
+// message while keeping the total at most maxEventMessageBytes. If the base
+// message (which embeds the relative path) is too long, it is truncated at the
+// nearest valid UTF-8 rune boundary so the suffix always fits and no partial
+// rune is emitted.
+func appendDeployUnverifiedReason(base, reason string) string {
+	suffix := " (deploy_unverified: " + reason + ")"
+	if len(base)+len(suffix) <= maxEventMessageBytes {
+		return base + suffix
+	}
+	keep := maxEventMessageBytes - len(suffix)
+	if keep < 0 {
+		keep = 0
+	}
+	// Step back to a UTF-8 rune start so base[:keep] never splits a rune.
+	for keep > 0 && !utf8.RuneStart(base[keep]) {
+		keep--
+	}
+	return base[:keep] + suffix
 }
 
 // verifyGitCleanDeploy checks host-truth evidence for a changed script file:
