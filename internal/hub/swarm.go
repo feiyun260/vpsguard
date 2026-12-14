@@ -29,10 +29,9 @@ const (
 	swarmPathLimit = 200
 )
 
-// swarmRules lists the request-signature rules whose evidence carries a path and
-// is worth folding across sources. Volume rules (SCAN_404, ADMIN_BRUTE) already
-// aggregate per source and would only add noise here.
-var swarmRules = []string{"SQLI", "RCE"}
+func isSQLIOrRCE(rule string) bool {
+	return rule == "SQLI" || rule == "RCE"
+}
 
 type swarmIP struct {
 	IP string    `json:"ip"`
@@ -239,7 +238,7 @@ func (h *Hub) detectSwarmLocked(events []model.Event, now time.Time) []model.Eve
 	var out []model.Event
 	for i := range events {
 		ev := &events[i]
-		if ev.Evidence == nil || !slices.Contains(swarmRules, ev.Rule) {
+		if ev.Evidence == nil || !isSQLIOrRCE(ev.Rule) {
 			continue
 		}
 		// Normalize so 2001:DB8::1 and 2001:db8::0:1 count as one source, and an
@@ -289,6 +288,7 @@ func (h *Hub) detectSwarmLocked(events []model.Event, now time.Time) []model.Eve
 				NodeID:   ev.NodeID,
 				Message:  msg,
 				Evidence: &model.EventEvidence{Method: ev.Evidence.Method, Path: path},
+				Swarm:    &model.ScanSwarmSummary{Window: window, SourceCount: len(b.IPs), NodeCount: nodes, Rules: []string{b.Rule}},
 			})
 		}
 		buckets[key] = b

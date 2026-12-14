@@ -99,6 +99,38 @@ func TestSecurityEventsDeduplicateAndCap(t *testing.T) {
 	}
 }
 
+func TestSecurityEventsDeduplicateByConfirmedHTTPBlock(t *testing.T) {
+	for _, status := range []int{200, 302, 500, 404} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.StateDir = t.TempDir()
+			cfg.Hub.ReadToken = strings.Repeat("r", 32)
+			cfg.Hub.WriteToken = strings.Repeat("w", 32)
+			h, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := model.Event{At: time.Now(), NodeID: "n", Rule: "SQLI", Severity: model.P0, TargetIP: "192.0.2.1"}
+			event.ID, event.Evidence = "blocked", &model.EventEvidence{Status: 403}
+			if !h.appendSecurityEvent(event) {
+				t.Fatal("expected 403 to be archived")
+			}
+			event.ID, event.Evidence = "blocked-again", &model.EventEvidence{Status: 444}
+			if h.appendSecurityEvent(event) {
+				t.Fatal("expected 444 to deduplicate with 403")
+			}
+			event.ID, event.Evidence = "other-response", &model.EventEvidence{Status: status}
+			if !h.appendSecurityEvent(event) {
+				t.Fatalf("expected %d to be archived after 403", status)
+			}
+			b, err := os.ReadFile(filepath.Join(cfg.StateDir, "security_events.jsonl"))
+			if err != nil || strings.Count(string(b), "\n") != 2 || !strings.Contains(string(b), `"id":"other-response"`) {
+				t.Fatalf("expected both response groups in security_events.jsonl, got %s (%v)", b, err)
+			}
+		})
+	}
+}
+
 func TestSecurityRotationGzipIntegrity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()

@@ -76,6 +76,7 @@ type TriagePolicy struct {
 	AutoArchiveBanned           bool `json:"auto_archive_banned"`
 	AutoArchiveVerifiedDeployP0 bool `json:"auto_archive_verified_deploy_p0"`
 	AutoResolveBannedP0         bool `json:"auto_resolve_banned_p0"`
+	AutoSuppressBlockedBannedP0 bool `json:"auto_suppress_blocked_banned_p0"`
 }
 
 func triagePolicyFromConfig(cfg config.Hub) TriagePolicy {
@@ -85,6 +86,7 @@ func triagePolicyFromConfig(cfg config.Hub) TriagePolicy {
 		AutoArchiveBanned:           cfg.AutoArchiveBannedEnabled(),
 		AutoArchiveVerifiedDeployP0: cfg.AutoArchiveVerifiedDeployP0Enabled(),
 		AutoResolveBannedP0:         cfg.AutoResolveBannedP0Enabled(),
+		AutoSuppressBlockedBannedP0: cfg.AutoSuppressBlockedBannedP0Enabled(),
 	}
 }
 
@@ -118,10 +120,14 @@ func (h *Hub) currentTriagePolicy() TriagePolicy {
 func (h *Hub) currentTriagePolicyGen() (TriagePolicy, uint64) {
 	h.triageMu.Lock()
 	defer h.triageMu.Unlock()
+	return h.triagePolicyLocked(), h.triageGen
+}
+
+func (h *Hub) triagePolicyLocked() TriagePolicy {
 	if !h.triageFromDisk {
-		return triagePolicyFromConfig(h.cfg.Hub), h.triageGen
+		return triagePolicyFromConfig(h.cfg.Hub)
 	}
-	return h.triagePolicy, h.triageGen
+	return h.triagePolicy
 }
 
 func (h *Hub) saveTriagePolicyLocked(pol TriagePolicy) error {
@@ -170,11 +176,19 @@ func (h *Hub) getTriageSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) putTriageSettings(w http.ResponseWriter, r *http.Request) {
-	var req TriagePolicy
-	if !decode(w, r, &req) {
+	var input struct {
+		TriagePolicy
+		AutoSuppressBlockedBannedP0 *bool `json:"auto_suppress_blocked_banned_p0"`
+	}
+	if !decode(w, r, &input) {
 		return
 	}
 	h.triageMu.Lock()
+	req := input.TriagePolicy
+	req.AutoSuppressBlockedBannedP0 = h.triagePolicyLocked().AutoSuppressBlockedBannedP0
+	if input.AutoSuppressBlockedBannedP0 != nil {
+		req.AutoSuppressBlockedBannedP0 = *input.AutoSuppressBlockedBannedP0
+	}
 	if err := h.saveTriagePolicyLocked(req); err != nil {
 		h.triageMu.Unlock()
 		http.Error(w, "cannot persist triage policy", http.StatusInternalServerError)
@@ -187,16 +201,18 @@ func (h *Hub) putTriageSettings(w http.ResponseWriter, r *http.Request) {
 	h.triageMu.Unlock()
 
 	h.appendAudit("security", "TRIAGE_POLICY_UPDATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success",
-		fmt.Sprintf("scan_noise=%t verified_deploy=%t banned=%t verified_deploy_p0=%t banned_p0=%t",
+		fmt.Sprintf("scan_noise=%t verified_deploy=%t banned=%t verified_deploy_p0=%t banned_p0=%t suppress_blocked_banned_p0=%t",
 			req.AutoArchiveScanNoise, req.AutoArchiveVerifiedDeploy, req.AutoArchiveBanned,
-			req.AutoArchiveVerifiedDeployP0, req.AutoResolveBannedP0))
+			req.AutoArchiveVerifiedDeployP0, req.AutoResolveBannedP0, req.AutoSuppressBlockedBannedP0))
 
 	// Retroactively apply this exact policy snapshot to currently open alerts.
 	// Note: AutoResolveBannedP0 only closes live-banned P0s after confirmed notification delivery.
 	h.mu.Lock()
 	events := append([]model.Event{}, h.state.Events...)
 	h.mu.Unlock()
-	archived, _ := h.autoDisposeEventsWithPolicy(events, req, gen, false, time.Now().UTC())
+	sweep := req
+	sweep.AutoSuppressBlockedBannedP0 = false
+	archived, _, _ := h.autoDisposeEventsChecked(events, sweep, gen, false, time.Now().UTC())
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -221,16 +237,37 @@ func hasVerifiedDeployEvidence(ev model.Event) bool {
 }
 
 func hasLiveBannedEvidence(ev model.Event) bool {
-	if ev.Evidence == nil || ev.Evidence.Action != "banned" || ev.Ban == nil || ev.Ban.DryRun {
+	return ev.Evidence != nil && ev.Evidence.Action == "banned" && matchingLiveBan(ev, ev.Ban, ev.At)
+}
+
+func matchingLiveBan(ev model.Event, ban *model.Ban, now time.Time) bool {
+	return ban != nil && !ban.DryRun && ban.IP != "" && ban.IP == ev.TargetIP && ban.Rule == ev.Rule &&
+		ban.Backend != "" && ban.Backend != "noop" && (ban.Permanent || ban.ExpiresAt.After(now))
+}
+
+func isP0SQLIOrRCE(ev model.Event) bool {
+	return ev.Severity == model.P0 && isSQLIOrRCE(ev.Rule)
+}
+
+func hasBlockedBannedP0Evidence(ev model.Event, now time.Time) bool {
+	// The authenticated batch supplies NodeID and the event's own ban evidence.
+	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && ev.HasConfirmedHTTPBlock() && hasLiveBannedEvidence(ev) &&
+		(ev.Ban.Permanent || ev.Ban.ExpiresAt.After(now))
+}
+
+// hasCurrentBlockedBannedP0Locked verifies that the reporting node still lists
+// the same ban. Heartbeats and command acknowledgements replace this snapshot.
+func (h *Hub) hasCurrentBlockedBannedP0Locked(ev model.Event, now time.Time) bool {
+	if !hasBlockedBannedP0Evidence(ev, now) {
 		return false
 	}
-	if ev.Ban.IP == "" || ev.Ban.IP != ev.TargetIP || ev.Ban.Rule != ev.Rule {
+	node, exists := h.state.Nodes[ev.NodeID]
+	if !exists || (node.DryRun != nil && *node.DryRun) {
 		return false
 	}
-	if ev.Ban.Backend == "" || ev.Ban.Backend == "noop" {
-		return false
-	}
-	return ev.Ban.Permanent || ev.Ban.ExpiresAt.After(ev.At)
+	return slices.ContainsFunc(node.Bans, func(ban model.Ban) bool {
+		return ban.CreatedAt.Equal(ev.Ban.CreatedAt) && ban.Backend == ev.Ban.Backend && matchingLiveBan(ev, &ban, now)
+	})
 }
 
 type autoDisposeMatch struct {
@@ -245,10 +282,10 @@ type autoDisposeMatch struct {
 // so live-banned P0 attacks stay open until at least one P0 notification channel confirms delivery.
 // Synthetic rules (SCAN_SWARM) intentionally match nothing: they carry no single source IP, so
 // no ban-based or deploy-based disposition may close them automatically.
-func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDelivered bool) (autoDisposeMatch, bool) {
+func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDelivered bool, now time.Time) (autoDisposeMatch, bool) {
 	if ev.Severity == model.P0 {
 		if postNotifyDelivered {
-			if pol.AutoResolveBannedP0 && (ev.Rule == "SQLI" || ev.Rule == "RCE") && hasLiveBannedEvidence(ev) {
+			if pol.AutoResolveBannedP0 && isP0SQLIOrRCE(ev) && hasLiveBannedEvidence(ev) {
 				return autoDisposeMatch{
 					resolution:     "blocked_ip",
 					note:           "Live-banned P0 attack auto-resolved after P0 notification delivery",
@@ -257,6 +294,14 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 				}, true
 			}
 			return autoDisposeMatch{}, false
+		}
+		if pol.AutoSuppressBlockedBannedP0 && hasBlockedBannedP0Evidence(ev, now) {
+			return autoDisposeMatch{
+				resolution:     "blocked_ip",
+				note:           "HTTP request denied and source IP live-banned by agent",
+				suppressNotify: true,
+				isP0:           true,
+			}, true
 		}
 		if pol.AutoArchiveVerifiedDeployP0 && ev.Rule == "WEBSHELL_DROP" && hasVerifiedDeployEvidence(ev) {
 			return autoDisposeMatch{
@@ -512,9 +557,10 @@ func pruneAlertStates(states map[string]AlertResolution, activeIDs map[string]bo
 	}
 }
 
-func (h *Hub) autoDisposeEvents(events []model.Event, now time.Time) (map[string]bool, map[string]bool) {
+func (h *Hub) autoDisposeEvents(events []model.Event, now time.Time, allowBlockedBannedP0 bool) (map[string]bool, map[string]bool) {
 	for attempt := 0; attempt < 2; attempt++ {
 		pol, gen := h.currentTriagePolicyGen()
+		pol.AutoSuppressBlockedBannedP0 = allowBlockedBannedP0 && pol.AutoSuppressBlockedBannedP0
 		archived, suppressed, stale := h.autoDisposeEventsChecked(events, pol, gen, false, now)
 		if !stale {
 			return archived, suppressed
@@ -537,18 +583,13 @@ func (h *Hub) autoResolveDeliveredBannedP0(events []model.Event, now time.Time) 
 	return nil
 }
 
-func (h *Hub) autoDisposeEventsWithPolicy(events []model.Event, pol TriagePolicy, gen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool) {
-	archived, suppressed, _ := h.autoDisposeEventsChecked(events, pol, gen, postNotifyDelivered, now)
-	return archived, suppressed
-}
-
-func (h *Hub) recordP0AutoCloseAudit(ids []string) error {
+func (h *Hub) recordP0AutoCloseAuditLocked(ids []string) error {
 	// Record every single closed P0 event ID across bounded audit lines (never truncating IDs).
 	const chunkSize = 8
 	for start := 0; start < len(ids); start += chunkSize {
 		end := min(start+chunkSize, len(ids))
 		detail := fmt.Sprintf("count=%d total=%d ids=%s", end-start, len(ids), strings.Join(ids[start:end], ","))
-		if err := h.appendAuditChecked("security", "AUTO_TRIAGE_P0_CLOSED", "system", "127.0.0.1", "success", detail); err != nil {
+		if err := h.appendAuditEntryLocked("security", "AUTO_TRIAGE_P0_CLOSED", "system", "127.0.0.1", "success", detail, nil); err != nil {
 			return err
 		}
 	}
@@ -557,12 +598,14 @@ func (h *Hub) recordP0AutoCloseAudit(ids []string) error {
 
 func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool, bool) {
 	matches := make(map[string]autoDisposeMatch)
+	blockedP0s := make(map[string]model.Event)
 	order := make([]string, 0)
+	hasP0Candidate := false
 	for _, ev := range events {
 		if !validEventID(ev.ID) {
 			continue
 		}
-		m, ok := evaluateAutoDisposition(ev, pol, postNotifyDelivered)
+		m, ok := evaluateAutoDisposition(ev, pol, postNotifyDelivered, now)
 		if !ok {
 			continue
 		}
@@ -574,25 +617,28 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 			order = append(order, ev.ID)
 		}
 		matches[ev.ID] = m
+		hasP0Candidate = hasP0Candidate || m.isP0
+		if m.suppressNotify && isP0SQLIOrRCE(ev) {
+			blockedP0s[ev.ID] = ev
+		}
 	}
 	if len(order) == 0 {
 		return nil, nil, false
 	}
 
-	// Snapshot active IDs without nesting the state and alert locks.
-	h.mu.Lock()
-	activeIDs := make(map[string]bool, len(h.state.Events))
-	for _, ev := range h.state.Events {
-		activeIDs[ev.ID] = true
-	}
-	h.mu.Unlock()
-
+	// Take the audit lock before the final TTL check. Keep the node snapshot
+	// stable from that check through audit and disposition commit.
+	// Lock order: alertMu -> triageMu -> logMu -> mu. PUT releases triageMu before its sweep.
 	h.alertMu.Lock()
 	defer h.alertMu.Unlock()
-
-	// Abort if policy changed concurrently so a disabled switch cannot close alerts after PUT returned.
-	if _, curGen := h.currentTriagePolicyGen(); curGen != expectedGen {
+	h.triageMu.Lock()
+	defer h.triageMu.Unlock()
+	if h.triageGen != expectedGen {
 		return nil, nil, true
+	}
+	if hasP0Candidate {
+		h.logMu.Lock()
+		defer h.logMu.Unlock()
 	}
 
 	next := maps.Clone(h.alertStates)
@@ -601,14 +647,28 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	}
 	candidateIDs := make([]string, 0, len(order))
 	p0CandidateIDs := make([]string, 0)
+	h.mu.Lock()
+	activeIDs := make(map[string]bool, len(h.state.Events))
+	for _, ev := range h.state.Events {
+		activeIDs[ev.ID] = true
+	}
+	checkedAt := time.Now().UTC()
 	for _, id := range order {
 		if _, exists := next[id]; exists {
+			continue
+		}
+		if ev, ok := blockedP0s[id]; ok && !h.hasCurrentBlockedBannedP0Locked(ev, checkedAt) {
 			continue
 		}
 		candidateIDs = append(candidateIDs, id)
 		if matches[id].isP0 {
 			p0CandidateIDs = append(p0CandidateIDs, id)
 		}
+	}
+	if len(blockedP0s) > 0 {
+		defer h.mu.Unlock()
+	} else {
+		h.mu.Unlock()
 	}
 	if len(candidateIDs) == 0 {
 		return nil, nil, false
@@ -618,7 +678,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	// If security audit write fails (e.g. log cap / disk failure), fail closed on ALL P0 closures.
 	allowP0 := true
 	if len(p0CandidateIDs) > 0 {
-		if err := h.recordP0AutoCloseAudit(p0CandidateIDs); err != nil {
+		if err := h.recordP0AutoCloseAuditLocked(p0CandidateIDs); err != nil {
 			logError(fmt.Errorf("abort P0 auto-close due to security audit failure: %w", err))
 			allowP0 = false
 		}
@@ -719,7 +779,7 @@ func (h *Hub) autoResolveNodeOffline(eventIDs []string, now time.Time) int {
 }
 
 func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) map[string]bool {
-	archived, _ := h.autoDisposeEvents(events, now)
+	archived, _ := h.autoDisposeEvents(events, now, false)
 	return archived
 }
 

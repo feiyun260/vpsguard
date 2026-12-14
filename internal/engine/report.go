@@ -46,7 +46,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		} else {
 			seqErr = lerr
 		}
-		hbResp, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
+		hbResp, fuseEvidence, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
 			NodeID:           cfg.NodeID,
 			Alias:            cfg.NodeAlias(),
 			Group:            strings.TrimSpace(cfg.Group),
@@ -74,10 +74,35 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		}
 		hubErr = errors.Join(hubErr, syncErr)
 		// 普通检测与只读巡检同轮累加时仍遵守 Hub 每批上限。
-		for batch := range slices.Chunk(report.Events, 128) {
-			hubErr = errors.Join(hubErr, post(ctx, client, cfg.Hub, "/api/v1/events", model.EventBatch{
-				NodeID: cfg.NodeID, Events: batch,
-			}))
+		events := make([]model.Event, 0, len(report.Events))
+		for _, ev := range report.Events {
+			if ev.Rule == "BAN_FUSE" {
+				events = append(events, ev)
+			}
+		}
+		for _, ev := range report.Events {
+			if ev.Rule != "BAN_FUSE" {
+				events = append(events, ev)
+			}
+		}
+		for batch := range slices.Chunk(events, 128) {
+			payload := model.EventBatch{NodeID: cfg.NodeID, Events: batch}
+			if fuseEvidence {
+				status, supportsFuse, err := post(ctx, client, cfg.Hub, "/api/v1/events", payload)
+				if status != http.StatusBadRequest || supportsFuse || !slices.ContainsFunc(batch, func(ev model.Event) bool {
+					return ev.Evidence != nil && (!ev.Evidence.BanFuseUntil.IsZero() || !ev.Evidence.BanFuseSkippedAt.IsZero())
+				}) {
+					hubErr = errors.Join(hubErr, err)
+					continue
+				}
+				// Legacy Hub without capability header may have replaced the Hub since heartbeat. Retry this batch once and downgrade the rest of this round.
+				fuseEvidence = false
+			}
+			for i, ev := range batch {
+				batch[i] = ev.WithoutBanFuseEvidence()
+			}
+			_, _, err := post(ctx, client, cfg.Hub, "/api/v1/events", payload)
+			hubErr = errors.Join(hubErr, err)
 		}
 		if len(hbResp.Commands) > 0 && ctx.Err() == nil {
 			hubErr = errors.Join(hubErr, handleRemoteCommands(ctx, client, cfg, report.DryRun || syncErr != nil, hbResp.Commands, now))
@@ -86,37 +111,38 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 	return errors.Join(hubErr, <-channel)
 }
 
-func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb model.Heartbeat) (model.HeartbeatResponse, error) {
+func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb model.Heartbeat) (model.HeartbeatResponse, bool, error) {
 	data, err := json.Marshal(hb)
 	if err != nil {
-		return model.HeartbeatResponse{}, err
+		return model.HeartbeatResponse{}, false, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub.URL, "/")+"/api/v1/heartbeat", bytes.NewReader(data))
 	if err != nil {
-		return model.HeartbeatResponse{}, errors.New("cannot construct hub request")
+		return model.HeartbeatResponse{}, false, errors.New("cannot construct hub request")
 	}
 	request.Header.Set("Authorization", "Bearer "+hub.WriteToken)
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return model.HeartbeatResponse{}, errors.New("hub /api/v1/heartbeat transport failed")
+		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat transport failed")
 	}
 	defer response.Body.Close()
+	fuseEvidence := response.Header.Get(model.BanFuseEvidenceHeader) == "1"
 	if response.StatusCode == http.StatusNoContent {
-		return model.HeartbeatResponse{}, nil
+		return model.HeartbeatResponse{}, fuseEvidence, nil
 	}
 	if response.StatusCode != http.StatusOK {
-		return model.HeartbeatResponse{}, fmt.Errorf("hub /api/v1/heartbeat returned HTTP %d", response.StatusCode)
+		return model.HeartbeatResponse{}, false, fmt.Errorf("hub /api/v1/heartbeat returned HTTP %d", response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 256<<10))
 	if err != nil {
-		return model.HeartbeatResponse{}, errors.New("hub /api/v1/heartbeat response read failed")
+		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat response read failed")
 	}
 	var resp model.HeartbeatResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return model.HeartbeatResponse{}, errors.New("hub /api/v1/heartbeat returned invalid JSON")
+		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat returned invalid JSON")
 	}
-	return resp, nil
+	return resp, fuseEvidence, nil
 }
 
 func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.Config, forceDry bool, cmds []model.NodeCommand, now time.Time) error {
@@ -207,31 +233,33 @@ func handleRemoteCommands(ctx context.Context, client *http.Client, cfg config.C
 	}
 	execErr = errors.Join(execErr, lock.Close())
 	for _, ack := range acks {
-		execErr = errors.Join(execErr, post(ctx, client, cfg.Hub, "/api/v1/commands/ack", ack))
+		_, _, err := post(ctx, client, cfg.Hub, "/api/v1/commands/ack", ack)
+		execErr = errors.Join(execErr, err)
 	}
 	return execErr
 }
 
-func post(ctx context.Context, client *http.Client, hub config.Hub, path string, value any) error {
+func post(ctx context.Context, client *http.Client, hub config.Hub, path string, value any) (int, bool, error) {
 	data, err := json.Marshal(value)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub.URL, "/")+path, bytes.NewReader(data))
 	if err != nil {
-		return errors.New("cannot construct hub request")
+		return 0, false, errors.New("cannot construct hub request")
 	}
 	request.Header.Set("Authorization", "Bearer "+hub.WriteToken)
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("hub %s transport failed", path)
+		return 0, false, fmt.Errorf("hub %s transport failed", path)
 	}
 	defer response.Body.Close()
+	supportsFuse := response.Header.Get(model.BanFuseEvidenceHeader) == "1"
 	if response.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("hub %s returned HTTP %d", path, response.StatusCode)
+		return response.StatusCode, supportsFuse, fmt.Errorf("hub %s returned HTTP %d", path, response.StatusCode)
 	}
-	return nil
+	return response.StatusCode, supportsFuse, nil
 }
 
 func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {

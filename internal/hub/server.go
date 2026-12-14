@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -45,6 +46,7 @@ type data struct {
 	Nodes          map[string]Node        `json:"nodes"`
 	Events         []model.Event          `json:"events"`
 	Swarm          map[string]swarmBucket `json:"swarm,omitempty"`
+	BanFuses       map[string]model.Event `json:"ban_fuses,omitempty"`
 	OfflineSent    map[string]bool        `json:"offline_sent,omitempty"`
 	OfflineEventID map[string]string      `json:"offline_event_id,omitempty"`
 }
@@ -91,6 +93,7 @@ type Hub struct {
 	// occupy the slot a raw P0 notification needs.
 	swarmNotifyCh       chan []model.Event
 	swarmFeishuNotifyCh chan []model.Event
+	blockedP0WaveMu     sync.Mutex
 	groupsMu            sync.Mutex
 	groups              []NodeGroup
 	nodeGroups          map[string]string
@@ -145,7 +148,7 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := store.Read(h.path, &h.state); err != nil {
 		return nil, err
 	}
-	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory {
+	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory || len(h.state.BanFuses) > maxNodes {
 		return nil, errors.New("invalid stored hub state")
 	}
 	if h.state.OfflineSent == nil {
@@ -406,6 +409,7 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 		h.autoResolveNodeOffline(recoveredOfflineIDs, now)
 	}
 
+	w.Header().Set(model.BanFuseEvidenceHeader, "1")
 	if hb.SupportsCommands {
 		pending := h.pendingCommandsForNode(hb.NodeID, now)
 		allowVer, allowCIDRs := h.allowlistSyncPayload()
@@ -426,6 +430,7 @@ func (h *Hub) heartbeat(w http.ResponseWriter, r *http.Request, nodeID string) {
 }
 
 func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
+	w.Header().Set(model.BanFuseEvidenceHeader, "1")
 	var batch model.EventBatch
 	if !decode(w, r, &batch) {
 		return
@@ -470,21 +475,48 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	now := time.Now().UTC()
+	allowBlockedBannedP0 := h.currentTriagePolicy().AutoSuppressBlockedBannedP0
 	h.mu.Lock()
+	oldFuses := h.state.BanFuses
+	node, known := h.state.Nodes[batch.NodeID]
+	fuse := oldFuses[batch.NodeID]
+	if incoming := latestBanFuse(batch.NodeID, now, filtered); known && incoming.At.After(fuse.At) {
+		h.state.BanFuses = maps.Clone(oldFuses)
+		maps.DeleteFunc(h.state.BanFuses, func(_ string, ev model.Event) bool { return !activeBanFuse(ev, now) })
+		delete(h.state.BanFuses, batch.NodeID)
+		if activeBanFuse(incoming, now) && len(h.state.BanFuses) < maxNodes {
+			if h.state.BanFuses == nil {
+				h.state.BanFuses = make(map[string]model.Event)
+			}
+			h.state.BanFuses[batch.NodeID] = incoming
+		}
+		fuse = h.state.BanFuses[batch.NodeID]
+	}
+	pathScans := filtered
+	if allowBlockedBannedP0 {
+		// Quiet candidates have their own node-level digest. Keep them out of the
+		// legacy per-path digest so a wave on one path does not alert twice.
+		pathScans = slices.DeleteFunc(slices.Clone(filtered), func(ev model.Event) bool {
+			if known && (node.DryRun == nil || !*node.DryRun) && isFuseBlockedP0(ev, fuse, now) {
+				return true
+			}
+			return h.hasCurrentBlockedBannedP0Locked(ev, now)
+		})
+	}
 	old := h.state.Events
 	oldSwarm := h.state.Swarm
-	startIdx := len(h.state.Events)
-	filtered = append(h.detectSwarmLocked(filtered, time.Now().UTC()), filtered...)
+	filtered = append(h.detectSwarmLocked(pathScans, now), filtered...)
 	h.appendEvents(filtered)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
 		h.state.Swarm = oldSwarm
+		h.state.BanFuses = oldFuses
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
 	}
 	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(filtered)):]...)
-	_ = startIdx
 	h.mu.Unlock()
 	for _, event := range persisted {
 		if isSecurityEvent(event) {
@@ -494,7 +526,31 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			h.enqueueIPGeo(event.TargetIP)
 		}
 	}
-	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, time.Now().UTC())
+	now = time.Now().UTC()
+	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, now, allowBlockedBannedP0)
+	var blockedP0s []model.Event
+	for _, event := range persisted {
+		if suppressNotifyIDs[event.ID] && isP0SQLIOrRCE(event) {
+			blockedP0s = append(blockedP0s, event)
+		}
+	}
+	if len(blockedP0s) > 0 {
+		if err := h.recordBlockedP0Wave(batch.NodeID, blockedP0s, nil); err != nil {
+			logError(fmt.Errorf("blocked P0 wave: %w", err))
+			for _, event := range blockedP0s {
+				delete(suppressNotifyIDs, event.ID)
+			}
+		}
+	}
+	if allowBlockedBannedP0 {
+		folded := h.foldFusedBlockedP0(batch.NodeID, persisted)
+		if len(folded) > 0 && suppressNotifyIDs == nil {
+			suppressNotifyIDs = make(map[string]bool, len(folded))
+		}
+		for _, ev := range folded {
+			suppressNotifyIDs[ev.ID] = true
+		}
+	}
 	notifyBatch := persisted
 	if len(suppressNotifyIDs) > 0 {
 		notifyBatch = make([]model.Event, 0, len(persisted))

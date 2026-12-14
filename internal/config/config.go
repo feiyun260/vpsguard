@@ -144,6 +144,7 @@ type Hub struct {
 	AutoArchiveBanned           *bool             `json:"auto_archive_banned,omitempty"`
 	AutoArchiveVerifiedDeployP0 *bool             `json:"auto_archive_verified_deploy_p0,omitempty"`
 	AutoResolveBannedP0         *bool             `json:"auto_resolve_banned_p0,omitempty"`
+	AutoSuppressBlockedBannedP0 *bool             `json:"auto_suppress_blocked_banned_p0,omitempty"`
 	SwarmDetect                 *bool             `json:"swarm_detect,omitempty"`
 	SwarmWindow                 string            `json:"swarm_window,omitempty"`
 	SwarmMinIPs                 int               `json:"swarm_min_ips,omitempty"`
@@ -186,6 +187,10 @@ func (h Hub) StartupGraceDuration() time.Duration {
 		return 0
 	}
 	return Duration(h.StartupGrace)
+}
+
+func (h Hub) AutoSuppressBlockedBannedP0Enabled() bool {
+	return h.AutoSuppressBlockedBannedP0 != nil && *h.AutoSuppressBlockedBannedP0
 }
 
 type UIUser struct {

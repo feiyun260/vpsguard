@@ -782,8 +782,9 @@ func TestAppendDeployUnverifiedReasonClampsTo2048(t *testing.T) {
 		t.Fatalf("suffix or UTF-8 validity broken: len=%d valid=%v", len(got), utf8.ValidString(got))
 	}
 
-	// Multi-byte base: truncation must land on a rune boundary, never split one.
-	multi := strings.Repeat("好", 1500) // 3 bytes each
+	// Multi-byte base: the leading ASCII byte shifts alignment so the truncation
+	// point is guaranteed to fall inside a rune, never on a boundary.
+	multi := "a" + strings.Repeat("好", 1500) // 1 + 3*1500 bytes
 	got = appendDeployUnverifiedReason(multi, reason)
 	if len(got) > 2048 || !utf8.ValidString(got) || !strings.HasSuffix(got, suffix) {
 		t.Fatalf("multibyte truncation invalid: len=%d valid=%v", len(got), utf8.ValidString(got))

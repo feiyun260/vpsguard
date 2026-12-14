@@ -209,6 +209,8 @@ const copy = {
   tpVerifiedDeployP0Desc: ["默认关闭（仅打「已验 git 干净发版」徽标）。开启后对非 Web 属主且与 git HEAD 完全一致的 P0 发版变更自动标为正常发版，仍永久写入安全日志与安全审计。", "Off by default (badges only). When enabled, non-web-owned P0 script changes matching git HEAD are auto-archived as normal_deploy while still logged permanently to security_events and security audit."],
   tpBannedP0Title: ["可选：探针已实封的 P0 攻击在推送告警后自动结单", "Opt-in: auto-resolve live-banned P0 attacks after alert delivery"],
   tpBannedP0Desc: ["默认关闭。开启后，实封模式探针已真实封禁的 SQL 注入/RCE 仍会照常推送飞书/短信并写永久安全日志，但看板自动标为「已封禁来源 IP」。", "Off by default. When enabled, live-banned SQLI/RCE events still deliver P0 notifications and write permanent security logs, then mark the dashboard status as blocked_ip."],
+  tpSuppressBlockedBannedP0Title: ["静默已拒绝且已实封的 SQL 注入/RCE", "Mute denied SQLI/RCE with an active source ban"],
+  tpSuppressBlockedBannedP0Desc: ["默认关闭。开启后，仅对新上报中返回 403 或 444 且来源 IP 仍被实封的高危告警生效。永久取证、审计与处置落盘后跳过单条通知，同节点多源扫描达到阈值仍发汇总。", "Off by default. For newly reported P0 SQLI/RCE with HTTP 403 or 444 and an active source ban, mute individual notifications after storing permanent evidence, audit and disposition. Send a digest when distinct sources reach the threshold on one node."],
   saveTriagePolicy: ["保存自动处置策略并立即扫描待处理", "Save auto-disposition policy & sweep open alerts"],
   triageSaved: ["自动处置策略已保存。", "Auto-disposition policy saved."],
   triageSavedClosed: ["自动处置策略已保存，同步自动结单 {0} 条待处理告警。", "Auto-disposition policy saved and auto-closed {0} open alert(s)."],
@@ -1557,6 +1559,7 @@ function renderRetention(){
       $("tp-banned").checked=Boolean(tp.auto_archive_banned);
       $("tp-verified-deploy-p0").checked=Boolean(tp.auto_archive_verified_deploy_p0);
       $("tp-banned-p0").checked=Boolean(tp.auto_resolve_banned_p0);
+      $("tp-suppress-blocked-banned-p0").checked=Boolean(tp.auto_suppress_blocked_banned_p0);
     }
     const editable=Boolean(session?.password_login_enabled&&session?.auth_method==="password");
     for(const inp of tpForm.querySelectorAll('input[type="checkbox"]'))inp.disabled=!editable;
@@ -3213,6 +3216,7 @@ $("triage-policy-form").addEventListener("submit",async event=>{
     auto_archive_banned:$("tp-banned").checked,
     auto_archive_verified_deploy_p0:$("tp-verified-deploy-p0").checked,
     auto_resolve_banned_p0:$("tp-banned-p0").checked,
+    auto_suppress_blocked_banned_p0:$("tp-suppress-blocked-banned-p0").checked,
   };
   try{
     const res=await request(api.triageSettings,{method:"PUT",body});

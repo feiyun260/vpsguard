@@ -300,7 +300,8 @@ func (m *Manager) fuse(now time.Time) (*model.Ban, *model.Event, error) {
 	}
 	return nil, &model.Event{
 		At: now, Rule: "BAN_FUSE", Severity: model.P0,
-		Message: "Automatic and manual bans paused after reaching a rate or active-record limit",
+		Message:  "Automatic and manual bans paused after reaching a rate or active-record limit",
+		Evidence: &model.EventEvidence{BanFuseUntil: now.Add(config.Duration(m.cfg.Window))},
 	}, nil
 }
 

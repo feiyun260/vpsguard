@@ -20,6 +20,10 @@ func EffectiveRetention(cfg config.Config) config.RetentionPolicy {
 }
 
 func appendLineChecked(path string, b []byte) error {
+	return appendLineWithSync(path, b, (*os.File).Sync)
+}
+
+func appendLineWithSync(path string, b []byte, syncFile func(*os.File) error) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -30,6 +34,9 @@ func appendLineChecked(path string, b []byte) error {
 	}
 	if err = f.Chmod(0600); err == nil {
 		_, err = f.Write(b)
+	}
+	if err == nil {
+		err = syncFile(f)
 	}
 	if err != nil {
 		_ = f.Truncate(origSize)
@@ -142,6 +149,11 @@ func (h *Hub) appendSecurityEvent(event model.Event) bool {
 	defer func() { lock.Close() }()
 	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
 	key := event.NodeID + "\x00" + event.Rule + "\x00" + event.TargetIP
+	if event.HasConfirmedHTTPBlock() {
+		key += "\x00blocked"
+	} else {
+		key += "\x00other"
+	}
 	if event.TargetIP == "" {
 		// Distinct IP-less security events (e.g. WEBSHELL_DROP, SSH_KEY_ADDED) must not collapse under a 1-minute dedup key.
 		if event.ID != "" {

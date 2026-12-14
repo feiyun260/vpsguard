@@ -84,6 +84,10 @@ func validEventEvidence(rule string, ev *model.EventEvidence) bool {
 	if len(ev.Method) > 16 || len(ev.Path) > 256 || ev.Status < 0 || ev.Status > 599 || ev.Bytes < 0 {
 		return false
 	}
+	if (!ev.BanFuseUntil.IsZero() && rule != "BAN_FUSE") ||
+		(!ev.BanFuseSkippedAt.IsZero() && (!isSQLIOrRCE(rule) || ev.Action != "alert_only")) {
+		return false
+	}
 	if ev.ObservationID != "" {
 		b, e := hex.DecodeString(ev.ObservationID)
 		if (rule != model.StaticQuarantine && rule != "WEBSHELL_DROP") || e != nil || len(b) != 16 || hex.EncodeToString(b) != ev.ObservationID {
@@ -373,11 +377,23 @@ func (h *Hub) ackCommand(w http.ResponseWriter, r *http.Request, nodeID string) 
 	h.commands = next
 	h.cmdMu.Unlock()
 
-	// Refresh the node's active bans snapshot immediately when provided.
-	if ack.Bans != nil {
+	// An applied unban also updates the snapshot when an empty bans list was omitted.
+	unbanned := cmd.Action == "unban" && ack.Status == "applied"
+	if ack.Bans != nil || unbanned {
 		h.mu.Lock()
 		if node, ok := h.state.Nodes[ack.NodeID]; ok {
-			node.Bans = ack.Bans
+			if ack.Bans != nil {
+				node.Bans = ack.Bans
+			}
+			if unbanned {
+				target, err := netip.ParseAddr(cmd.TargetIP)
+				if err == nil {
+					node.Bans = slices.DeleteFunc(slices.Clone(node.Bans), func(ban model.Ban) bool {
+						ip, err := netip.ParseAddr(ban.IP)
+						return err == nil && ip.Unmap() == target.Unmap()
+					})
+				}
+			}
 			node.LastSeen = now
 			node.Online = true
 			h.state.Nodes[ack.NodeID] = node
