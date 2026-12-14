@@ -347,8 +347,12 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.Hub.StartupGrace != "" {
-		if _, err := time.ParseDuration(c.Hub.StartupGrace); err != nil {
+		d, err := time.ParseDuration(c.Hub.StartupGrace)
+		if err != nil {
 			return errors.New("hub.startup_grace must be a valid duration (or empty/<=0 to disable)")
+		}
+		if d > 24*time.Hour {
+			return errors.New("hub.startup_grace must be at most 24h (or empty/<=0 to disable)")
 		}
 	}
 	if c.MaxLogBytes < 4096 || c.MaxLogBytes > 16<<20 {
@@ -760,6 +764,9 @@ func Init(path, mode string) error {
 	cfg.NodeID = "node-1"
 	switch mode {
 	case "agent":
+		// startup_grace is a Hub-only knob; never write it into an agent config
+		// (older agent binaries reject unknown fields).
+		cfg.Hub.StartupGrace = ""
 		if _, err := os.Stat(BaotaConfig); err == nil {
 			cfg.BaotaAlias = true
 			cfg.NginxLogs = []string{"/www/wwwlogs/*.log"}

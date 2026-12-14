@@ -281,7 +281,8 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 				if suspicious.Match(body) {
 					level, detail = model.P0, "Recently changed executable script contains a dangerous function"
 				}
-				ev := Event(now, WebshellDrop, level, "", fmt.Sprintf("%s: %q", detail, name))
+				baseMsg := fmt.Sprintf("%s: %q", detail, name)
+				ev := Event(now, WebshellDrop, level, "", baseMsg)
 				private := false
 				for tree := range dedicated {
 					if strings.HasPrefix(filepath.Join(cleanRoot, name), tree+string(filepath.Separator)) {
@@ -296,11 +297,17 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 					continue
 				}
 				owner, verified, commit, reason := verifyGitCleanDeploy(ctx, root, cleanRoot, name, fileInfo, gitBlobSHA, complete, uidCache, repoCache, &totalBlobs)
+				// The reason is a strictly static, operator-facing whitelist string
+				// (never a path, UID or git output); it is appended to the existing
+				// message rather than sent as a new JSON field, so old Hubs that
+				// reject unknown fields keep accepting the whole batch.
+				if !verified && reason != "" {
+					ev.Message = baseMsg + " (deploy_unverified: " + reason + ")"
+				}
 				ev.Evidence = &model.EventEvidence{
-					FileOwner:              owner,
-					DeployVerified:         verified,
-					GitCommit:              commit,
-					DeployUnverifiedReason: reason,
+					FileOwner:      owner,
+					DeployVerified: verified,
+					GitCommit:      commit,
 				}
 				emit(ev)
 			}

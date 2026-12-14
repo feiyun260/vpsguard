@@ -18,6 +18,12 @@ privately to the maintainers by email, and include:
 The maintainers will acknowledge receipt and keep you informed as the report is
 triaged and fixed. Please give a reasonable window before public disclosure.
 
+If the repository is hosted on GitHub, prefer **GitHub Security Advisories**
+(Private Vulnerability Reporting) as the private reporting channel: open
+**Security → Advisories → Report a vulnerability** on the repository page, or
+use the "Report a vulnerability" button on the Issues page. Reports there stay
+private until the maintainers publish an advisory.
+
 ## Scope
 
 VPSGuard is an on-host security sentry. The most security-sensitive surfaces are:

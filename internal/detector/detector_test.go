@@ -1,9 +1,11 @@
 package detector
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -421,8 +423,8 @@ func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
 		if ev.Evidence == nil || ev.Evidence.DeployVerified || ev.Evidence.GitCommit != "" {
 			t.Fatalf("tampered or untracked file must fail closed (DeployVerified=false): %+v", ev)
 		}
-		if ev.Evidence.DeployUnverifiedReason == "" {
-			t.Fatalf("fail-closed deploy must carry a diagnostic reason, got %+v", ev.Evidence)
+		if !strings.Contains(ev.Message, "(deploy_unverified: ") {
+			t.Fatalf("fail-closed deploy must carry a diagnostic reason in the message, got %+v", ev)
 		}
 	}
 
@@ -505,8 +507,8 @@ func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
 		if ev.Evidence != nil && ev.Evidence.DeployVerified {
 			t.Fatalf("symlink inside .git/objects must fail closed: %+v", ev)
 		}
-		if ev.Evidence != nil && ev.Evidence.DeployUnverifiedReason == "" {
-			t.Fatalf("fail-closed deploy must carry a diagnostic reason, got %+v", ev.Evidence)
+		if !strings.Contains(ev.Message, "(deploy_unverified: ") {
+			t.Fatalf("fail-closed deploy must carry a diagnostic reason in the message, got %+v", ev)
 		}
 	}
 	if err := os.Remove(symObj); err != nil {
@@ -526,8 +528,8 @@ func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
 		if ev.Evidence != nil && ev.Evidence.DeployVerified {
 			t.Fatalf("world-writable .git must fail closed: %+v", ev)
 		}
-		if ev.Evidence != nil && ev.Evidence.DeployUnverifiedReason == "" {
-			t.Fatalf("fail-closed deploy must carry a diagnostic reason, got %+v", ev.Evidence)
+		if !strings.Contains(ev.Message, "(deploy_unverified: ") {
+			t.Fatalf("fail-closed deploy must carry a diagnostic reason in the message, got %+v", ev)
 		}
 	}
 }
@@ -723,5 +725,37 @@ func TestScanWebReportsEntryCap(t *testing.T) {
 	err := ScanWeb(context.Background(), dir, time.Minute, time.Now(), map[string]FileMark{}, nil, func(model.Event) {})
 	if !errors.Is(err, ErrWebRootTooLarge) {
 		t.Fatalf("want ErrWebRootTooLarge, got %v", err)
+	}
+}
+
+func TestWebshellDropEventJSONCompatibleWithStrictOldHub(t *testing.T) {
+	// The agent must not introduce a new JSON evidence field for the deploy
+	// diagnostic. The reason is appended to Message so a strict old Hub that
+	// uses DisallowUnknownFields still decodes the whole event batch without a
+	// 400 error. This mirrors the hub's decode() path.
+	ev := model.Event{
+		At:       time.Now().UTC(),
+		Rule:     "WEBSHELL_DROP",
+		Severity: model.P2,
+		NodeID:   "node-1",
+		Message:  `Recently changed executable script: "app/shell.php" (deploy_unverified: .git repository missing or failed ownership/permission trust checks)`,
+		Evidence: &model.EventEvidence{FileOwner: "root", DeployVerified: false},
+	}
+	batch := model.EventBatch{NodeID: "node-1", Events: []model.Event{ev}}
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("deploy_unverified_reason")) {
+		t.Fatalf("agent event JSON must not introduce a new evidence field: %s", raw)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var decoded model.EventBatch
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("strict old-Hub decode of agent event failed: %v", err)
+	}
+	if len(decoded.Events) != 1 || !strings.Contains(decoded.Events[0].Message, "(deploy_unverified: ") {
+		t.Fatalf("reason not carried in message after strict decode: %+v", decoded)
 	}
 }

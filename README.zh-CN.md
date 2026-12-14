@@ -48,7 +48,7 @@ sudo vpsguard status --config /etc/vpsguard/agent.json
 
 封禁记录先写盘再改规则。TTL 到期后由持续运行的探针或 cron 负责解封。单位时间达到上限会暂停新增封禁，包括手工操作。UFW 先核验规则归属，再按规则内容删除，避免与其他工具同时改规则。firewalld 后端需要支持 rich rule 优先级（上游 0.7.0 起，或发行版已回移植该功能），对所有活跃 zone 下发运行时规则，没有活跃 zone 时使用默认 zone。同一次系统启动中重载防火墙后，探针会恢复未到期且仍通过白名单检查的规则。主机重启后不会恢复上一轮启动留下的 firewalld 封禁。iptables 仅在独立链中增删封禁，清理后可能保留空链和专用跳转。
 
-回滚守护：每次新实封批次（含限时封禁升级为永久封禁）前，探针先用 `systemd-run` 布置一个独立的超时回滚定时器（`vpsguard-rollback-<id>`，2 分钟窗口），再落盘回滚凭据。若未在窗口内本地执行 `vpsguard confirm <batch-id>` 确认，定时器会调用 `rollback-batch` 只撤销该批次尚未确认的封禁。凭据记录发起时的内核 boot ID，重启后启动/每轮会无条件撤销未确认或 boot ID 已变化的凭据，即便在 dry-run 模式下也不跳过。无法布置或核验独立回滚定时器时强制仅模拟并记 P0 `FIREWALL_SUSPENDED`。
+回滚守护：每次新实封批次（含限时封禁升级为永久封禁）前，探针先用 `systemd-run` 布置一个独立的超时回滚定时器（`vpsguard-rollback-<id>`，2 分钟窗口），再落盘回滚凭据。若未在窗口内本地执行 `vpsguard confirm <batch-id> --config /etc/vpsguard/agent.json` 确认，定时器会调用 `rollback-batch` 只撤销该批次尚未确认的封禁。凭据记录发起时的内核 boot ID，重启后启动/每轮会无条件撤销未确认或 boot ID 已变化的凭据，即便在 dry-run 模式下也不跳过。无法布置或核验独立回滚定时器时强制仅模拟并记 P0 `FIREWALL_SUSPENDED`。
 
 ```sh
 sudo vpsguard ban <已核对的来源 IP> --ttl 24h --reason "已核对来源" --config /etc/vpsguard/agent.json
@@ -86,7 +86,7 @@ Hub 的 `notifications` 数组示例项：
 }
 ```
 
-回滚旧版二进制前，先从静态 JSON 配置中删除这两个新字段。
+回滚旧版二进制前，先从静态 JSON 配置中删除这两个新字段，并恢复升级前的 `hub.json` 备份（若新增了 `startup_grace` 字段，旧版 hub 二进制会拒绝未知字段）。
 
 ## 多机只读看板
 

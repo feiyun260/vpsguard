@@ -906,13 +906,8 @@ func buildFeishuCard(events []model.Event, at time.Time, dashboardURL string) ma
 			}
 			if ev.Evidence.DeployVerified && ev.Evidence.GitCommit != "" {
 				metaParts = append(metaParts, fmt.Sprintf("发版：`已验 git 干净 (%s · %s)`", feishuCleanInline(ev.Evidence.GitCommit, 16), feishuCleanInline(ev.Evidence.FileOwner, 24)))
-			} else {
-				if owner := feishuCleanInline(ev.Evidence.FileOwner, 24); owner != "" {
-					metaParts = append(metaParts, fmt.Sprintf("属主：`%s`", owner))
-				}
-				if reason := feishuCleanInline(ev.Evidence.DeployUnverifiedReason, 64); reason != "" {
-					metaParts = append(metaParts, fmt.Sprintf("发版未验：`%s`", reason))
-				}
+			} else if owner := feishuCleanInline(ev.Evidence.FileOwner, 24); owner != "" {
+				metaParts = append(metaParts, fmt.Sprintf("属主：`%s`", owner))
 			}
 			if ev.Evidence.UniformFallback {
 				metaParts = append(metaParts, "特征：`统一回退响应`")

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -32,6 +33,21 @@ func TestInitAndStrictLoad(t *testing.T) {
 		if _, err := Load(path); err == nil {
 			t.Fatalf("accepted invalid config %q", body)
 		}
+	}
+}
+
+func TestInitAgentOmitsHubOnlyStartupGrace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.local.json")
+	if err := Init(path, "agent"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("startup_grace")) {
+		t.Fatalf("agent config must not write the Hub-only startup_grace field: %s", raw)
 	}
 }
 
@@ -136,6 +152,23 @@ func TestValidateIgnoreIPsAndStrictAllow(t *testing.T) {
 		cfg.IgnoreIPs = []string{bad}
 		if err := cfg.Validate(); err == nil {
 			t.Fatalf("accepted overly broad or invalid ignore_ips entry %q", bad)
+		}
+	}
+}
+
+func TestValidateStartupGraceBoundary(t *testing.T) {
+	valid := Defaults()
+	for _, g := range []string{"3m", "0", "-1s", "24h", "1h"} {
+		valid.Hub.StartupGrace = g
+		if err := valid.Validate(); err != nil {
+			t.Fatalf("startup_grace %q should be accepted, got %v", g, err)
+		}
+	}
+	for _, g := range []string{"24h1s", "48h", "8760h", "bogus"} {
+		bad := Defaults()
+		bad.Hub.StartupGrace = g
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("startup_grace %q should be rejected", g)
 		}
 	}
 }
