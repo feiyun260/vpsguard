@@ -14,6 +14,7 @@ import (
 func TestHubAuthorizationAggregationAndLimits(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
+	cfg.Hub.StartupGrace = "0" // this test drives the offline transition directly; disable the grace window
 	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
 	h, err := Open(cfg)
 	if err != nil {
@@ -171,6 +172,58 @@ func TestHubAuthorizationAggregationAndLimits(t *testing.T) {
 		if ev.ID == firstOfflineID && ev.Status != AlertOpen {
 			t.Fatalf("cycle-2 recovery re-closed cycle-1 reopened NODE_OFFLINE alert: %+v", ev)
 		}
+	}
+}
+
+func TestStartupGraceSuppressesOfflineUntilExpiry(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.StartupGrace = "3m"
+	cfg.Hub.OfflineAfter = "1m"
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+
+	start := time.Now()
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a stale node: its last heartbeat was 10 minutes ago, well past
+	// offline_after, so without the grace window it would fire NODE_OFFLINE.
+	stale := start.Add(-10 * time.Minute)
+	h.mu.Lock()
+	h.state.Nodes["node-1"] = Node{Heartbeat: model.Heartbeat{NodeID: "node-1"}, LastSeen: stale}
+	h.mu.Unlock()
+
+	// Inside the grace window (just after startup) no offline alert is emitted.
+	if events, err := h.offlineEvents(start.Add(time.Second)); err != nil || len(events) != 0 {
+		t.Fatalf("grace window must suppress NODE_OFFLINE, got %d events err=%v", len(events), err)
+	}
+
+	// After the grace window expires, a genuinely offline node fires normally.
+	events, err := h.offlineEvents(start.Add(4 * time.Minute))
+	if err != nil || len(events) != 1 || events[0].Rule != "NODE_OFFLINE" || events[0].NodeID != "node-1" {
+		t.Fatalf("post-grace offline must fire NODE_OFFLINE, got %+v err=%v", events, err)
+	}
+}
+
+func TestStartupGraceDisabledAllowsImmediateOffline(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Hub.StartupGrace = "0"
+	cfg.Hub.OfflineAfter = "1m"
+	cfg.Hub.ReadToken, cfg.Hub.WriteToken = strings.Repeat("r", 32), strings.Repeat("w", 32)
+
+	start := time.Now()
+	h, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.state.Nodes["node-1"] = Node{Heartbeat: model.Heartbeat{NodeID: "node-1"}, LastSeen: start.Add(-10 * time.Minute)}
+	h.mu.Unlock()
+
+	if events, err := h.offlineEvents(start.Add(time.Second)); err != nil || len(events) != 1 {
+		t.Fatalf("disabled grace must fire immediately, got %d events err=%v", len(events), err)
 	}
 }
 

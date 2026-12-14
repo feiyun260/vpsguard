@@ -51,7 +51,7 @@ func TestValidateTargetURLBlocksSSRFAndAllowsExplicitLocal(t *testing.T) {
 	if err := ValidateTargetURL("https://255.255.255.255/hook", nil); err == nil {
 		t.Fatal("limited broadcast address must be rejected")
 	}
-	if err := ValidateTargetURL("http://93.184.216.34/hook", []string{"http://93.184.216.34/"}); err == nil {
+	if err := ValidateTargetURL("http://203.0.113.9/hook", []string{"http://203.0.113.9/"}); err == nil {
 		t.Fatal("public HTTP IP must not be allowlisted via allow_local_notify_urls")
 	}
 }

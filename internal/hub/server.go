@@ -62,6 +62,7 @@ type Overview struct {
 type Hub struct {
 	cfg               config.Config
 	path              string
+	startedAt         time.Time
 	mu                sync.Mutex
 	state             data
 	authMu            sync.Mutex
@@ -127,6 +128,7 @@ func Open(cfg config.Config) (*Hub, error) {
 	}
 	h := &Hub{
 		cfg: cfg, path: filepath.Join(cfg.StateDir, "hub.json"), cleanupReset: make(chan struct{}, 1),
+		startedAt:           time.Now(),
 		notifyCh:            make(chan []model.Event, 256),
 		feishuNotifyCh:      make(chan []model.Event, 256),
 		swarmNotifyCh:       make(chan []model.Event, 64),
@@ -680,6 +682,13 @@ func (h *Hub) appendEvents(events []model.Event) {
 func (h *Hub) offlineEvents(now time.Time) ([]model.Event, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// Post-startup grace: a migration/restart briefly makes every node look
+	// stale before agents re-heartbeat. Suppress NODE_OFFLINE during that window
+	// so a short restart does not batch-fire false offline alerts; genuinely
+	// offline nodes still fire after the grace expires.
+	if grace := h.cfg.Hub.StartupGraceDuration(); grace > 0 && now.Sub(h.startedAt) < grace {
+		return nil, nil
+	}
 	var events []model.Event
 	for id, node := range h.state.Nodes {
 		if !h.online(now, node) && !h.state.OfflineSent[id] {

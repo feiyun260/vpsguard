@@ -421,6 +421,9 @@ func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
 		if ev.Evidence == nil || ev.Evidence.DeployVerified || ev.Evidence.GitCommit != "" {
 			t.Fatalf("tampered or untracked file must fail closed (DeployVerified=false): %+v", ev)
 		}
+		if ev.Evidence.DeployUnverifiedReason == "" {
+			t.Fatalf("fail-closed deploy must carry a diagnostic reason, got %+v", ev.Evidence)
+		}
 	}
 
 	// Tail change past 64 KiB with IDENTICAL file size MUST NOT be skipped by content-hash dedup.
@@ -502,6 +505,9 @@ func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
 		if ev.Evidence != nil && ev.Evidence.DeployVerified {
 			t.Fatalf("symlink inside .git/objects must fail closed: %+v", ev)
 		}
+		if ev.Evidence != nil && ev.Evidence.DeployUnverifiedReason == "" {
+			t.Fatalf("fail-closed deploy must carry a diagnostic reason, got %+v", ev.Evidence)
+		}
 	}
 	if err := os.Remove(symObj); err != nil {
 		t.Fatal(err)
@@ -519,6 +525,9 @@ func TestScanWebContentDedupAndGitCleanDeploy(t *testing.T) {
 	for _, ev := range events {
 		if ev.Evidence != nil && ev.Evidence.DeployVerified {
 			t.Fatalf("world-writable .git must fail closed: %+v", ev)
+		}
+		if ev.Evidence != nil && ev.Evidence.DeployUnverifiedReason == "" {
+			t.Fatalf("fail-closed deploy must carry a diagnostic reason, got %+v", ev.Evidence)
 		}
 	}
 }

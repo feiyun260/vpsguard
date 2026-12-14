@@ -132,6 +132,7 @@ type Hub struct {
 	NodeTokens                  map[string]string `json:"node_tokens,omitempty"`
 	ReadToken                   string            `json:"read_token,omitempty"`
 	OfflineAfter                string            `json:"offline_after"`
+	StartupGrace                string            `json:"startup_grace,omitempty"`
 	UIUsers                     []UIUser          `json:"ui_users,omitempty"`
 	SessionTTL                  string            `json:"session_ttl,omitempty"`
 	TrustProxy                  bool              `json:"trust_proxy,omitempty"`
@@ -176,6 +177,17 @@ func (h Hub) AutoResolveBannedP0Enabled() bool {
 	return h.AutoResolveBannedP0 != nil && *h.AutoResolveBannedP0
 }
 
+// StartupGraceDuration returns the post-startup window during which the Hub
+// suppresses NODE_OFFLINE alerts so a brief migration/restart does not
+// batch-fire false offline alarms before agents re-heartbeat. An empty or
+// non-positive value disables the grace period.
+func (h Hub) StartupGraceDuration() time.Duration {
+	if h.StartupGrace == "" {
+		return 0
+	}
+	return Duration(h.StartupGrace)
+}
+
 type UIUser struct {
 	Username     string `json:"username"`
 	PasswordHash string `json:"password_hash"`
@@ -201,7 +213,7 @@ func Defaults() Config {
 		Window:     "5m", WebWindow: "10m", Cooldown: "30m",
 		AdminThreshold: 30, ScanThreshold: 60, SensitiveThreshold: 5, SSHThreshold: 20,
 		Firewall: Firewall{Backend: "auto", DryRun: true, TTL: "1h", Window: "1h", Limit: 50},
-		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m", SessionTTL: "168h", Retention: &RetentionPolicy{NormalDays: 30, NormalMaxMB: 20, CleanupInterval: "1h", KeepSecurityForever: true, SecurityDays: 365, SecurityRotateMB: 20, SecurityMaxTotalMB: 200}},
+		Hub:      Hub{Listen: "127.0.0.1:18990", OfflineAfter: "1m", StartupGrace: "3m", SessionTTL: "168h", Retention: &RetentionPolicy{NormalDays: 30, NormalMaxMB: 20, CleanupInterval: "1h", KeepSecurityForever: true, SecurityDays: 365, SecurityRotateMB: 20, SecurityMaxTotalMB: 200}},
 	}
 }
 
@@ -332,6 +344,11 @@ func (c Config) Validate() error {
 	} {
 		if d := Duration(value); d < time.Second || d > 365*24*time.Hour {
 			return fmt.Errorf("%s must be between 1s and 8760h", key)
+		}
+	}
+	if c.Hub.StartupGrace != "" {
+		if _, err := time.ParseDuration(c.Hub.StartupGrace); err != nil {
+			return errors.New("hub.startup_grace must be a valid duration (or empty/<=0 to disable)")
 		}
 	}
 	if c.MaxLogBytes < 4096 || c.MaxLogBytes > 16<<20 {

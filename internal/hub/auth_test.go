@@ -200,13 +200,13 @@ func TestLockedRateTableFailsClosedInsteadOfEvicting(t *testing.T) {
 	}
 	now := time.Now()
 	for i := 0; i < 1024; i++ {
-		ip := fmt.Sprintf("198.51.%d.%d", i/256, i%256)
+		ip := fmt.Sprintf("2001:db8::%x", i) // documentation IPv6 range (RFC 3849)
 		h.ipRate[ip] = &rateEntry{lockedUntil: now.Add(15 * time.Minute), lastSeen: now}
 	}
 	if retry := h.loginFailure("203.0.113.200", "", now.Add(time.Second)); retry <= 0 {
 		t.Fatalf("expected saturated locked table to fail closed, got retry=%d", retry)
 	}
-	if retry := h.locked("198.51.0.0", "", now.Add(time.Second)); retry <= 0 {
+	if retry := h.locked("2001:db8::0", "", now.Add(time.Second)); retry <= 0 {
 		t.Fatalf("existing locked IP was evicted: retry=%d", retry)
 	}
 }

@@ -295,11 +295,12 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 					emit(ev)
 					continue
 				}
-				owner, verified, commit := verifyGitCleanDeploy(ctx, root, cleanRoot, name, fileInfo, gitBlobSHA, complete, uidCache, repoCache, &totalBlobs)
+				owner, verified, commit, reason := verifyGitCleanDeploy(ctx, root, cleanRoot, name, fileInfo, gitBlobSHA, complete, uidCache, repoCache, &totalBlobs)
 				ev.Evidence = &model.EventEvidence{
-					FileOwner:      owner,
-					DeployVerified: verified,
-					GitCommit:      commit,
+					FileOwner:              owner,
+					DeployVerified:         verified,
+					GitCommit:              commit,
+					DeployUnverifiedReason: reason,
 				}
 				emit(ev)
 			}
@@ -471,80 +472,89 @@ func verifyGitCleanDeploy(
 	uidCache map[uint32]resolvedOwner,
 	repoCache map[gitRepoKey]*gitRepoSnapshot,
 	totalBlobs *int,
-) (owner string, verified bool, commit string) {
+) (owner string, verified bool, commit string, reason string) {
 	fileOwner, hasOwner := resolveFileOwner(fileInfo, uidCache)
 	if hasOwner {
 		owner = fileOwner.name
 	}
-	if !hasOwner || !isTrustedOwner(fileOwner) || !hasSafeNonWritablePerms(fileInfo) || !blobComplete || gitBlobSHA == "" {
-		return owner, false, ""
+	if !hasOwner {
+		return owner, false, "", "file owner could not be resolved"
+	}
+	if !isTrustedOwner(fileOwner) {
+		return owner, false, "", "file owner is unknown or a web process user"
+	}
+	if !hasSafeNonWritablePerms(fileInfo) {
+		return owner, false, "", "file is group-writable or world-writable"
+	}
+	if !blobComplete || gitBlobSHA == "" {
+		return owner, false, "", "file too large or unreadable for git blob verification"
 	}
 	if webRoot == nil {
-		return owner, false, ""
+		return owner, false, "", "web root unavailable"
 	}
 	preStat, err := webRoot.Lstat(relName)
 	if err != nil || preStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, preStat) {
-		return owner, false, ""
+		return owner, false, "", "file inode changed before git inspection"
 	}
 	absPath := filepath.Join(cleanWebRoot, relName)
 	repoRoot := findTrustedGitRepo(cleanWebRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
 	if repoRoot == "" {
-		return owner, false, ""
+		return owner, false, "", ".git repository missing or failed ownership/permission trust checks"
 	}
 	preDirChain, ok := verifyWorktreeDirChain(webRoot, cleanWebRoot, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
 	if !ok || len(preDirChain) == 0 {
-		return owner, false, ""
+		return owner, false, "", "working-tree directory chain failed trust checks"
 	}
 	// Verify cleanWebRoot and repoRoot paths resolve to the exact same (dev, ino) as the os.Root-anchored directories
 	// before invoking git -C repoRoot (closing path-rebind divergence between os.Root and subprocess path lookup).
 	webRootInfo, err := webRoot.Stat(".")
 	if err != nil {
-		return owner, false, ""
+		return owner, false, "", "web root stat failed"
 	}
 	webRootFID, ok := fileIdentity(webRootInfo)
 	if !ok || !pathMatchesFileID(cleanWebRoot, webRootFID) {
-		return owner, false, ""
+		return owner, false, "", "web root path binding diverged before git inspection"
 	}
 	repoRootFID := preDirChain[len(preDirChain)-1]
 	if !pathMatchesFileID(repoRoot, repoRootFID) {
-		return owner, false, ""
+		return owner, false, "", "repo root path binding diverged before git inspection"
 	}
 	cacheKey := gitRepoKey{root: repoRoot, fid: repoRootFID}
 	snap, cached := repoCache[cacheKey]
 	if !cached {
 		if len(repoCache) >= maxGitReposCached {
-			return owner, false, ""
+			return owner, false, "", "git repository cache saturated"
 		}
 		snap = loadGitRepoSnapshot(ctx, repoRoot, totalBlobs)
 	}
 	// Re-check os.Root-anchored working-tree directory chain, path bindings, and file inode after git inspection
 	// BEFORE publishing snap into repoCache so an unverified/swapped snapshot can never poison subsequent files.
 	if !pathMatchesFileID(cleanWebRoot, webRootFID) || !pathMatchesFileID(repoRoot, repoRootFID) {
-		return owner, false, ""
+		return owner, false, "", "path binding diverged during git inspection"
 	}
 	postDirChain, ok := verifyWorktreeDirChain(webRoot, cleanWebRoot, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
 	if !ok || !slices.Equal(preDirChain, postDirChain) {
-		return owner, false, ""
+		return owner, false, "", "working-tree directory chain changed during git inspection"
 	}
 	if !cached {
 		repoCache[cacheKey] = snap
 	}
 	if !snap.ok || snap.commit == "" {
-		return owner, false, ""
+		return owner, false, "", "git HEAD could not be resolved or inspected"
 	}
 	postStat, err := webRoot.Lstat(relName)
 	if err != nil || postStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, postStat) {
-		return owner, false, ""
+		return owner, false, "", "file inode changed during git inspection"
 	}
 	repoRel, err := filepath.Rel(repoRoot, absPath)
 	if err != nil || repoRel == "." || strings.HasPrefix(repoRel, "..") {
-		return owner, false, ""
+		return owner, false, "", "file lies outside the git repository"
 	}
 	expectedBlob, tracked := snap.blobs[filepath.ToSlash(repoRel)]
 	if !tracked || expectedBlob != gitBlobSHA {
-		return owner, false, ""
+		return owner, false, "", "file is untracked or does not match the pinned HEAD blob"
 	}
-	return owner, true, snap.commit
+	return owner, true, snap.commit, ""
 }
 
 func isTrustedGitEntry(path string, expectDir bool, fileUID uint32, uidCache map[uint32]resolvedOwner) bool {

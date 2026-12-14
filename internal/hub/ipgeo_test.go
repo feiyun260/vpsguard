@@ -61,7 +61,7 @@ func TestIPGeoPrivateAndAsyncPersistence(t *testing.T) {
 	h.ipGeoLookupFn = func(_ context.Context, ip string) (IPGeo, error) {
 		lookups.Add(1)
 		switch ip {
-		case "77.90.185.243":
+		case "203.0.113.9":
 			return IPGeo{
 				IP:          ip,
 				CountryCode: "DE",
@@ -98,7 +98,7 @@ func TestIPGeoPrivateAndAsyncPersistence(t *testing.T) {
 			Rule:     "SCAN_404",
 			Severity: model.P1,
 			NodeID:   "node-1",
-			TargetIP: "77.90.185.243",
+			TargetIP: "203.0.113.9",
 			Message:  "Repeated HTTP 403/404 responses",
 		},
 		{
@@ -119,17 +119,17 @@ func TestIPGeoPrivateAndAsyncPersistence(t *testing.T) {
 		h.ipGeoWorker(ctx)
 	}()
 
-	// Wait until 77.90.185.243 resolves and appears in Overview.IPGeo.
+	// Wait until 203.0.113.9 resolves and appears in Overview.IPGeo.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		ov := h.snapshot(time.Now())
-		if g, ok := ov.IPGeo["77.90.185.243"]; ok && g.Country == "德国" && g.ISP == "Limited Network LTD" {
+		if g, ok := ov.IPGeo["203.0.113.9"]; ok && g.Country == "德国" && g.ISP == "Limited Network LTD" {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	ov := h.snapshot(time.Now())
-	got, ok := ov.IPGeo["77.90.185.243"]
+	got, ok := ov.IPGeo["203.0.113.9"]
 	if !ok || got.Country != "德国" || got.City != "奥格斯堡" || got.ISP != "Limited Network LTD" {
 		t.Fatalf("unexpected Overview.IPGeo entry: %+v", got)
 	}
@@ -163,8 +163,8 @@ func TestIPGeoPrivateAndAsyncPersistence(t *testing.T) {
 		lookups2.Add(1)
 		return IPGeo{}, errors.New("should not be called for cached ip")
 	}
-	snap := h2.ipGeoSnapshotFor([]string{"77.90.185.243"})
-	if g := snap["77.90.185.243"]; g.Country != "德国" || g.ISP != "Limited Network LTD" {
+	snap := h2.ipGeoSnapshotFor([]string{"203.0.113.9"})
+	if g := snap["203.0.113.9"]; g.Country != "德国" || g.ISP != "Limited Network LTD" {
 		t.Fatalf("reloaded cache mismatch: %+v", g)
 	}
 	if lookups2.Load() != 0 {
