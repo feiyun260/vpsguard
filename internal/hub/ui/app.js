@@ -90,8 +90,8 @@ const copy = {
   resolveBatchSummary: ["共 {0} 条告警（其中 P0 高危 {1} 条）", "{0} alert(s) selected ({1} critical P0)"],
   p0ResolveHint: ["高危 P0 告警需选择一项处置结论或填写备注；处置记录将写入永久安全审计，底层取证日志不受影响。", "Critical P0 alerts require a resolution tag or note. This action is recorded in permanent security audit logs without altering forensic logs."],
   targetStatus: ["处置状态", "Target status"], quickResolution: ["快捷结论", "Quick resolution"],
-  resBlockedIp: ["已封禁来源 IP", "Source IP blocked"], resVerifiedSafe: ["已核查无入侵", "Verified safe"],
-  resNormalDeploy: ["正常发版变更", "Normal deployment"], resFalsePositive: ["扫描噪点/误报", "Noise / false positive"], resOther: ["其他（见备注）", "Other (see note)"],
+  resBlockedIp: ["已封禁来源 IP", "Source IP blocked"], resBlockedScan: ["已拦截扫描", "Blocked scan"], resVerifiedSafe: ["已核查无入侵", "Verified safe"],
+  resNormalDeploy: ["正常发版变更", "Normal deployment"], resFalsePositive: ["误报", "False positive"], resOther: ["其他（见备注）", "Other (see note)"],
   resolveNoteLabel: ["处置备注（可选，最多 256 字节）", "Resolution note (optional, max 256 bytes)"],
   resolveNotePh: ["补充排查结论、处置单号或放行原因…", "Add investigation summary or context…"],
   saveResolution: ["保存处置结果", "Save resolution"],
@@ -200,7 +200,7 @@ const copy = {
   triagePolicyTitle: ["告警自动处置策略", "Automatic alert disposition"],
   triagePolicyIntro: ["探针采集宿主真相（git 干净发版、文件属主、统一回退响应、自动实封），Hub 按下方规则零 Token 自动结单并留痕；底层安全取证日志永远只增不删。", "Agents attach host-truth evidence (git-clean deploy, owner, uniform fallback, live ban) and Hub auto-disposes matching noise with zero LLM tokens while preserving immutable security logs."],
   tpScanNoiseTitle: ["自动归档已拦截扫描与统一回退探测（P1/P2）", "Auto-archive blocked scans & uniform fallback probes (P1/P2)"],
-  tpScanNoiseDesc: ["HTTP 400/403/404/405/410/429/444/451 目录扫描与敏感路径探测，及 ≥3 个不同路径返回同长度占位响应的 P1 探测自动标为误报。", "Automatically marks blocked scans (400/403/404/405/410/429/444/451) and P1 sensitive probes hitting identical stub responses across >=3 paths as false positives."],
+  tpScanNoiseDesc: ["HTTP 400/403/404/405/410/429/444/451 目录扫描与敏感路径探测，及 ≥3 个不同路径返回同长度占位响应的 P1 探测自动归档，标为已拦截扫描；有实封证据时标为已封禁来源 IP。", "Automatically archives blocked scans (400/403/404/405/410/429/444/451) and P1 sensitive probes hitting identical stub responses across >=3 paths as blocked scans, or as source IP blocked when a live ban is confirmed."],
   tpVerifiedDeployTitle: ["自动归档已验 git 干净发版（P2）", "Auto-archive verified git-clean deploys (P2)"],
   tpVerifiedDeployDesc: ["非 Web 进程属主且内容与 git HEAD 密码学一致的普通脚本变更自动标为正常发版；未入库/被改脏/www 属主脚本绝不豁免。", "Marks non-web-owned P2 script changes cryptographically matching git HEAD as normal_deploy; untracked, modified, or web-owned scripts are never exempted."],
   tpBannedTitle: ["自动结单已实封低危与手动封禁留痕（P1/P2）", "Auto-resolve live-banned P1/P2 & manual ban records"],
@@ -320,7 +320,7 @@ const copy = {
 };
 const rules = new Map(Object.entries({SQLI:["SQL 注入","SQL injection"],RCE:["远程代码执行","Remote code execution"],SCAN_SWARM:["多源扫描聚集","Multi-source scan swarm"],ADMIN_BRUTE:["后台爆破","Admin brute force"],SSH_BRUTE:["SSH 爆破","SSH brute force"],SSH_UNKNOWN_KEY:["未知 SSH 密钥","Unknown SSH key"],SSH_PASSWORD_LOGIN:["密码登录告警","SSH password login"],SSH_KEY_ADDED:["新增 SSH 公钥","SSH key added"],WEBSHELL_DROP:["疑似木马落地","Possible web shell"],SCAN_404:["高频扫描","High-frequency scanning"],SENSITIVE_PROBE:["敏感路径探测","Sensitive path probe"],NODE_OFFLINE:["节点离线","Node offline"],BAN_FUSE:["封禁熔断","Ban fuse"]}));
 const actions = new Map(Object.entries({LOGIN_SUCCESS:["登录成功","Login succeeded"],LOGIN_FAIL:["登录失败","Login failed"],LOGIN_LOCKED:["触发防爆破锁定","Login lockout"],LOGOUT:["退出登录","Sign out"],OVERVIEW_VIEW:["查看看台","View dashboard"],RETENTION_UPDATED:["修改日志清理策略","Update retention policy"],MANUAL_CLEANUP:["手动执行日志清理","Run manual cleanup"],NOTIFY_CHANNEL_CREATED:["新增通知渠道","Create notification channel"],NOTIFY_CHANNEL_UPDATED:["修改通知渠道","Update notification channel"],NOTIFY_CHANNEL_DELETED:["删除通知渠道","Delete notification channel"],NOTIFY_TEST:["测试通知渠道","Test notification channel"],GROUP_CREATED:["新建节点分组","Create node group"],GROUP_UPDATED:["重命名节点分组","Rename node group"],GROUP_DELETED:["删除节点分组","Delete node group"],NODE_GROUP_ASSIGNED:["分配节点分组","Assign node group"],ALERT_STATUS_UPDATED:["更新告警处置状态","Update alert status"],TRIAGE_POLICY_UPDATED:["修改告警自动处置策略","Update auto-disposition policy"],AUTO_TRIAGE_P0_CLOSED:["自动策略结单 P0 告警","Auto-disposition closed P0 alert"],AI_SETTINGS_UPDATED:["修改 AI 研判策略","Update AI policy"],AI_PROVIDER_CREATED:["新增 AI 渠道","Create AI provider"],AI_PROVIDER_UPDATED:["修改 AI 渠道","Update AI provider"],AI_PROVIDER_DELETED:["删除 AI 渠道","Delete AI provider"],AI_PROVIDER_TESTED:["测试 AI 渠道","Test AI provider"],ALERT_AI_ANALYZED:["执行告警 AI 研判","Run AI alert triage"],ALERT_AI_AUTO_HANDLED:["AI 自动消掉低危告警","AI auto-dismiss low-risk alert"],ALERT_AI_BATCH_ANALYZED:["批量 AI 告警研判","Batch AI alert triage"],REMOTE_BAN_REQUESTED:["看台下发远程封禁","Remote ban queued"],REMOTE_UNBAN_REQUESTED:["看台下发远程解封","Remote unban queued"],REMOTE_ACTION_ACK:["节点回执远程指令","Remote action ack"],CLI_BAN:["命令行封禁","CLI ban"],CLI_UNBAN:["命令行解封","CLI unban"],CLI_CLEANUP:["命令行清理","CLI cleanup"]}));
-const resolutionCopyKey = {blocked_ip:"resBlockedIp",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
+const resolutionCopyKey = {blocked_ip:"resBlockedIp",blocked_scan:"resBlockedScan",verified_safe:"resVerifiedSafe",normal_deploy:"resNormalDeploy",false_positive:"resFalsePositive",other:"resOther"};
 const statusCopyKey = {open:"stOpen",investigating:"stInvestigating",resolved:"stResolved",ignored:"stIgnored"};
 const statusTone = {open:"warn",investigating:"info",resolved:"ok",ignored:"neutral"};
 

@@ -427,6 +427,31 @@ func TestAIAutoDismissRequiresBlockedEvidenceForSensitiveProbes(t *testing.T) {
 	}
 }
 
+func TestAIAutoDismissResolution(t *testing.T) {
+	ev := model.Event{Rule: "SCAN_404", Severity: model.P1}
+	for _, tc := range []struct {
+		name, verdict, suggestion, status, want string
+	}{
+		{"routine missing", "routine_noise", "", "resolved", "blocked_scan"},
+		{"routine invalid", "routine_noise", "invalid", "ignored", "blocked_scan"},
+		{"false positive missing", "likely_false_positive", "", "ignored", "false_positive"},
+		{"false positive invalid", "likely_false_positive", "invalid", "resolved", "false_positive"},
+		{"explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "blocked_scan"},
+		{"explicit other", "routine_noise", "other", "resolved", "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf(`{"verdict":%q,"confidence":"high","summary":"Review","suggested_resolution":%q,"suggested_status":%q}`, tc.verdict, tc.suggestion, tc.status)
+			triage, err := parseAITriage(raw, AIProvider{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status, res, ok := canAutoDismissLowRisk(ev, triage); !ok || status != AlertStatus(tc.status) || res != tc.want {
+				t.Fatalf("auto-dismiss = %q/%q (%t), want %s/%s", status, res, ok, tc.status, tc.want)
+			}
+		})
+	}
+}
+
 func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	adminPass := syntheticTestCredential(15)
 	openAIKey := syntheticTestCredential(15)
@@ -443,7 +468,7 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 		switch {
 		case strings.Contains(userMsg, "SCAN_404"):
 			// P1 routine noise with high confidence -> eligible for auto-dismiss.
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"routine_noise\",\"confidence\":\"high\",\"summary\":\"公网机器人在瞎扫目录，不用管。\",\"suggested_resolution\":\"verified_safe\",\"suggested_status\":\"resolved\",\"steps\":[\"无需人工操作\"]}"}}]}`))
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"routine_noise\",\"confidence\":\"high\",\"summary\":\"公网机器人在瞎扫目录，不用管。\",\"suggested_resolution\":\"invalid\",\"suggested_status\":\"resolved\",\"steps\":[\"无需人工操作\"]}"}}]}`))
 		case strings.Contains(userMsg, "SENSITIVE_PROBE"):
 			// P1 medium confidence -> MUST stay open for human review.
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"verdict\":\"suspicious\",\"confidence\":\"medium\",\"summary\":\"有人反复探测敏感文件，建议看一眼。\",\"suggested_resolution\":\"other\",\"suggested_status\":\"investigating\",\"steps\":[\"核对网站目录权限\"]}"}}]}`))
@@ -551,7 +576,7 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	for _, ev := range ov.Events {
 		byRule[ev.Rule] = ev
 	}
-	if byRule["SCAN_404"].Status != AlertResolved || byRule["SCAN_404"].AI == nil || !byRule["SCAN_404"].AI.AutoHandled {
+	if byRule["SCAN_404"].Status != AlertResolved || byRule["SCAN_404"].Resolution != "blocked_scan" || byRule["SCAN_404"].AI == nil || !byRule["SCAN_404"].AI.AutoHandled {
 		t.Fatalf("expected P1 SCAN_404 auto-resolved, got %+v", byRule["SCAN_404"])
 	}
 	if byRule["SENSITIVE_PROBE"].Status != AlertOpen || byRule["SENSITIVE_PROBE"].AI == nil || byRule["SENSITIVE_PROBE"].AI.AutoHandled {

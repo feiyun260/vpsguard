@@ -56,6 +56,7 @@ type OverviewEvent struct {
 var allowedAlertResolutions = []string{
 	"",
 	"blocked_ip",
+	"blocked_scan",
 	"verified_safe",
 	"normal_deploy",
 	"false_positive",
@@ -317,32 +318,20 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 		return autoDisposeMatch{}, false
 	}
 
-	if pol.AutoArchiveScanNoise {
-		switch ev.Rule {
-		case "SCAN_404":
-			if ev.Evidence == nil || hasBlockedHTTPEvidence(ev) {
-				return autoDisposeMatch{
-					resolution:     "false_positive",
-					note:           "Routine blocked scan noise auto-archived",
-					suppressNotify: true,
-				}, true
-			}
-		case "SENSITIVE_PROBE":
-			if hasBlockedHTTPEvidence(ev) {
-				return autoDisposeMatch{
-					resolution:     "false_positive",
-					note:           "Routine blocked scan noise auto-archived",
-					suppressNotify: true,
-				}, true
-			}
-			if hasUniformFallbackEvidence(ev) {
-				return autoDisposeMatch{
-					resolution:     "false_positive",
-					note:           "Uniform fallback stub response across sensitive probes auto-archived",
-					suppressNotify: true,
-				}, true
-			}
+	if pol.AutoArchiveScanNoise && isAutoArchivedScanNoise(ev) {
+		match := autoDisposeMatch{
+			resolution:     "blocked_scan",
+			note:           "Routine blocked scan noise auto-archived",
+			suppressNotify: true,
 		}
+		if ev.Rule == "SENSITIVE_PROBE" && hasUniformFallbackEvidence(ev) {
+			match.note = "Uniform fallback stub response across sensitive probes auto-archived"
+		}
+		if hasLiveBannedEvidence(ev) {
+			match.resolution = "blocked_ip"
+			match.note += " (source IP live-banned)"
+		}
+		return match, true
 	}
 
 	if pol.AutoArchiveVerifiedDeploy && ev.Rule == "WEBSHELL_DROP" && ev.Severity == model.P2 && hasVerifiedDeployEvidence(ev) {

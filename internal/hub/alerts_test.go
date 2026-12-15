@@ -176,7 +176,7 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 						t.Errorf("event ID or evidence lost: %+v", row)
 					}
 					if wantArchived[ev.Message] {
-						if row.Status != AlertResolved || row.Resolution != "false_positive" || row.UpdatedBy != "system" || row.UpdatedAt == nil || row.Note != "Routine blocked scan noise auto-archived" {
+						if row.Status != AlertResolved || row.Resolution != "blocked_scan" || row.UpdatedBy != "system" || row.UpdatedAt == nil || row.Note != "Routine blocked scan noise auto-archived" {
 							t.Errorf("%s: not auto-archived: %+v", ev.Message, row)
 						}
 					} else if row.Status != AlertOpen || row.Resolution != "" {
@@ -209,6 +209,19 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 			if row := getOverview()[events[0].Message]; row.Resolution != "false_positive" || row.Note != "Reviewed" {
 				t.Errorf("editing the note lost the resolution: %+v", row)
 			}
+			restarted, err = Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler = restarted.Handler()
+			if row := getOverview()[events[0].Message]; row.Resolution != "false_positive" || row.Note != "Reviewed" {
+				t.Errorf("restarting lost the false-positive disposition: %+v", row)
+			}
+			call("PUT", "/api/v1/alerts/status", fmt.Appendf(nil, `{"event_ids":[%q],"status":"resolved","resolution":"blocked_scan"}`, got[events[0].Message].ID), http.StatusOK)
+			if row := getOverview()[events[0].Message]; row.Resolution != "blocked_scan" {
+				t.Errorf("manual blocked scan disposition was not saved: %+v", row)
+			}
+
 			p0 := got["SCAN_404/P0/404"].ID
 			call("PUT", "/api/v1/alerts/status", fmt.Appendf(nil, `{"event_ids":[%q],"status":"resolved","resolution":"auto_archived"}`, p0), http.StatusBadRequest)
 			for i, status := range []AlertStatus{AlertOpen, AlertInvestigating} {
@@ -217,6 +230,36 @@ func TestHubAutoArchivesBlockedScanNoise(t *testing.T) {
 				if ev := getOverview()[message]; ev.Status != status || ev.Resolution != "" {
 					t.Errorf("manual transition to %s failed: %+v", status, ev)
 				}
+			}
+		})
+	}
+}
+
+func TestScanNoiseDispositionWithLiveBan(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name     string
+		rule     string
+		evidence model.EventEvidence
+		note     string
+	}{
+		{"scan", "SCAN_404", model.EventEvidence{Status: 404}, "Routine blocked scan noise auto-archived"},
+		{"sensitive", "SENSITIVE_PROBE", model.EventEvidence{Status: 403}, "Routine blocked scan noise auto-archived"},
+		{"fallback", "SENSITIVE_PROBE", model.EventEvidence{Status: 200, Bytes: 96, UniformFallback: true}, "Uniform fallback stub response across sensitive probes auto-archived"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := model.Event{At: now, Rule: tc.rule, Severity: model.P1, TargetIP: "198.51.100.10", Evidence: &tc.evidence}
+			pol := TriagePolicy{AutoArchiveScanNoise: true}
+			want := autoDisposeMatch{resolution: "blocked_scan", note: tc.note, suppressNotify: true}
+			if got, ok := evaluateAutoDisposition(ev, pol, false, now); !ok || got != want {
+				t.Fatalf("unbanned scan: got %+v (%t), want %+v", got, ok, want)
+			}
+			ev.Ban = &model.Ban{IP: ev.TargetIP, Rule: ev.Rule, Backend: "firewalld", ExpiresAt: now.Add(time.Hour)}
+			ev.Evidence.Action = "banned"
+			want.resolution = "blocked_ip"
+			want.note += " (source IP live-banned)"
+			if got, ok := evaluateAutoDisposition(ev, pol, false, now); !ok || got != want {
+				t.Fatalf("live-banned scan: got %+v (%t), want %+v", got, ok, want)
 			}
 		})
 	}
@@ -559,8 +602,8 @@ func TestAutoDispositionEngineAndTriageSettingsAPI(t *testing.T) {
 		byMsg[ev.Message] = ev
 	}
 	for msg, wantRes := range map[string]string{
-		"410 blocked":     "false_positive",
-		"stub fallback":   "false_positive",
+		"410 blocked":     "blocked_scan",
+		"stub fallback":   "blocked_scan",
 		"clean p2 deploy": "normal_deploy",
 		"manual ban":      "blocked_ip",
 		"live banned ssh": "blocked_ip",
