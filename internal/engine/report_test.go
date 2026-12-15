@@ -184,15 +184,29 @@ func TestHeartbeatConcurrentReset(t *testing.T) {
 }
 
 func TestInitialHubSyncReapsBeforeHeartbeat(t *testing.T) {
+	const expired, pending, protected, active = "192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"
 	cfg := config.Defaults()
 	cfg.StateDir = t.TempDir()
 	cfg.Firewall.DryRun = false
 	cfg.Firewall.Backend = "iptables"
+	cfg.Firewall.AllowIPs = []string{protected}
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 	t.Setenv("VPSGUARD_TEST_UNBAN_LOG", filepath.Join(cfg.StateDir, "unban.log"))
+	firewalldLog := filepath.Join(cfg.StateDir, "firewalld.log")
+	t.Setenv("VPSGUARD_TEST_FIREWALLD_LOG", firewalldLog)
 	for name, script := range map[string]string{
-		"ss": "#!/bin/sh\nexit 0\n",
+		"ss":          "#!/bin/sh\nexit 0\n",
+		"systemctl":   "#!/bin/sh\nexit 0\n",
+		"systemd-run": "#!/bin/sh\nexit 0\n",
+		// 模拟外部清空 firewalld 后，现有 zone 中没有 VPSGuard 规则。
+		"firewall-cmd": `#!/bin/sh
+printf '%s\n' "$*" >> "$VPSGUARD_TEST_FIREWALLD_LOG"
+case "$*" in
+	--get-active-zones|--get-zones) printf '%s\n' public ;;
+	*--query-rich-rule*) printf '%s\n' no; exit 1 ;;
+esac
+`,
 		"iptables": `#!/bin/sh
 case "$3" in
 	-S) printf '%s\n' '-N VPSGUARD' ;;
@@ -207,15 +221,16 @@ esac
 		}
 	}
 
-	const expired, pending = "192.0.2.1", "192.0.2.2"
 	now := time.Now()
 	registry := struct {
 		Active  map[string]model.Ban        `json:"active"`
 		Pending map[string]firewall.Receipt `json:"pending"`
 	}{
 		Active: map[string]model.Ban{
-			expired: {IP: expired, Backend: "iptables", ExpiresAt: now.Add(-time.Minute)},
-			pending: {IP: pending, Backend: "iptables", ExpiresAt: now.Add(time.Hour)},
+			expired:   {IP: expired, Backend: "iptables", ExpiresAt: now.Add(-time.Minute)},
+			pending:   {IP: pending, Backend: "iptables", ExpiresAt: now.Add(time.Hour)},
+			protected: {IP: protected, Backend: "iptables", ExpiresAt: now.Add(time.Hour)},
+			active:    {IP: active, Backend: "firewalld", ExpiresAt: now.Add(time.Hour)},
 		},
 		Pending: map[string]firewall.Receipt{
 			pending: {ID: strings.Repeat("a", 32), Deadline: now.Add(time.Hour), Boot: "fixture-previous-boot"},
@@ -242,20 +257,23 @@ esac
 	go func() { done <- SyncInitialHubAllowlist(ctx, cfg, false) }()
 	select {
 	case hb := <-started:
-		if len(hb.Bans) != 0 || hb.DryRun == nil || !*hb.DryRun {
+		if len(hb.Bans) != 1 || hb.Bans[0].IP != active || hb.Bans[0].Backend != "firewalld" || hb.DryRun == nil || !*hb.DryRun {
 			t.Errorf("startup heartbeat reported pre-reap bans or live mode: %+v", hb)
 		}
 		var saved struct {
 			Active  map[string]model.Ban        `json:"active"`
 			Pending map[string]firewall.Receipt `json:"pending"`
 		}
-		if err := store.Read(filepath.Join(cfg.StateDir, "bans.json"), &saved); err != nil || len(saved.Active) != 0 || len(saved.Pending) != 0 {
+		if err := store.Read(filepath.Join(cfg.StateDir, "bans.json"), &saved); err != nil || len(saved.Active) != 1 || saved.Active[active].Backend != "firewalld" || len(saved.Pending) != 0 {
 			t.Errorf("bans were not reaped before the blocked heartbeat: %+v, %v", saved, err)
 		}
-		for _, ip := range []string{expired, pending} {
+		for _, ip := range []string{expired, pending, protected} {
 			if _, err := os.Stat(os.Getenv("VPSGUARD_TEST_UNBAN_LOG") + "." + ip); err != nil {
 				t.Errorf("local firewall removal for %s did not precede heartbeat: %v", ip, err)
 			}
+		}
+		if data, err := os.ReadFile(firewalldLog); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("suspended reap touched the cleared firewalld rules: %q, %v", data, err)
 		}
 	case err := <-done:
 		t.Fatalf("startup ended before heartbeat: %v", err)

@@ -775,7 +775,10 @@ func TestNodeRecordsSearchMatchesAllowlistWarningCopy(t *testing.T) {
 	event := NodeRecordEvent{OverviewEvent: OverviewEvent{Event: model.Event{
 		Rule: "HUB_ALLOWLIST_INVALID", Message: "Hub allowlist missing or invalid: live bans suspended until a verified sync",
 	}}}
-	for _, query := range []string{"白名单同步异常", "已暂停新增实际封禁", "hub allowlist invalid", "has paused new live bans"} {
+	for _, query := range []string{
+		"白名单同步异常", "探针缺少可用的中控白名单", "已暂停新增实际封禁", "同步日志", "同步成功后会恢复",
+		"hub allowlist invalid", "the probe has no usable hub allowlist", "has paused new live bans", "the sync logs", "live bans resume after a verified sync",
+	} {
 		if !eventMatchesQuery(event, query, nil) {
 			t.Errorf("allowlist warning is missing from search results for %q", query)
 		}

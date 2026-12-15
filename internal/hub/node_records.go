@@ -324,10 +324,11 @@ func eventMatchesQuery(ev NodeRecordEvent, q string, ipGeo map[string]IPGeo) boo
 		check(ev.UpdatedBy) || check(ev.Resolution) || check(string(ev.Status)) || check(ev.ID) {
 		return true
 	}
-	// The browser switches to server search for truncated node records.
+	// Match the full titles and descriptions in ui/app.js when node records are truncated.
 	if ev.Rule == "HUB_ALLOWLIST_INVALID" &&
-		(check("白名单同步异常") || check("已暂停新增实际封禁") ||
-			check("Hub allowlist invalid") || check("has paused new live bans")) {
+		(check("白名单同步异常") || check("Hub allowlist invalid") ||
+			check("探针缺少可用的中控白名单，已暂停新增实际封禁。请检查探针与中控的连接和同步日志。同步成功后会恢复。") ||
+			check("The probe has no usable Hub allowlist and has paused new live bans. Check the connection to the Hub and the sync logs. Live bans resume after a verified sync.")) {
 		return true
 	}
 	if ev.Evidence != nil {
