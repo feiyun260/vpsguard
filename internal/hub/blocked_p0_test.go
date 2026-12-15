@@ -524,19 +524,11 @@ func TestFeishuScanSwarmPresentation(t *testing.T) {
 	}
 }
 
-type p0TestTransport struct{ http.Handler }
-
-func (tr p0TestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	w := httptest.NewRecorder()
-	tr.ServeHTTP(w, r)
-	return w.Result(), nil
-}
-
-func useP0TestTransport(t *testing.T, handler http.Handler) {
+func p0TestServer(t *testing.T, handler http.Handler) string {
 	t.Helper()
-	previous := http.DefaultTransport
-	http.DefaultTransport = p0TestTransport{handler}
-	t.Cleanup(func() { http.DefaultTransport = previous })
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server.URL
 }
 
 func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
@@ -564,7 +556,7 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 			var reports [][]legacyEvent
 			var webhook []legacyEvent
 			var eventRequests int
-			useP0TestTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serverURL := p0TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/heartbeat":
 					var hb model.Heartbeat
@@ -607,8 +599,8 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 			}))
 			cfg := config.Defaults()
 			cfg.StateDir, cfg.NodeID = t.TempDir(), "example-node"
-			cfg.Hub.URL = "https://hub.example.invalid"
-			cfg.Notifications = []config.Channel{{Type: "webhook", URL: "https://notify.example.invalid/webhook"}}
+			cfg.Hub.URL = serverURL
+			cfg.Notifications = []config.Channel{{Type: "webhook", URL: serverURL + "/webhook"}}
 			now := time.Now().UTC()
 			events := []model.Event{
 				{At: now, Rule: "SQLI", Severity: model.P0, TargetIP: "192.0.2.20", Evidence: &model.EventEvidence{
@@ -654,7 +646,7 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 	t.Run("capable-hub-400-does-not-downgrade", func(t *testing.T) {
 		var eventRequests int
 		var secondBatch []model.Event
-		useP0TestTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serverURL := p0TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/v1/heartbeat":
 				w.Header().Set(model.BanFuseEvidenceHeader, "1")
@@ -680,7 +672,7 @@ func TestProbeReportsToLegacyStrictJSON(t *testing.T) {
 		}))
 		cfg := config.Defaults()
 		cfg.StateDir, cfg.NodeID = t.TempDir(), "example-node"
-		cfg.Hub.URL = "https://hub.example.invalid"
+		cfg.Hub.URL = serverURL
 		now := time.Now().UTC()
 		events := make([]model.Event, 129)
 		events[0] = model.Event{At: now, Rule: "BAN_FUSE", Severity: model.P0, Evidence: &model.EventEvidence{BanFuseUntil: now.Add(time.Hour)}}
@@ -714,11 +706,11 @@ func TestProbeFuseCooldownKeepsSameSourceP0(t *testing.T) {
 					on := true
 					cfg.Hub.AutoSuppressBlockedBannedP0 = &on
 				})
-				useP0TestTransport(t, h.Handler())
+				serverURL := p0TestServer(t, h.Handler())
 
 				cfg := config.Defaults()
 				cfg.StateDir, cfg.NodeID = t.TempDir(), "example-node"
-				cfg.Hub.URL, cfg.Hub.WriteToken = "https://192.0.2.1", h.cfg.Hub.WriteToken
+				cfg.Hub.URL, cfg.Hub.WriteToken = serverURL, h.cfg.Hub.WriteToken
 				cfg.Firewall.Backend, cfg.Firewall.DryRun, cfg.Firewall.Limit = "iptables", false, 1
 				// 后端只应查询旧链。任何防火墙变更都由桩拒绝。
 				bin := filepath.Join(cfg.StateDir, "iptables")

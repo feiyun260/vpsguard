@@ -20,6 +20,18 @@ import (
 	"vpsguard/internal/notify"
 )
 
+const heartbeatTimeout = 12 * time.Second
+
+// 跨轮复用，初始化后不再修改。事件与命令回执继续使用原连接池。
+var heartbeatClient = newHeartbeatClient(heartbeatTimeout)
+
+func newHeartbeatClient(timeout time.Duration) *http.Client {
+	client := notify.Client()
+	client.Timeout = timeout
+	client.Transport = http.DefaultTransport.(*http.Transport).Clone()
+	return client
+}
+
 func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Time) error {
 	channel := make(chan error, 1)
 	go func() {
@@ -46,7 +58,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		} else {
 			seqErr = lerr
 		}
-		hbResp, fuseEvidence, err := postHeartbeat(ctx, client, cfg.Hub, model.Heartbeat{
+		hbResp, fuseEvidence, err := postHeartbeat(ctx, heartbeatClient, cfg.Hub, model.Heartbeat{
 			NodeID:           cfg.NodeID,
 			Alias:            cfg.NodeAlias(),
 			Group:            strings.TrimSpace(cfg.Group),
@@ -124,22 +136,39 @@ func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb 
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
+		client.CloseIdleConnections()
 		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat transport failed")
 	}
-	defer response.Body.Close()
+	resetPool := false
+	defer func() {
+		response.Body.Close()
+		if resetPool {
+			client.CloseIdleConnections()
+		}
+	}()
 	fuseEvidence := response.Header.Get(model.BanFuseEvidenceHeader) == "1"
 	if response.StatusCode == http.StatusNoContent {
 		return model.HeartbeatResponse{}, fuseEvidence, nil
 	}
 	if response.StatusCode != http.StatusOK {
+		if response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout {
+			resetPool = true
+		}
 		return model.HeartbeatResponse{}, false, fmt.Errorf("hub /api/v1/heartbeat returned HTTP %d", response.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 256<<10))
+	const maxBody = 256 << 10
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
+	if len(body) > maxBody {
+		resetPool = true
+		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat response exceeds 256 KiB")
+	}
 	if err != nil {
+		resetPool = true
 		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat response read failed")
 	}
 	var resp model.HeartbeatResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
+		resetPool = true
 		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat returned invalid JSON")
 	}
 	return resp, fuseEvidence, nil
