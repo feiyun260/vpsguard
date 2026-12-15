@@ -138,6 +138,8 @@ func feishuEventMessage(ev model.Event) string {
 			feishuBanOutcome(ev) + "请留意同一来源是否还有未被拒绝的请求。"
 	case "BAN_FUSE":
 		return "封禁速率或生效中的封禁条数达到上限，系统已触发保护，暂停新增自动和手动封禁。请立即检查是否出现集中扫描或规则误封。"
+	case "HUB_ALLOWLIST_INVALID":
+		return "探针缺少可用的中控白名单，已暂停新增实际封禁。请检查探针与中控的连接和同步日志。同步成功后会恢复。"
 	case "EVENT_LIMIT":
 		return "本轮发现的事件超过记录上限，部分事件未纳入报告。请立即检查探针日志和流量。"
 	case "WEB_SCAN_LIMIT":

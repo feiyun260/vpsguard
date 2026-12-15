@@ -688,6 +688,8 @@ func feishuRuleLabel(rule string) string {
 		return "目录扫描"
 	case "BAN_FUSE":
 		return "封禁熔断触发"
+	case "HUB_ALLOWLIST_INVALID":
+		return "白名单同步异常"
 	case "EVENT_LIMIT":
 		return "单轮事件超限"
 	case "WEB_SCAN_LIMIT":

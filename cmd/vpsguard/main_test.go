@@ -5,12 +5,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/engine"
+	"vpsguard/internal/model"
 )
 
 func TestAppendCLIAuditSanitizesAndRestrictsPermissions(t *testing.T) {
@@ -80,5 +87,136 @@ func TestRollbackCLIAndSimulationLatch(t *testing.T) {
 	// closed rather than silently succeed.
 	if err := call("rollback-batch", "--state-dir", dir, strings.Repeat("a", 32)); err == nil {
 		t.Fatal("non-conforming state directory silently accepted")
+	}
+}
+
+func TestAgentInitialHubAllowlist(t *testing.T) {
+	// 在支持实封的平台用本地假命令通过环境预检，避免触碰宿主防火墙。
+	bin := t.TempDir()
+	for _, name := range []string{"ss", "systemd-run", "systemctl", "iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	canRunLive := runtime.GOOS == "linux" && os.Geteuid() == 0
+	for _, tc := range []struct {
+		name                          string
+		entries                       []string
+		status                        int
+		corrupt, unreachable, preview bool
+	}{
+		{name: "empty"},
+		{name: "nonempty", entries: []string{"192.0.2.1"}},
+		{name: "corrupt cache", corrupt: true, entries: []string{"192.0.2.1"}},
+		{name: "HTTP 500", status: 500},
+		{name: "unauthorized", status: 401},
+		{name: "missing sync", status: 204},
+		{name: "invalid entries", entries: []string{"invalid"}},
+		{name: "unreachable", unreachable: true},
+		{name: "forced dry-run", preview: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.StateDir = t.TempDir()
+			cfg.Firewall.DryRun = false
+			cfg.Firewall.Backend = "iptables"
+			cache := filepath.Join(cfg.StateDir, "hub_allowlist.json")
+			if tc.corrupt {
+				if err := os.WriteFile(cache, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(cfg.StateDir, "hub_allowlist_seq.json"), []byte(`{"next_seq":42}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var heartbeats atomic.Int32
+			version := config.AllowlistVersion(tc.entries)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/heartbeat" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				var hb model.Heartbeat
+				if err := json.NewDecoder(r.Body).Decode(&hb); err != nil || !hb.SupportsCommands {
+					t.Errorf("unexpected heartbeat: %+v, %v", hb, err)
+				}
+				n := heartbeats.Add(1)
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if n == 1 {
+					if hb.AllowlistVersion != "resync" {
+						t.Errorf("first heartbeat version = %q", hb.AllowlistVersion)
+					}
+					if tc.preview {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					if err := json.NewEncoder(w).Encode(model.HeartbeatResponse{SyncAllowlist: true, AllowlistVersion: version, Allowlist: tc.entries}); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				if tc.name != "invalid entries" && hb.AllowlistVersion != version {
+					t.Errorf("round heartbeat version = %q, want %q", hb.AllowlistVersion, version)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			cfg.Hub.URL = srv.URL
+			if tc.unreachable {
+				srv.Close()
+			}
+
+			var output, logs bytes.Buffer
+			err := agent(t.Context(), cfg, true, tc.preview, &output, &logs)
+			var report engine.Report
+			if decodeErr := json.Unmarshal(output.Bytes(), &report); decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			wantFailure := tc.status != 0 || tc.unreachable || tc.name == "invalid entries" || tc.preview
+			var alerts int
+			for _, event := range report.Events {
+				if event.Rule == "HUB_ALLOWLIST_INVALID" {
+					alerts++
+					if event.Severity != model.P0 {
+						t.Fatalf("allowlist alert priority = %s", event.Severity)
+					}
+				}
+			}
+			if wantFailure {
+				if err == nil || alerts != 1 || !report.DryRun {
+					t.Fatalf("expected fail-closed first round: %+v, %v", report, err)
+				}
+				if _, statErr := os.Stat(cache); !os.IsNotExist(statErr) {
+					t.Fatalf("failed sync created a cache: %v", statErr)
+				}
+				if tc.preview && heartbeats.Load() != 1 {
+					t.Fatalf("forced dry-run sent %d heartbeats", heartbeats.Load())
+				}
+				return
+			}
+			if alerts != 0 || heartbeats.Load() != 2 || (canRunLive && (report.DryRun || err != nil)) {
+				t.Fatalf("expected startup sync before first round: %+v, heartbeats=%d, %v", report, heartbeats.Load(), err)
+			}
+			data, err := os.ReadFile(cache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved struct {
+				Version string
+				Entries []string
+				SyncSeq uint64 `json:"sync_seq"`
+			}
+			wantSeq := uint64(2)
+			if tc.corrupt {
+				wantSeq = 44
+			}
+			if err := json.Unmarshal(data, &saved); err != nil || saved.Version != version || saved.Entries == nil || !slices.Equal(saved.Entries, tc.entries) || saved.SyncSeq != wantSeq {
+				t.Fatalf("unexpected cache: %+v, %v", saved, err)
+			}
+		})
 	}
 }

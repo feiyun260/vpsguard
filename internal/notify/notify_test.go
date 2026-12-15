@@ -509,6 +509,7 @@ func TestFeishuCardSecurityOrderingAndLargeAppReply(t *testing.T) {
 		{"SSH_UNKNOWN_KEY", "SSH 未知公钥登录"},
 		{"SSH_PASSWORD_LOGIN", "SSH 密码登录"},
 		{"BAN_FUSE", "封禁熔断触发"},
+		{"HUB_ALLOWLIST_INVALID", "白名单同步异常"},
 		{"EVENT_LIMIT", "单轮事件超限"},
 		{"MANUAL_BAN", "手动封禁"},
 	} {
@@ -621,6 +622,7 @@ func TestFeishuCardLocalizedSecurityMessages(t *testing.T) {
 		{"SQLI", "SQL injection signature in HTTP request", "返回了 200，无法确认请求已被拦截", model.P0, 200},
 		{"RCE", "Code execution signature in HTTP request", "请立即核查", model.P0, 500},
 		{"BAN_FUSE", "Automatic and manual bans paused after reaching a rate or active-record limit", "暂停新增自动和手动封禁。请立即检查是否出现集中扫描或规则误封", model.P0, 0},
+		{"HUB_ALLOWLIST_INVALID", "Hub allowlist missing or invalid: live bans suspended until a verified sync", "已暂停新增实际封禁", model.P0, 0},
 		{model.ScanSwarm, "Blocked and live-banned scan wave: fixture", "尚未确认全部拦截并封禁", model.P0, 0},
 		{"WEBSHELL_DROP", `Recently changed executable script contains a dangerous function: "fixtures/check.php"`, "发现可能是木马的脚本", model.P0, 0},
 		{"SSH_UNKNOWN_KEY", "SSH accepted a public key without a matching allowlisted fingerprint", "SSH 已接受未列入白名单的公钥", model.P0, 0},

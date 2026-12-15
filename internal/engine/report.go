@@ -40,50 +40,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 	var hubErr error
 	if cfg.Hub.URL != "" {
 		client := notify.Client()
-		dry := report.DryRun
-		cached, cacheErr := readHubAllowlist(cfg)
-		allowVer := cached.Version
-		// An invalid cache must force replacement even when the hub has an empty list.
-		if cacheErr != nil || cached.Entries == nil {
-			allowVer = "resync"
-		}
-		// Allocate a strictly-increasing request sequence under the agent lock so
-		// concurrent or restarted heartbeats never reuse a number. The sequence is
-		// agent-local only: no new field is ever sent to the Hub.
-		var reqSeq uint64
-		var seqErr error
-		if lock, lerr := agentLock(cfg); lerr == nil {
-			reqSeq, seqErr = allocateSyncSeq(cfg.StateDir)
-			seqErr = errors.Join(seqErr, lock.Close())
-		} else {
-			seqErr = lerr
-		}
-		hbResp, fuseEvidence, err := postHeartbeat(ctx, heartbeatClient, cfg.Hub, model.Heartbeat{
-			NodeID:           cfg.NodeID,
-			Alias:            cfg.NodeAlias(),
-			Group:            strings.TrimSpace(cfg.Group),
-			Bans:             report.Bans,
-			DryRun:           &dry,
-			SupportsCommands: true,
-			AllowlistVersion: allowVer,
-		})
-		hubErr = errors.Join(hubErr, err)
-		var syncErr error = seqErr
-		if err == nil && seqErr == nil {
-			if lock, lerr := agentLock(cfg); lerr == nil {
-				if hbResp.SyncAllowlist {
-					syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, reqSeq), lock.Close())
-				} else {
-					// A 204 confirms the cache is up-to-date; advance the applied
-					// generation so a late stale SyncAllowlist=true response with a
-					// lower sequence is discarded. Only advance if the on-disk version
-					// still matches the one this heartbeat carried.
-					syncErr = errors.Join(advanceAppliedSeq(cfg.StateDir, allowVer, reqSeq), lock.Close())
-				}
-			} else {
-				syncErr = lerr
-			}
-		}
+		hbResp, fuseEvidence, syncErr := heartbeatAndSyncAllowlist(ctx, cfg, report.Bans, report.DryRun)
 		hubErr = errors.Join(hubErr, syncErr)
 		// 普通检测与只读巡检同轮累加时仍遵守 Hub 每批上限。
 		events := make([]model.Event, 0, len(report.Events))
@@ -121,6 +78,76 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 		}
 	}
 	return errors.Join(hubErr, <-channel)
+}
+
+// SyncInitialHubAllowlist attempts recovery before the first round in live mode.
+func SyncInitialHubAllowlist(ctx context.Context, cfg config.Config, forceDry bool) error {
+	if ctx.Err() != nil || cfg.Hub.URL == "" || forceDry || cfg.Firewall.DryRun || cfg.Firewall.Backend == "noop" {
+		return nil
+	}
+	if _, err := readHubAllowlist(cfg); err == nil {
+		return nil
+	}
+
+	// Preserve the current ban inventory on the Hub. Status releases the agent
+	// lock before the heartbeat, and the first round rechecks the cache under lock.
+	status, err := Status(cfg)
+	if err != nil {
+		return err
+	}
+	// With no verified cache, advertise suspended mode until the first round.
+	// Commands received here remain pending for normal delivery.
+	if _, _, err := heartbeatAndSyncAllowlist(ctx, cfg, status.Bans, true); err != nil {
+		return err
+	}
+	_, err = readHubAllowlist(cfg)
+	return err
+}
+
+func heartbeatAndSyncAllowlist(ctx context.Context, cfg config.Config, bans []model.Ban, dry bool) (model.HeartbeatResponse, bool, error) {
+	cached, cacheErr := readHubAllowlist(cfg)
+	allowVer := cached.Version
+	// An invalid cache must force replacement even when the hub has an empty list.
+	if cacheErr != nil || cached.Entries == nil {
+		allowVer = "resync"
+	}
+	// Allocate a strictly-increasing request sequence under the agent lock so
+	// concurrent or restarted heartbeats never reuse a number. The sequence is
+	// agent-local only: no new field is ever sent to the Hub.
+	var reqSeq uint64
+	var seqErr error
+	if lock, lerr := agentLock(cfg); lerr == nil {
+		reqSeq, seqErr = allocateSyncSeq(cfg.StateDir)
+		seqErr = errors.Join(seqErr, lock.Close())
+	} else {
+		seqErr = lerr
+	}
+	hbResp, fuseEvidence, err := postHeartbeat(ctx, heartbeatClient, cfg.Hub, model.Heartbeat{
+		NodeID:           cfg.NodeID,
+		Alias:            cfg.NodeAlias(),
+		Group:            strings.TrimSpace(cfg.Group),
+		Bans:             bans,
+		DryRun:           &dry,
+		SupportsCommands: true,
+		AllowlistVersion: allowVer,
+	})
+	var syncErr error = seqErr
+	if err == nil && seqErr == nil {
+		if lock, lerr := agentLock(cfg); lerr == nil {
+			if hbResp.SyncAllowlist {
+				syncErr = errors.Join(applyHubAllowlistSync(cfg.StateDir, hbResp.AllowlistVersion, hbResp.Allowlist, reqSeq), lock.Close())
+			} else {
+				// A 204 confirms the cache is up-to-date; advance the applied
+				// generation so a late stale SyncAllowlist=true response with a
+				// lower sequence is discarded. Only advance if the on-disk version
+				// still matches the one this heartbeat carried.
+				syncErr = errors.Join(advanceAppliedSeq(cfg.StateDir, allowVer, reqSeq), lock.Close())
+			}
+		} else {
+			syncErr = lerr
+		}
+	}
+	return hbResp, fuseEvidence, errors.Join(err, syncErr)
 }
 
 func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb model.Heartbeat) (model.HeartbeatResponse, bool, error) {

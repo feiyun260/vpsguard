@@ -248,6 +248,17 @@ func TestUIServingAndCSP(t *testing.T) {
 			if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), tc.mime) || !strings.Contains(w.Body.String(), tc.content) {
 				t.Fatalf("unexpected asset response: %d %v", w.Code, w.Header())
 			}
+			if tc.path == "/app.js" {
+				for _, copy := range []string{
+					`HUB_ALLOWLIST_INVALID:["白名单同步异常","Hub allowlist invalid"]`,
+					"已暂停新增实际封禁",
+					"has paused new live bans",
+				} {
+					if !strings.Contains(w.Body.String(), copy) {
+						t.Errorf("missing allowlist alert copy: %q", copy)
+					}
+				}
+			}
 			if w.Header().Get("Content-Security-Policy") != csp || w.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("unexpected asset security headers: %v", w.Header())
 			}

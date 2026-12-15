@@ -265,13 +265,20 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 
 func agent(ctx context.Context, cfg config.Config, once, dry bool, out, stderr io.Writer) error {
 	logger := log.New(stderr, "", log.LstdFlags)
+	syncErr := engine.SyncInitialHubAllowlist(ctx, cfg, dry)
+	if syncErr != nil {
+		syncErr = fmt.Errorf("initial Hub allowlist sync: %w", syncErr)
+		if !once {
+			logger.Print(syncErr)
+		}
+	}
 	for ctx.Err() == nil {
 		report, err := engine.Round(ctx, cfg, dry, time.Now())
 		if once || len(report.Events) != 0 {
 			err = errors.Join(err, json.NewEncoder(out).Encode(report))
 		}
 		if once {
-			return err
+			return errors.Join(syncErr, err)
 		}
 		if err != nil && ctx.Err() == nil {
 			logger.Print(err)
