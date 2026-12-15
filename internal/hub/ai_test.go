@@ -429,17 +429,21 @@ func TestAIAutoDismissRequiresBlockedEvidenceForSensitiveProbes(t *testing.T) {
 
 func TestAIAutoDismissResolution(t *testing.T) {
 	scan := model.Event{Rule: "SCAN_404", Severity: model.P1}
+	scan404 := model.Event{Rule: "SCAN_404", Severity: model.P1, Evidence: &model.EventEvidence{Status: 404}}
+	scan403 := model.Event{Rule: "SCAN_404", Severity: model.P1, Evidence: &model.EventEvidence{Status: 403}}
 	script := model.Event{Rule: "WEBSHELL_DROP", Severity: model.P2}
 	passedScan := model.Event{Rule: "SCAN_404", Severity: model.P1, Evidence: &model.EventEvidence{Status: 200}}
 	for _, tc := range []struct {
 		name, verdict, suggestion, status, want string
 		ev                                      model.Event
 	}{
-		{"routine missing", "routine_noise", "", "resolved", "blocked_scan", scan},
-		{"routine invalid", "routine_noise", "invalid", "ignored", "blocked_scan", scan},
+		{"legacy scan missing", "routine_noise", "", "resolved", "verified_safe", scan},
+		{"routine invalid with HTTP 404", "routine_noise", "invalid", "ignored", "blocked_scan", scan404},
 		{"false positive missing", "likely_false_positive", "", "ignored", "false_positive", scan},
 		{"false positive invalid", "likely_false_positive", "invalid", "resolved", "false_positive", scan},
-		{"explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "blocked_scan", scan},
+		{"legacy scan explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "verified_safe", scan},
+		{"legacy scan false positive", "likely_false_positive", "blocked_scan", "ignored", "false_positive", scan},
+		{"explicit blocked scan with HTTP 403", "routine_noise", "blocked_scan", "resolved", "blocked_scan", scan403},
 		{"explicit other", "routine_noise", "other", "resolved", "other", scan},
 		{"script missing", "routine_noise", "", "resolved", "verified_safe", script},
 		{"script explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "verified_safe", script},
@@ -516,7 +520,7 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	evRaw, _ := json.Marshal(model.EventBatch{
 		NodeID: "node-1",
 		Events: []model.Event{
-			{At: now.Add(-3 * time.Minute), Rule: "SCAN_404", Severity: model.P1, TargetIP: "198.51.100.1", Message: "Repeated HTTP 404"},
+			{At: now.Add(-3 * time.Minute), Rule: "SCAN_404", Severity: model.P1, TargetIP: "198.51.100.1", Message: "Repeated HTTP 404", Evidence: &model.EventEvidence{Status: 404}},
 			{At: now.Add(-2 * time.Minute), Rule: "SENSITIVE_PROBE", Severity: model.P1, TargetIP: "198.51.100.2", Message: "Sensitive path probe"},
 			{At: now.Add(-1 * time.Minute), Rule: "SQLI", Severity: model.P0, TargetIP: "198.51.100.3", Message: "SQL injection signature"},
 		},

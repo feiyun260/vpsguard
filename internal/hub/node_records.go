@@ -504,7 +504,7 @@ func (h *Hub) buildNodeRecords(ctx context.Context, nodeID, severity, status, qu
 			continue
 		}
 		if tr, ok := h.aiTriages[allEvents[i].ID]; ok {
-			copyTr := tr
+			copyTr := normalizeAITriageForEvent(allEvents[i].Event, tr)
 			copyTr.Steps = slices.Clone(tr.Steps)
 			allEvents[i].AI = &copyTr
 		}

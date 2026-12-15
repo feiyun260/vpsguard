@@ -154,6 +154,9 @@ func TestNodeRecordsEndpointAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
+	h.aiMu.Lock()
+	h.aiTriages[archivedEv.ID] = AITriage{Verdict: "routine_noise", SuggestedRes: "blocked_scan", SuggestedAct: "resolved"}
+	h.aiMu.Unlock()
 
 	// Admin cookie session for alert resolution & remote action commands.
 	loginBody, _ := json.Marshal(testLoginPayload{Username: "admin", Credential: adminPass})
@@ -335,6 +338,9 @@ func TestNodeRecordsEndpointAndIsolation(t *testing.T) {
 			sawArchived = true
 			if !ev.Archived {
 				t.Fatalf("archived event missing Archived=true")
+			}
+			if ev.AI == nil || ev.AI.SuggestedRes != "verified_safe" || ev.AI.SuggestedAct != "investigating" {
+				t.Fatalf("archived event has an inconsistent AI suggestion: %+v", ev.AI)
 			}
 		}
 	}

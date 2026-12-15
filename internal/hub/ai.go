@@ -1039,20 +1039,34 @@ func (h *Hub) analyzeAlert(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"triage": triage})
 }
 
+func hasAIBlockedScanEvidence(ev model.Event) bool {
+	if ev.Severity == model.P0 || ev.Evidence == nil {
+		return false
+	}
+	switch ev.Rule {
+	case "SCAN_404":
+		return hasBlockedHTTPEvidence(ev)
+	case "SENSITIVE_PROBE":
+		return hasBlockedHTTPEvidence(ev) || hasUniformFallbackEvidence(ev)
+	default:
+		return false
+	}
+}
+
 func normalizeAITriageForEvent(ev model.Event, tr AITriage) AITriage {
 	if ev.Severity == model.P0 {
 		tr.SuggestedAct = string(AlertInvestigating)
 	}
 
-	scanNoise := isAutoArchivedScanNoise(ev)
+	blockedScan := hasAIBlockedScanEvidence(ev)
 	res := tr.SuggestedRes
-	if res != "" && validAlertResolution(res) && (res != "blocked_scan" || scanNoise) {
+	if res != "" && validAlertResolution(res) && (res != "blocked_scan" || blockedScan) {
 		return tr
 	}
 	switch tr.Verdict {
 	case "routine_noise":
 		tr.SuggestedRes = "verified_safe"
-		if scanNoise {
+		if blockedScan {
 			tr.SuggestedRes = "blocked_scan"
 		}
 	case "likely_false_positive":
