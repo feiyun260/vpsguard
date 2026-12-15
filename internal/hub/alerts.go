@@ -329,7 +329,7 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 		}
 		if hasLiveBannedEvidence(ev) {
 			match.resolution = "blocked_ip"
-			match.note += " (source IP live-banned)"
+			match.note += " (source IP live-banned at event time)"
 		}
 		return match, true
 	}

@@ -236,6 +236,11 @@ func (h *Hub) loadAI() error {
 				clean[id] = tr
 			}
 		}
+		for _, ev := range h.state.Events {
+			if tr, ok := clean[ev.ID]; ok {
+				clean[ev.ID] = normalizeAITriageForEvent(ev, tr)
+			}
+		}
 		h.aiTriages = clean
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1034,6 +1039,30 @@ func (h *Hub) analyzeAlert(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"triage": triage})
 }
 
+func normalizeAITriageForEvent(ev model.Event, tr AITriage) AITriage {
+	if ev.Severity == model.P0 {
+		tr.SuggestedAct = string(AlertInvestigating)
+	}
+
+	scanNoise := isAutoArchivedScanNoise(ev)
+	res := tr.SuggestedRes
+	if res != "" && validAlertResolution(res) && (res != "blocked_scan" || scanNoise) {
+		return tr
+	}
+	switch tr.Verdict {
+	case "routine_noise":
+		tr.SuggestedRes = "verified_safe"
+		if scanNoise {
+			tr.SuggestedRes = "blocked_scan"
+		}
+	case "likely_false_positive":
+		tr.SuggestedRes = "false_positive"
+	default:
+		tr.SuggestedRes = "other"
+	}
+	return tr
+}
+
 func canAutoDismissLowRisk(ev model.Event, tr AITriage) (AlertStatus, string, bool) {
 	// Hard safety guardrail: NEVER auto-dismiss P0 alerts regardless of model output.
 	if ev.Severity != model.P1 && ev.Severity != model.P2 {
@@ -1062,15 +1091,7 @@ func canAutoDismissLowRisk(ev model.Event, tr AITriage) (AlertStatus, string, bo
 	default:
 		return "", "", false
 	}
-	res := tr.SuggestedRes
-	if !validAlertResolution(res) || res == "" {
-		if tr.Verdict == "routine_noise" {
-			res = "blocked_scan"
-		} else {
-			res = "false_positive"
-		}
-	}
-	return status, res, true
+	return status, normalizeAITriageForEvent(ev, tr).SuggestedRes, true
 }
 
 func (h *Hub) applyAIAutoDismiss(ev model.Event, tr *AITriage, actor string, activeIDs map[string]bool) bool {
@@ -1109,6 +1130,7 @@ func (h *Hub) applyAIAutoDismiss(ev model.Event, tr *AITriage, actor string, act
 	h.alertStates = next
 	h.alertMu.Unlock()
 
+	tr.SuggestedRes = resCode
 	tr.AutoHandled = true
 	tr.AutoAction = string(targetStatus)
 	h.appendAudit("normal", "ALERT_AI_AUTO_HANDLED", actor, "hub", "success",
@@ -1401,7 +1423,7 @@ func (h *Hub) runAlertTriage(ctx context.Context, ev model.Event, nodeAlias, pro
 	if !force {
 		if existing, ok := h.aiTriages[ev.ID]; ok {
 			h.aiMu.Unlock()
-			return existing, nil
+			return normalizeAITriageForEvent(ev, existing), nil
 		}
 	}
 	if h.aiInFlight[ev.ID] {
@@ -1449,6 +1471,8 @@ func (h *Hub) runAlertTriage(ctx context.Context, ev model.Event, nodeAlias, pro
 	if err != nil {
 		return AITriage{}, err
 	}
+
+	triage = normalizeAITriageForEvent(ev, triage)
 
 	// Persist triage result and prune stale entries against active events.
 	h.mu.Lock()

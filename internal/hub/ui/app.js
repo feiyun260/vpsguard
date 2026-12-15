@@ -762,6 +762,8 @@ function renderResolveDialogAI(){
     pill(t(confidenceKey[tr.confidence]??"confMed"),"neutral"),
     mono(`${tr.provider_name||""}${tr.model?` · ${tr.model}`:""}`)
   );
+  const resolution=resolutionLabel(tr.suggested_res);
+  if(resolution)head.append(pill(resolution,"info"));
   const nodes=[head,element("div",tr.summary)];
   if(tr.steps?.length){
     const ul=element("ul",undefined,"ai-steps");
@@ -1153,6 +1155,8 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
         const sugTone=e.ai.suggested_act==="investigating"?"warn":"info";
         aiHead.append(pill(t(sugKey),sugTone));
       }
+      const aiResolution=resolutionLabel(e.ai.suggested_res);
+      if(aiResolution)aiHead.append(pill(aiResolution,"info"));
       aiHead.append(element("span",e.ai.model||e.ai.provider_name||"AI","muted mono"));
       aiCard.append(aiHead,element("div",e.ai.summary,"ai-inline-summary"));
       if(e.ai.steps?.length){
@@ -1171,12 +1175,11 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
         bAccept.addEventListener("click",()=>{
           if(isP0){
             openResolveDialog([e],actStatus);
-            if(e.ai.suggested_res)resolveModalState.resolution=e.ai.suggested_res;
+            resolveModalState.resolution=e.ai.suggested_res;
             $("rd-note").value=(e.ai.summary||"").slice(0,250);
             syncResolveDialogPills();
           }else{
-            const resCode=e.ai.suggested_res||(actStatus==="ignored"?"false_positive":"verified_safe");
-            submitAlertStatus({event_ids:[e.id],status:actStatus,resolution:resCode,note:`[AI] ${(e.ai.summary||"").slice(0,220)}`},bAccept,"alerts-message");
+            submitAlertStatus({event_ids:[e.id],status:actStatus,resolution:e.ai.suggested_res,note:`[AI] ${(e.ai.summary||"").slice(0,220)}`},bAccept,"alerts-message");
           }
         });
         actRow.append(bAccept);
@@ -3049,7 +3052,7 @@ $("rd-ai-apply").addEventListener("click",()=>{
   const tr=single?.ai;
   if(!tr)return;
   if(["resolved","ignored","investigating"].includes(tr.suggested_act))resolveModalState.targetStatus=tr.suggested_act;
-  if(tr.suggested_res)resolveModalState.resolution=tr.suggested_res;
+  resolveModalState.resolution=tr.suggested_res;
   $("rd-note").value=tr.summary.slice(0,250);
   syncResolveDialogPills();
   $("rd-error").hidden=false;

@@ -257,11 +257,44 @@ func TestScanNoiseDispositionWithLiveBan(t *testing.T) {
 			ev.Ban = &model.Ban{IP: ev.TargetIP, Rule: ev.Rule, Backend: "firewalld", ExpiresAt: now.Add(time.Hour)}
 			ev.Evidence.Action = "banned"
 			want.resolution = "blocked_ip"
-			want.note += " (source IP live-banned)"
+			want.note += " (source IP live-banned at event time)"
 			if got, ok := evaluateAutoDisposition(ev, pol, false, now); !ok || got != want {
 				t.Fatalf("live-banned scan: got %+v (%t), want %+v", got, ok, want)
 			}
 		})
+	}
+}
+
+func TestScanArchiveSweepUsesBanAtEventTime(t *testing.T) {
+	h, cookie, _ := makeAdminHub(t, nil)
+	putPolicy := func(payload string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/triage", strings.NewReader(payload))
+		req.AddCookie(cookie)
+		req.Header.Set("X-VPSGuard-Action", "1")
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("PUT triage: %d %s", w.Code, w.Body)
+		}
+	}
+	putPolicy(`{"auto_archive_scan_noise":false}`)
+
+	now := time.Now().UTC()
+	ev := model.Event{
+		At: now.Add(-2 * time.Hour), Rule: "SENSITIVE_PROBE", Severity: model.P1, TargetIP: "198.51.100.10",
+		Evidence: &model.EventEvidence{Status: 403, Action: "banned"},
+	}
+	ev.Ban = &model.Ban{IP: ev.TargetIP, Rule: ev.Rule, Backend: "firewalld", CreatedAt: ev.At, ExpiresAt: now.Add(-time.Hour)}
+	postP0Events(t, h, "node-1", ev)
+	if got := h.snapshot(now).Events[0]; got.Status != AlertOpen {
+		t.Fatalf("scan archived before policy was enabled: %+v", got)
+	}
+
+	putPolicy(`{"auto_archive_scan_noise":true}`)
+	if got := h.snapshot(now).Events[0]; got.Status != AlertResolved || got.Resolution != "blocked_ip" ||
+		!strings.HasSuffix(got.Note, "(source IP live-banned at event time)") {
+		t.Fatalf("sweep did not use the ban at event time: %+v", got)
 	}
 }
 

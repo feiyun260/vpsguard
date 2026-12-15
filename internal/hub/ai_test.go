@@ -428,16 +428,23 @@ func TestAIAutoDismissRequiresBlockedEvidenceForSensitiveProbes(t *testing.T) {
 }
 
 func TestAIAutoDismissResolution(t *testing.T) {
-	ev := model.Event{Rule: "SCAN_404", Severity: model.P1}
+	scan := model.Event{Rule: "SCAN_404", Severity: model.P1}
+	script := model.Event{Rule: "WEBSHELL_DROP", Severity: model.P2}
+	passedScan := model.Event{Rule: "SCAN_404", Severity: model.P1, Evidence: &model.EventEvidence{Status: 200}}
 	for _, tc := range []struct {
 		name, verdict, suggestion, status, want string
+		ev                                      model.Event
 	}{
-		{"routine missing", "routine_noise", "", "resolved", "blocked_scan"},
-		{"routine invalid", "routine_noise", "invalid", "ignored", "blocked_scan"},
-		{"false positive missing", "likely_false_positive", "", "ignored", "false_positive"},
-		{"false positive invalid", "likely_false_positive", "invalid", "resolved", "false_positive"},
-		{"explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "blocked_scan"},
-		{"explicit other", "routine_noise", "other", "resolved", "other"},
+		{"routine missing", "routine_noise", "", "resolved", "blocked_scan", scan},
+		{"routine invalid", "routine_noise", "invalid", "ignored", "blocked_scan", scan},
+		{"false positive missing", "likely_false_positive", "", "ignored", "false_positive", scan},
+		{"false positive invalid", "likely_false_positive", "invalid", "resolved", "false_positive", scan},
+		{"explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "blocked_scan", scan},
+		{"explicit other", "routine_noise", "other", "resolved", "other", scan},
+		{"script missing", "routine_noise", "", "resolved", "verified_safe", script},
+		{"script explicit blocked scan", "routine_noise", "blocked_scan", "resolved", "verified_safe", script},
+		{"script false positive", "likely_false_positive", "blocked_scan", "ignored", "false_positive", script},
+		{"scan without block", "routine_noise", "blocked_scan", "resolved", "verified_safe", passedScan},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := fmt.Sprintf(`{"verdict":%q,"confidence":"high","summary":"Review","suggested_resolution":%q,"suggested_status":%q}`, tc.verdict, tc.suggestion, tc.status)
@@ -445,7 +452,10 @@ func TestAIAutoDismissResolution(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if status, res, ok := canAutoDismissLowRisk(ev, triage); !ok || status != AlertStatus(tc.status) || res != tc.want {
+			if got := normalizeAITriageForEvent(tc.ev, triage).SuggestedRes; got != tc.want {
+				t.Fatalf("normalized suggestion = %q, want %q", got, tc.want)
+			}
+			if status, res, ok := canAutoDismissLowRisk(tc.ev, triage); !ok || status != AlertStatus(tc.status) || res != tc.want {
 				t.Fatalf("auto-dismiss = %q/%q (%t), want %s/%s", status, res, ok, tc.status, tc.want)
 			}
 		})
@@ -582,9 +592,22 @@ func TestAIAutoResolveLowRiskAndBatchGuardrails(t *testing.T) {
 	if byRule["SENSITIVE_PROBE"].Status != AlertOpen || byRule["SENSITIVE_PROBE"].AI == nil || byRule["SENSITIVE_PROBE"].AI.AutoHandled {
 		t.Fatalf("expected P1 SENSITIVE_PROBE kept open for human, got %+v", byRule["SENSITIVE_PROBE"])
 	}
-	if byRule["SQLI"].Status != AlertOpen || byRule["SQLI"].AI == nil || byRule["SQLI"].AI.AutoHandled {
+	if byRule["SQLI"].Status != AlertOpen || byRule["SQLI"].AI == nil || byRule["SQLI"].AI.AutoHandled || byRule["SQLI"].AI.SuggestedAct != "investigating" {
 		t.Fatalf("SECURITY VIOLATION: P0 SQLI must NEVER be auto-dismissed, got %+v", byRule["SQLI"])
 	}
+
+	scan := byRule["SCAN_404"]
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/alerts/"+scan.ID+"/analyze", strings.NewReader(`{}`))
+	req.Header.Set("X-VPSGuard-Action", "1")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	var result struct{ Triage AITriage }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+		result.Triage.SuggestedRes != scan.Resolution || scan.AI.SuggestedRes != scan.Resolution {
+		t.Fatalf("suggestion differs from saved disposition %q: overview=%q analyze=%d %s", scan.Resolution, scan.AI.SuggestedRes, w.Code, w.Body)
+	}
+
 }
 
 func TestAIUpstreamHTMLErrorIsSummarized(t *testing.T) {
