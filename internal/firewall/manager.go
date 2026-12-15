@@ -425,8 +425,13 @@ func (m *Manager) Reap(ctx context.Context, now time.Time) error {
 		}
 		return reconcileErr
 	}
-	m.preflight(ctx)
-	result := errors.Join(reconcileErr, m.suspended)
+	result := reconcileErr
+	// Report a suspension discovered by this reap. A caller that already
+	// suspended the manager owns that reason and still needs removal errors.
+	if !m.Suspended() {
+		m.preflight(ctx)
+		result = errors.Join(result, m.suspended)
+	}
 	if m.suspended == nil {
 		result = errors.Join(result, m.sweepLegacySSH(ctx))
 	}

@@ -324,6 +324,12 @@ func eventMatchesQuery(ev NodeRecordEvent, q string, ipGeo map[string]IPGeo) boo
 		check(ev.UpdatedBy) || check(ev.Resolution) || check(string(ev.Status)) || check(ev.ID) {
 		return true
 	}
+	// The browser switches to server search for truncated node records.
+	if ev.Rule == "HUB_ALLOWLIST_INVALID" &&
+		(check("白名单同步异常") || check("已暂停新增实际封禁") ||
+			check("Hub allowlist invalid") || check("has paused new live bans")) {
+		return true
+	}
 	if ev.Evidence != nil {
 		if check(ev.Evidence.Path) || check(ev.Evidence.Method) || check(ev.Evidence.FileOwner) || check(ev.Evidence.GitCommit) {
 			return true

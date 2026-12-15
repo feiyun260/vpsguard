@@ -770,3 +770,18 @@ func (f *failAfterReader) Read(p []byte) (int, error) {
 	}
 	return 0, f.err
 }
+
+func TestNodeRecordsSearchMatchesAllowlistWarningCopy(t *testing.T) {
+	event := NodeRecordEvent{OverviewEvent: OverviewEvent{Event: model.Event{
+		Rule: "HUB_ALLOWLIST_INVALID", Message: "Hub allowlist missing or invalid: live bans suspended until a verified sync",
+	}}}
+	for _, query := range []string{"白名单同步异常", "已暂停新增实际封禁", "hub allowlist invalid", "has paused new live bans"} {
+		if !eventMatchesQuery(event, query, nil) {
+			t.Errorf("allowlist warning is missing from search results for %q", query)
+		}
+	}
+	event.Rule = "NODE_OFFLINE"
+	if eventMatchesQuery(event, "白名单同步异常", nil) {
+		t.Error("allowlist search matched an unrelated rule")
+	}
+}

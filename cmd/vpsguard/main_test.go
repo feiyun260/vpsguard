@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"vpsguard/internal/config"
 	"vpsguard/internal/engine"
@@ -110,6 +113,7 @@ func TestAgentInitialHubAllowlist(t *testing.T) {
 		{name: "nonempty", entries: []string{"192.0.2.1"}},
 		{name: "corrupt cache", corrupt: true, entries: []string{"192.0.2.1"}},
 		{name: "HTTP 500", status: 500},
+		{name: "corrupt cache and HTTP 500", corrupt: true, status: 500},
 		{name: "unauthorized", status: 401},
 		{name: "missing sync", status: 204},
 		{name: "invalid entries", entries: []string{"invalid"}},
@@ -190,13 +194,20 @@ func TestAgentInitialHubAllowlist(t *testing.T) {
 				if err == nil || alerts != 1 || !report.DryRun {
 					t.Fatalf("expected fail-closed first round: %+v, %v", report, err)
 				}
-				if _, statErr := os.Stat(cache); !os.IsNotExist(statErr) {
+				if tc.corrupt {
+					if data, readErr := os.ReadFile(cache); readErr != nil || string(data) != "{" {
+						t.Fatalf("failed sync replaced the damaged cache: %q, %v", data, readErr)
+					}
+				} else if _, statErr := os.Stat(cache); !os.IsNotExist(statErr) {
 					t.Fatalf("failed sync created a cache: %v", statErr)
 				}
 				if tc.preview && heartbeats.Load() != 1 {
 					t.Fatalf("forced dry-run sent %d heartbeats", heartbeats.Load())
 				}
 				return
+			}
+			if err != nil && strings.Contains(err.Error(), "initial Hub allowlist sync") {
+				t.Fatalf("successful startup sync returned an error: %v", err)
 			}
 			if alerts != 0 || heartbeats.Load() != 2 || (canRunLive && (report.DryRun || err != nil)) {
 				t.Fatalf("expected startup sync before first round: %+v, heartbeats=%d, %v", report, heartbeats.Load(), err)
@@ -218,5 +229,24 @@ func TestAgentInitialHubAllowlist(t *testing.T) {
 				t.Fatalf("unexpected cache: %+v, %v", saved, err)
 			}
 		})
+	}
+}
+
+func TestAgentOnceCanceledDuringInitialHubSync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer hub.Close()
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Firewall.DryRun = false
+	cfg.Hub.URL = hub.URL
+	var out bytes.Buffer
+	if err := agent(ctx, cfg, true, false, &out, io.Discard); !errors.Is(err, context.Canceled) || out.Len() != 0 {
+		t.Fatalf("canceled startup returned result: %v, %s", err, &out)
 	}
 }

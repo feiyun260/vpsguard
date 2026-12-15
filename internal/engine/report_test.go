@@ -2,10 +2,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"sync/atomic"
@@ -13,7 +17,9 @@ import (
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/firewall"
 	"vpsguard/internal/model"
+	"vpsguard/internal/store"
 )
 
 func TestHeartbeatTimeout(t *testing.T) {
@@ -174,5 +180,123 @@ func TestHeartbeatConcurrentReset(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("在途心跳被中断: %v", err)
+	}
+}
+
+func TestInitialHubSyncReapsBeforeHeartbeat(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.Firewall.DryRun = false
+	cfg.Firewall.Backend = "iptables"
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("VPSGUARD_TEST_UNBAN_LOG", filepath.Join(cfg.StateDir, "unban.log"))
+	for name, script := range map[string]string{
+		"ss": "#!/bin/sh\nexit 0\n",
+		"iptables": `#!/bin/sh
+case "$3" in
+	-S) printf '%s\n' '-N VPSGUARD' ;;
+	-C) test ! -f "$VPSGUARD_TEST_UNBAN_LOG.$6" ;;
+	-D) : > "$VPSGUARD_TEST_UNBAN_LOG.$6" ;;
+	*) exit 2 ;;
+esac
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const expired, pending = "192.0.2.1", "192.0.2.2"
+	now := time.Now()
+	registry := struct {
+		Active  map[string]model.Ban        `json:"active"`
+		Pending map[string]firewall.Receipt `json:"pending"`
+	}{
+		Active: map[string]model.Ban{
+			expired: {IP: expired, Backend: "iptables", ExpiresAt: now.Add(-time.Minute)},
+			pending: {IP: pending, Backend: "iptables", ExpiresAt: now.Add(time.Hour)},
+		},
+		Pending: map[string]firewall.Receipt{
+			pending: {ID: strings.Repeat("a", 32), Deadline: now.Add(time.Hour), Boot: "fixture-previous-boot"},
+		},
+	}
+	if err := store.Write(filepath.Join(cfg.StateDir, "bans.json"), registry); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan model.Heartbeat, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var hb model.Heartbeat
+		if err := json.NewDecoder(r.Body).Decode(&hb); err != nil {
+			t.Error(err)
+		}
+		started <- hb
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	cfg.Hub.URL = srv.URL
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- SyncInitialHubAllowlist(ctx, cfg, false) }()
+	select {
+	case hb := <-started:
+		if len(hb.Bans) != 0 || hb.DryRun == nil || !*hb.DryRun {
+			t.Errorf("startup heartbeat reported pre-reap bans or live mode: %+v", hb)
+		}
+		var saved struct {
+			Active  map[string]model.Ban        `json:"active"`
+			Pending map[string]firewall.Receipt `json:"pending"`
+		}
+		if err := store.Read(filepath.Join(cfg.StateDir, "bans.json"), &saved); err != nil || len(saved.Active) != 0 || len(saved.Pending) != 0 {
+			t.Errorf("bans were not reaped before the blocked heartbeat: %+v, %v", saved, err)
+		}
+		for _, ip := range []string{expired, pending} {
+			if _, err := os.Stat(os.Getenv("VPSGUARD_TEST_UNBAN_LOG") + "." + ip); err != nil {
+				t.Errorf("local firewall removal for %s did not precede heartbeat: %v", ip, err)
+			}
+		}
+	case err := <-done:
+		t.Fatalf("startup ended before heartbeat: %v", err)
+	case <-ctx.Done():
+		t.Fatal("startup did not reach heartbeat")
+	}
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("interrupted heartbeat reported success")
+	}
+}
+
+func TestInitialHubSyncSkipsUnneededHeartbeats(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	for _, scenario := range []string{"noop", "no hub URL", "valid cache"} {
+		t.Run(scenario, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.StateDir = t.TempDir()
+			cfg.Firewall.DryRun = false
+			cfg.Hub.URL = srv.URL
+			switch scenario {
+			case "noop":
+				cfg.Firewall.Backend = "noop"
+			case "no hub URL":
+				cfg.Hub.URL = ""
+			case "valid cache":
+				if err := saveHubAllowlist(cfg.StateDir, config.AllowlistVersion(nil), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := SyncInitialHubAllowlist(t.Context(), cfg, false); err != nil || requests.Load() != 0 {
+				t.Fatalf("unexpected sync, requests=%d, error=%v", requests.Load(), err)
+			}
+			if _, err := os.Stat(filepath.Join(cfg.StateDir, "hub_allowlist_seq.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("startup allocated a heartbeat sequence: %v", err)
+			}
+		})
 	}
 }

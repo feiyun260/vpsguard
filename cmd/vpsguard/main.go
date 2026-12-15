@@ -290,5 +290,8 @@ func agent(ctx context.Context, cfg config.Config, once, dry bool, out, stderr i
 		case <-timer.C:
 		}
 	}
+	if once {
+		return errors.Join(syncErr, ctx.Err())
+	}
 	return nil
 }

@@ -889,7 +889,8 @@ function renderPreviewFeed(pendingEvents, totalHandled, byID, emptyKey){
       if(geo?.summary)meta.append(element("span",geo.summary,"ip-geo-inline"));
     }
     card.append(head,meta);
-    if(eventMessage(e))card.append(element("div",eventMessage(e),"alert-item-msg"));
+    const msg=eventMessage(e);
+    if(msg)card.append(element("div",msg,"alert-item-msg"));
     if(writable&&e.id){
       const ops=element("div",undefined,"alert-item-actions");
       if(e.severity==="P0"){
@@ -1428,7 +1429,7 @@ function renderOverview(){
       if(select.value&&select.value!==e.node_id)return false;
       if(keyword){
         const geo=formatIPGeo(e.target_ip);
-        const hay=[e.rule,...(rules.get(e.rule)??[]),e.node_id,byID.get(e.node_id)?.alias,byID.get(e.node_id)?.group,e.target_ip,geo?.loc,geo?.isp,geo?.asn,geo?.country_code,e.message,e.note,resolutionLabel(e.resolution)].join(" ").toLocaleLowerCase(lang);
+        const hay=[e.rule,...(rules.get(e.rule)??[]),e.node_id,byID.get(e.node_id)?.alias,byID.get(e.node_id)?.group,e.target_ip,geo?.loc,geo?.isp,geo?.asn,geo?.country_code,e.message,eventMessage(e),e.note,resolutionLabel(e.resolution)].join(" ").toLocaleLowerCase(lang);
         if(!hay.includes(keyword))return false;
       }
       return true;
@@ -2649,7 +2650,7 @@ function renderNodeQueryAlertCards(container, nodeObj, eventsList, cmdsList, kw)
       const geo=formatIPGeo(e.target_ip);
       const hay=[
         e.id,e.rule,...(rules.get(e.rule)??[]),e.target_ip,geo?.loc,geo?.isp,geo?.asn,
-        e.message,e.note,e.updated_by,e.resolution,e.status,resolutionLabel(e.resolution),
+        e.message,eventMessage(e),e.note,e.updated_by,e.resolution,e.status,resolutionLabel(e.resolution),
         e.evidence?.method,e.evidence?.path,e.evidence?.file_owner,e.evidence?.git_commit,e.ai?.summary
       ].filter(Boolean).join(" ").toLocaleLowerCase(lang);
       if(!hay.includes(kw))return false;
@@ -2691,7 +2692,8 @@ function renderNodeQueryAlertCards(container, nodeObj, eventsList, cmdsList, kw)
     if(e.id)meta.append(element("span",e.id,"mono"));
     if(meta.childNodes.length)card.append(meta);
 
-    if(eventMessage(e))card.append(element("div",eventMessage(e),"nq-card-msg"));
+    const msg=eventMessage(e);
+    if(msg)card.append(element("div",msg,"nq-card-msg"));
 
     const evRow=buildEvidenceRow(e);
     if(evRow)card.append(evRow);
@@ -2835,7 +2837,7 @@ function renderNodeQueryHandledCards(container, nodeObj, dispList, cmdsList, ban
       const at=e.updated_at||e.at;
       if(filterKw){
         const geo=formatIPGeo(e.target_ip);
-        const hay=[e.id,e.rule,...(rules.get(e.rule)??[]),e.target_ip,geo?.summary,e.note,e.updated_by,e.resolution,resolutionLabel(e.resolution),e.message,e.evidence?.path,e.evidence?.method,e.evidence?.git_commit].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+        const hay=[e.id,e.rule,...(rules.get(e.rule)??[]),e.target_ip,geo?.summary,e.note,e.updated_by,e.resolution,resolutionLabel(e.resolution),e.message,eventMessage(e),e.evidence?.path,e.evidence?.method,e.evidence?.git_commit].filter(Boolean).join(" ").toLocaleLowerCase(lang);
         if(!hay.includes(filterKw))continue;
       }
       entries.push({kind:"disposition",at,data:e});
@@ -2909,7 +2911,8 @@ function renderNodeQueryHandledCards(container, nodeObj, dispList, cmdsList, ban
       }
       if(e.updated_by)meta.append(element("span",`${t("actor")}: ${e.updated_by}`));
       if(meta.childNodes.length)card.append(meta);
-      if(e.note||eventMessage(e))card.append(element("div",e.note||eventMessage(e),"nq-card-msg"));
+      const msg=e.note||eventMessage(e);
+      if(msg)card.append(element("div",msg,"nq-card-msg"));
     }else if(item.kind==="command"){
       const c=item.data;
       const cmdTone={pending:"info",applied:"ok",dry_run:"warn",failed:"danger",expired:"neutral"}[c.status]??"neutral";

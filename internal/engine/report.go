@@ -85,23 +85,34 @@ func SyncInitialHubAllowlist(ctx context.Context, cfg config.Config, forceDry bo
 	if ctx.Err() != nil || cfg.Hub.URL == "" || forceDry || cfg.Firewall.DryRun || cfg.Firewall.Backend == "noop" {
 		return nil
 	}
-	if _, err := readHubAllowlist(cfg); err == nil {
-		return nil
-	}
-
-	// Preserve the current ban inventory on the Hub. Status releases the agent
-	// lock before the heartbeat, and the first round rechecks the cache under lock.
-	status, err := Status(cfg)
+	lock, err := agentLock(cfg)
 	if err != nil {
 		return err
 	}
-	// With no verified cache, advertise suspended mode until the first round.
-	// Commands received here remain pending for normal delivery.
-	if _, _, err := heartbeatAndSyncAllowlist(ctx, cfg, status.Bans, true); err != nil {
-		return err
+	_, allowErr := readHubAllowlist(cfg)
+	if allowErr == nil {
+		return lock.Close()
+	}
+	manager, err := firewall.Open(cfg.StateDir, effectiveFirewallConfig(cfg, nil), forceDry, selfHosts(cfg))
+	if err != nil {
+		return errors.Join(err, lock.Close())
+	}
+	// Finish local safety removals before waiting on the Hub. Suspension
+	// prevents both new bans and reconciliation of missing rules.
+	manager.Suspend(allowErr)
+	reapErr := manager.Reap(ctx, time.Now())
+	bans := manager.Active()
+	if err := lock.Close(); err != nil {
+		return errors.Join(reapErr, err)
+	}
+
+	// Advertise suspended mode until the first round. Commands received
+	// here remain pending for normal delivery.
+	if _, _, err := heartbeatAndSyncAllowlist(ctx, cfg, bans, true); err != nil {
+		return errors.Join(reapErr, err)
 	}
 	_, err = readHubAllowlist(cfg)
-	return err
+	return errors.Join(reapErr, err)
 }
 
 func heartbeatAndSyncAllowlist(ctx context.Context, cfg config.Config, bans []model.Ban, dry bool) (model.HeartbeatResponse, bool, error) {
