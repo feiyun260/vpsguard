@@ -239,6 +239,7 @@ func TestUIServingAndCSP(t *testing.T) {
 	const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	for _, tc := range []struct{ path, mime, content string }{
 		{"/", "text/html", `id="password-form"`},
+		{"/", "text/html", `id="toggle-scan-noise" class="group-pill" aria-pressed="true"`},
 		{"/app.js", "javascript", "/api/v1/session"},
 		{"/style.css", "text/css", "prefers-color-scheme: dark"},
 	} {
@@ -253,9 +254,11 @@ func TestUIServingAndCSP(t *testing.T) {
 					`HUB_ALLOWLIST_INVALID:["白名单同步异常","Hub allowlist invalid"]`,
 					"已暂停新增实际封禁",
 					"has paused new live bans",
+					"Hide blocked scan noise",
+					"{0} routine blocked scans hidden",
 				} {
 					if !strings.Contains(w.Body.String(), copy) {
-						t.Errorf("missing allowlist alert copy: %q", copy)
+						t.Errorf("missing embedded UI copy: %q", copy)
 					}
 				}
 			}

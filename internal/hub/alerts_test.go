@@ -785,3 +785,34 @@ func TestAutoDispositionEngineAndTriageSettingsAPI(t *testing.T) {
 		t.Fatalf("security_events.jsonl missing P0 forensic records: %v", err)
 	}
 }
+
+func TestScan503RequiresLiveBan(t *testing.T) {
+	now := time.Now()
+	for _, rule := range []string{"SENSITIVE_PROBE", "SCAN_404"} {
+		for _, tc := range []struct {
+			name, action string
+			status       int
+			severity     model.Severity
+			dryRun, want bool
+		}{
+			{"real ban", "banned", 503, model.P1, false, true},
+			{"alert only", "alert_only", 503, model.P1, false, false},
+			{"dry run", "banned", 503, model.P1, true, false},
+			{"passed", "banned", 200, model.P1, false, false},
+			{"server error", "banned", 500, model.P1, false, false},
+			{"P0", "banned", 503, model.P0, false, false},
+		} {
+			t.Run(rule+"/"+tc.name, func(t *testing.T) {
+				ev := model.Event{
+					At: now, Rule: rule, Severity: tc.severity, TargetIP: "198.51.100.10",
+					Evidence: &model.EventEvidence{Status: tc.status, Action: tc.action},
+					Ban:      &model.Ban{IP: "198.51.100.10", Rule: rule, Backend: "iptables", ExpiresAt: now.Add(time.Hour), DryRun: tc.dryRun},
+				}
+				got, ok := evaluateAutoDisposition(ev, TriagePolicy{AutoArchiveScanNoise: true}, false, now)
+				if ok != tc.want || ok && (got.resolution != "blocked_ip" || !got.suppressNotify || !strings.Contains(got.note, "503")) {
+					t.Fatalf("unexpected scan disposition: %+v (%t)", got, ok)
+				}
+			})
+		}
+	}
+}

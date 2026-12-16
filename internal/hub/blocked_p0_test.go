@@ -35,7 +35,8 @@ func postP0Events(t *testing.T, h *Hub, node string, events ...model.Event) {
 
 func postP0Heartbeat(t *testing.T, h *Hub, node string, bans ...model.Ban) {
 	t.Helper()
-	postP0Report(t, h, "/api/v1/heartbeat", model.Heartbeat{NodeID: node, Bans: bans})
+	dryRun := false
+	postP0Report(t, h, "/api/v1/heartbeat", model.Heartbeat{NodeID: node, Bans: bans, DryRun: &dryRun})
 }
 
 func postP0Report(t *testing.T, h *Hub, path string, payload any) {
@@ -143,6 +144,105 @@ func TestBlockedP0Suppression(t *testing.T) {
 	}
 }
 
+func TestBlockedP0Followup(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		status       int
+		mutate       func(*model.Event, *model.Ban, *model.Heartbeat)
+		want         bool
+	}{
+		{name: "snapshot remote ban", source: "snapshot", status: 403, want: true},
+		{name: "snapshot permanent manual ban", source: "snapshot", status: 444, want: true, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) {
+			ban.Rule, ban.Permanent, ban.ExpiresAt = "MANUAL_BAN", true, time.Time{}
+		}},
+		{name: "preceding live ban", source: "prior", status: 403, want: true},
+		{name: "later ban", source: "later", status: 403},
+		{name: "newer snapshot omits prior ban", source: "stale", status: 403},
+		{name: "different node", source: "snapshot", status: 403, mutate: func(_ *model.Event, _ *model.Ban, hb *model.Heartbeat) { hb.NodeID = "node-b" }},
+		{name: "unknown dry run", source: "snapshot", status: 403, mutate: func(_ *model.Event, _ *model.Ban, hb *model.Heartbeat) { hb.DryRun = nil }},
+		{name: "dry run node", source: "prior", status: 403, mutate: func(_ *model.Event, _ *model.Ban, hb *model.Heartbeat) { *hb.DryRun = true }},
+		{name: "dry run ban", source: "prior", status: 403, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) { ban.DryRun = true }},
+		{name: "noop ban", source: "snapshot", status: 403, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) { ban.Backend = "noop" }},
+		{name: "expired ban", source: "snapshot", status: 403, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) {
+			ban.CreatedAt, ban.ExpiresAt = ban.CreatedAt.Add(-time.Hour), ban.CreatedAt.Add(-time.Minute)
+		}},
+		{name: "different IP", source: "snapshot", status: 403, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) { ban.IP = "203.0.113.21" }},
+		{name: "missing IP", source: "snapshot", status: 403, mutate: func(ev *model.Event, _ *model.Ban, _ *model.Heartbeat) { ev.TargetIP = "" }},
+		{name: "passed", source: "snapshot", status: 200},
+		{name: "missing status", source: "snapshot"},
+		{name: "server error", source: "snapshot", status: 500},
+		{name: "unconfirmed 404", source: "snapshot", status: 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			on, dryRun := true, false
+			h := newSwarmHub(t, func(cfg *config.Config) { cfg.Hub.AutoSuppressBlockedBannedP0 = &on })
+			hb := model.Heartbeat{NodeID: "node-a", DryRun: &dryRun}
+			now := time.Now().UTC()
+			followup := blockedP0Event(now, "198.51.100.10", tc.status)
+			followup.Rule, followup.Evidence.Action, followup.Ban = "RCE", "alert_only", nil
+			followup.Message = "followup"
+			first := blockedP0Event(now, followup.TargetIP, 403)
+			ban := *first.Ban
+			if tc.source == "snapshot" {
+				ban.Rule = "REMOTE_BAN"
+			}
+			if tc.mutate != nil {
+				tc.mutate(&followup, &ban, &hb)
+			}
+			if tc.source == "snapshot" {
+				hb.Bans = []model.Ban{ban}
+			}
+			postP0Report(t, h, "/api/v1/heartbeat", hb)
+
+			events := []model.Event{followup}
+			if tc.source == "prior" || tc.source == "later" || tc.source == "stale" {
+				// Agent-side ban follows the last snapshot and precedes the follow-up in event time.
+				first.At = time.Now().UTC()
+				if tc.source != "stale" {
+					ban.CreatedAt = first.At
+				}
+				first.Ban = &ban
+				events[0].At = first.At.Add(time.Nanosecond)
+				if tc.source != "later" {
+					events = append([]model.Event{first}, events...)
+				} else {
+					events = append(events, first)
+				}
+			}
+			postP0Events(t, h, "node-a", events...)
+			for _, q := range []chan []model.Event{h.notifyCh, h.feishuNotifyCh} {
+				queued := false
+				for _, ev := range takeP0Batch(q) {
+					queued = queued || ev.Message == "followup"
+				}
+				if queued == tc.want {
+					t.Fatalf("follow-up notification queued = %t", queued)
+				}
+			}
+			for _, ev := range h.snapshot(time.Now()).Events {
+				if ev.Message != "followup" {
+					continue
+				}
+				if tc.want && (ev.Status != AlertResolved || ev.Resolution != "blocked_ip" || !strings.Contains(ev.Note, "active firewall")) ||
+					!tc.want && ev.Status != AlertOpen {
+					t.Fatalf("unexpected follow-up disposition: %+v", ev)
+				}
+				if tc.want {
+					var waves map[string]blockedP0Wave
+					if err := store.Read(filepath.Join(h.cfg.StateDir, blockedP0WaveFile), &waves); err != nil {
+						t.Fatal(err)
+					}
+					if got := waves["node-a"].Sources[followup.TargetIP]; got.Rule != followup.Rule || got.Status != tc.status {
+						t.Fatalf("follow-up missing from blocked wave: %+v", got)
+					}
+				}
+				return
+			}
+			t.Fatal("missing follow-up event")
+		})
+	}
+}
+
 func TestAppendLineCheckedReportsSyncFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fixture.jsonl")
 	previous := []byte("{}\n")
@@ -222,15 +322,13 @@ func TestBlockedP0RejectedRecheckDoesNotWriteSuccessAudit(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	// Force a wait on the audit or state lock through the expiry boundary.
-	if h.logMu.TryLock() {
-		h.mu.Unlock()
-		<-time.After(time.Until(ev.Ban.ExpiresAt))
-		h.logMu.Unlock()
-	} else {
-		<-time.After(time.Until(ev.Ban.ExpiresAt))
-		h.mu.Unlock()
+	// Hold the state lock until the actual wall-clock boundary, even if a
+	// timer wakes before the expiry timestamp at the platform's clock resolution.
+	for time.Now().Before(ev.Ban.ExpiresAt) {
+		time.Sleep(time.Until(ev.Ban.ExpiresAt))
 	}
+	h.mu.Unlock()
+
 	if <-done {
 		t.Fatal("expired ban must not archive or suppress the event")
 	}

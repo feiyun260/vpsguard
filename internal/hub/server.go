@@ -497,12 +497,14 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	if allowBlockedBannedP0 {
 		// Quiet candidates have their own node-level digest. Keep them out of the
 		// legacy per-path digest so a wave on one path does not alert twice.
-		pathScans = slices.DeleteFunc(slices.Clone(filtered), func(ev model.Event) bool {
-			if known && (node.DryRun == nil || !*node.DryRun) && isFuseBlockedP0(ev, fuse, now) {
-				return true
+		pathScans = make([]model.Event, 0, len(filtered))
+		for i, ev := range filtered {
+			if isBlockedP0Candidate(ev) && h.blockedP0NoteLocked(ev, filtered[:i], now) != "" ||
+				known && (node.DryRun == nil || !*node.DryRun) && isFuseBlockedP0(ev, fuse, now) {
+				continue
 			}
-			return h.hasCurrentBlockedBannedP0Locked(ev, now)
-		})
+			pathScans = append(pathScans, ev)
+		}
 	}
 	old := h.state.Events
 	oldSwarm := h.state.Swarm

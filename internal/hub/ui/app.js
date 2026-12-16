@@ -72,6 +72,8 @@ const copy = {
   selectedNodes: ["已选 {0} 台", "{0} selected"], moveToGroup: ["归入分组", "Move to group"], applyGroup: ["应用归组", "Assign"], cancelSelect: ["取消选择", "Clear"],
   selectAllNodes: ["全选当前节点", "Select all visible nodes"], selectNode: ["选择节点 {0}", "Select node {0}"], assignNodeGroup: ["设置节点 {0} 的分组", "Set group for node {0}"],
   scopeLabel: ["分组：{0}", "Group: {0}"],
+  hideScanNoise: ["隐藏已拦常规噪音", "Hide blocked scan noise"],
+  hiddenScanNoise: ["已隐藏 {0} 条常规扫洞", "{0} routine blocked scans hidden"],
   sevBreakdown: ["分级处置概览", "Severity breakdown"], alertStatusFilter: ["处置状态筛选", "Alert status filter"],
   sevP0Title: ["高危入侵", "Critical intrusion"], sevP1Title: ["扫描爆破", "Scan & brute force"], sevP2Title: ["常规变更", "Routine change"],
   pendingUnit: ["待处理", "pending"],
@@ -405,6 +407,7 @@ let session, overview, audit, retention, notificationsData, aiData, updated, ref
 let activeTab="nodes", retentionDirty=false, triageDirty=false, triageData=null, writing=false, signingOut=false, loginBusy=false, lockUntil=0, editingChannelId=null, editingAIProviderId=null;
 let aiSelectedPreset="deepseek", aiFormOpen=false, aiSelectedLang="zh-CN", aiEndpointExpanded=false, aiFetchedModels=[], aiModelsStatus=null, aiBatchProgressText="";
 let selectedGroup="__all__", groupMgrOpen=false, renamingGroupId=null;
+let hideScanNoise=true;
 let alertStatusFilter="pending"; // "pending" | "investigating" | "resolved" | "ignored" | "all"
 let resolveModalState=null, banModalState=null; // { nodeId, nodeLabel, ip, ttl, reason }
 let nodeQuerySelectedId="", nodeQueryFetchedId="", nodeQueryData=null, nodeQueryLoading=false, nodeQueryRequest=null;
@@ -1054,7 +1057,7 @@ function renderAlertBatchBar(visibleEvents){
   $("ab-reopen").hidden=!hasClosed;
 }
 
-function renderAlertsTable(visibleEvents, byID, emptyKey){
+function renderAlertsTable(visibleEvents, byID, emptyText){
   const root=$("alerts-table");
   const writable=canWriteAdmin();
   const scroll=element("div",undefined,"table-scroll");
@@ -1087,7 +1090,7 @@ function renderAlertsTable(visibleEvents, byID, emptyKey){
     const cell=body.insertRow().insertCell();
     cell.colSpan=cols.length+(writable?1:0);
     cell.className="empty";
-    cell.textContent=t(emptyKey);
+    cell.textContent=emptyText;
   }
   for(const e of visibleEvents){
     const st=alertStatusOf(e);
@@ -1435,8 +1438,16 @@ function renderOverview(){
       return true;
     });
     renderAlertsStatusBar(scoped.events, filtered, scoped.nodes);
-    renderAlertBatchBar(filtered);
-    renderAlertsTable(filtered, byID, empty(scoped.events.length?(alertStatusFilter==="pending"&&!severity&&!select.value&&!keyword?"noPendingAlerts":"noMatches"):"noAlerts"));
+    const visible=hideScanNoise?filtered.filter(e=>!(
+      e.status==="resolved"&&e.severity!=="P0"&&(e.resolution==="blocked_ip"||e.resolution==="blocked_scan")
+    )):filtered;
+    const hiddenCount=filtered.length-visible.length;
+    $("toggle-scan-noise").setAttribute("aria-pressed",String(hideScanNoise));
+    const hiddenStatus=$("hidden-scan-noise");
+    hiddenStatus.textContent=hideScanNoise?t("hiddenScanNoise",number(hiddenCount)):"";
+    renderAlertBatchBar(visible);
+    const emptyKey=scoped.events.length?(alertStatusFilter==="pending"&&!severity&&!select.value&&!keyword?"noPendingAlerts":"noMatches"):"noAlerts";
+    renderAlertsTable(visible, byID, hiddenCount?t("hiddenScanNoise",number(hiddenCount)):t(empty(emptyKey)));
   }else if(activeTab==="bans"){
     const writable=canWriteAdmin();
     const banCols=writable?["node","group","ip","reason","backend","expires","colOps"]:["node","group","ip","reason","backend","expires"];
@@ -3027,6 +3038,11 @@ $("batch-group-clear").addEventListener("click",()=>{selectedNodeIDs.clear();ren
 const jumpToAlerts=()=>{alertStatusFilter="pending";$("tab-alerts").click();};
 $("kpi-alerts").addEventListener("click",jumpToAlerts);
 $("kpi-alerts").addEventListener("keydown",ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();jumpToAlerts();}});
+
+$("toggle-scan-noise").addEventListener("click",()=>{
+  hideScanNoise=!hideScanNoise;
+  renderOverview();
+});
 
 const selectedAlertsList=()=>{
   const evMap=new Map((overview?.events??[]).filter(e=>e.id).map(e=>[e.id,e]));
