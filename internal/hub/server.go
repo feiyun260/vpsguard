@@ -579,6 +579,10 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 // Persist path observations and any generated events together. The raw events
 // are already durable, so a failed aggregate write must not stop notification.
 func (h *Hub) persistPathSwarm(events []model.Event) []model.Event {
+	return h.persistPathSwarmWithWrite(events, store.Write)
+}
+
+func (h *Hub) persistPathSwarmWithWrite(events []model.Event, write func(string, any) error) []model.Event {
 	if !h.cfg.Hub.SwarmDetectEnabled() || !slices.ContainsFunc(events, func(ev model.Event) bool {
 		return ev.Evidence != nil && isSQLIOrRCE(ev.Rule)
 	}) {
@@ -593,12 +597,22 @@ func (h *Hub) persistPathSwarm(events []model.Event) []model.Event {
 		h.state.Events = slices.Clone(oldEvents)
 		h.appendEvents(digests)
 	}
-	if err := store.Write(h.path, h.state); err != nil {
-		h.state.Events, h.state.Swarm = oldEvents, oldSwarm
+	persisted := h.state.Events[len(h.state.Events)-len(digests):]
+	if err := write(h.path, h.state); err != nil {
 		logError(fmt.Errorf("persist path swarm: %w", err))
+		// A directory sync error can arrive after rename. Keep the visible
+		// generation and notify its digest so the saved marker cannot hide it.
+		if len(persisted) > 0 {
+			var disk data
+			if err := store.Read(h.path, &disk); err == nil && len(disk.Events) > 0 &&
+				disk.Events[len(disk.Events)-1].ID == persisted[len(persisted)-1].ID {
+				return slices.Clone(persisted)
+			}
+		}
+		h.state.Events, h.state.Swarm = oldEvents, oldSwarm
 		return nil
 	}
-	return slices.Clone(h.state.Events[len(h.state.Events)-len(digests):])
+	return slices.Clone(persisted)
 }
 
 func (h *Hub) snapshot(now time.Time) Overview {

@@ -660,3 +660,38 @@ func TestPathSwarmWriteFailurePreservesRawEventsAndNotification(t *testing.T) {
 		t.Fatal("unpersisted aggregate was notified")
 	}
 }
+
+func TestPathSwarmReturnsDigestAfterRenameSyncError(t *testing.T) {
+	h := newSwarmHub(t, func(cfg *config.Config) { cfg.Hub.SwarmMinIPs = 2 })
+	now := time.Now().UTC()
+	path := "/fixtures/search"
+	first := swarmEvent(now, "SQLI", "192.0.2.20", path)
+	second := swarmEvent(now, "SQLI", "192.0.2.21", path)
+	digests := h.persistPathSwarmWithWrite([]model.Event{first, second}, func(file string, value any) error {
+		if err := store.Write(file, value); err != nil {
+			t.Fatalf("could not publish fixture generation: %v", err)
+		}
+		return fmt.Errorf("fixture directory sync failure")
+	})
+	if len(digests) != 1 || digests[0].ID == "" {
+		t.Fatalf("a published digest must remain eligible for notification: %+v", digests)
+	}
+	var disk data
+	if err := store.Read(h.path, &disk); err != nil || len(disk.Events) != 1 || disk.Events[0].ID != digests[0].ID {
+		t.Fatalf("expected published digest: %+v, %v", disk.Events, err)
+	}
+	key := "SQLI|" + path
+	if len(h.state.Events) != 1 || h.state.Events[0].ID != digests[0].ID ||
+		h.state.Swarm[key].AlertedAt == nil || disk.Swarm[key].AlertedAt == nil ||
+		!h.state.Swarm[key].AlertedAt.Equal(*disk.Swarm[key].AlertedAt) {
+		t.Fatalf("published events and alert marker must match in memory and on disk")
+	}
+	if !h.enqueueNotify(digests) {
+		t.Fatal("published digest failed to enqueue")
+	}
+	for _, q := range []chan []model.Event{h.swarmNotifyCh, h.swarmFeishuNotifyCh} {
+		if got := takeP0Batch(q); len(got) != 1 || got[0].ID != digests[0].ID {
+			t.Fatalf("published digest missing from notification queue: %+v", got)
+		}
+	}
+}

@@ -622,6 +622,10 @@ func (h *Hub) recordP0AutoCloseAuditLocked(ids []string) error {
 }
 
 func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool, bool) {
+	return h.autoDisposeEventsCheckedAt(events, pol, expectedGen, postNotifyDelivered, now, time.Now)
+}
+
+func (h *Hub) autoDisposeEventsCheckedAt(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time, clock func() time.Time) (map[string]bool, map[string]bool, bool) {
 	matches := make(map[string]autoDisposeMatch)
 	blockedP0s := make(map[string]model.Event)
 	scan503s := make(map[string]model.Event)
@@ -684,7 +688,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 	for _, ev := range h.state.Events {
 		activeIDs[ev.ID] = true
 	}
-	checkedAt := time.Now().UTC()
+	checkedAt := clock().UTC()
 	for _, id := range order {
 		if _, exists := next[id]; exists {
 			continue
@@ -728,9 +732,12 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		if m.isP0 && !allowP0 {
 			continue
 		}
+		if ev, ok := blockedP0s[id]; ok && h.blockedP0NoteLocked(ev, clock().UTC()) == "" {
+			continue
+		}
 		if ev, ok := scan503s[id]; ok {
 			node, exists := h.state.Nodes[ev.NodeID]
-			if !exists || node.DryRun == nil || *node.DryRun || !hasCurrentEventBan(ev, node.Bans, time.Now().UTC()) {
+			if !exists || node.DryRun == nil || *node.DryRun || !hasCurrentEventBan(ev, node.Bans, clock().UTC()) {
 				continue
 			}
 		}

@@ -161,6 +161,10 @@ func (h *Hub) appendSecurityEvent(event model.Event) bool {
 		} else {
 			key += "\x00" + event.Message
 		}
+	} else if event.ID != "" && isBlockedP0Candidate(event) &&
+		(event.Evidence.Action == "banned" || event.Evidence.Action == "alert_only") {
+		// A quiet closure requires permanent evidence for each individual event.
+		key += "\x00" + event.ID
 	}
 	now := time.Now()
 	h.policyMu.RLock()

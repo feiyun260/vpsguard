@@ -1153,3 +1153,90 @@ func TestBlockedP0FollowupGraceAndAction(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockedP0SameRuleFollowupEvidence(t *testing.T) {
+	for _, rule := range []string{"SQLI", "RCE"} {
+		for _, tc := range []struct {
+			name   string
+			delay  time.Duration
+			status int
+			quiet  bool
+		}{
+			{"same status within grace", time.Second, 403, true},
+			{"past grace", 11 * time.Second, 403, false},
+			{"unconfirmed response", time.Second, 500, false},
+		} {
+			t.Run(rule+"/"+tc.name, func(t *testing.T) {
+				h := newSwarmHub(t, func(cfg *config.Config) {
+					on := true
+					cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+				})
+				at := time.Now().UTC().Add(-time.Minute)
+				first := blockedP0Event(at, "192.0.2.20", 403)
+				first.Rule, first.Ban.Rule, first.Message = rule, rule, "first fixture"
+				second := blockedP0Event(at.Add(tc.delay), first.TargetIP, tc.status)
+				second.Rule, second.Ban, second.Evidence.Action, second.Message = rule, nil, "alert_only", "follow-up fixture"
+				postP0Heartbeat(t, h, "node-a", *first.Ban)
+				postP0Events(t, h, "node-a", first)
+				postP0Events(t, h, "node-a", second)
+				events := h.snapshot(time.Now()).Events
+				b, err := os.ReadFile(filepath.Join(h.cfg.StateDir, "security_events.jsonl"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(events) != 2 || events[0].ID == events[1].ID || bytes.Count(b, []byte("\n")) != 2 {
+					t.Fatalf("expected two distinct permanent events: %+v", events)
+				}
+				for _, ev := range events {
+					if !h.isSecurityEventLogged(ev.ID) || !bytes.Contains(b, []byte(ev.ID)) {
+						t.Errorf("missing permanent evidence for %s", ev.ID)
+					}
+					if ev.Message == first.Message || tc.quiet {
+						if ev.Status != AlertResolved || ev.Resolution != "blocked_ip" {
+							t.Errorf("expected quiet closure: %+v", ev)
+						}
+					} else if ev.Status != AlertOpen {
+						t.Errorf("expected open follow-up: %+v", ev)
+					}
+				}
+				for _, q := range []chan []model.Event{h.notifyCh, h.feishuNotifyCh} {
+					got := takeP0Batch(q)
+					if tc.quiet && len(got) != 0 || !tc.quiet && (len(got) != 1 || got[0].Message != second.Message) {
+						t.Errorf("unexpected notifications: %+v", got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBlockedP0RechecksExpiryAfterAudit(t *testing.T) {
+	h := newSwarmHub(t, nil)
+	now := time.Now().UTC()
+	ev := blockedP0Event(now, "192.0.2.20", 403)
+	ev.NodeID, ev.ID = "node-a", "ev-audit-expiry"
+	postP0Heartbeat(t, h, ev.NodeID, *ev.Ban)
+	if !h.appendSecurityEvent(ev) {
+		t.Fatal("failed to persist fixture evidence")
+	}
+	pol, gen := h.currentTriagePolicyGen()
+	pol.AutoSuppressBlockedBannedP0 = true
+	reads := 0
+	clock := func() time.Time {
+		reads++
+		if reads == 1 {
+			return now
+		}
+		for _, entry := range readAudit(h.auditPath("security")) {
+			if entry.Action == "AUTO_TRIAGE_P0_CLOSED" && strings.Contains(entry.Detail, ev.ID) {
+				return ev.Ban.ExpiresAt
+			}
+		}
+		t.Fatal("expected the second TTL check after the durable audit")
+		return time.Time{}
+	}
+	archived, suppressed, stale := h.autoDisposeEventsCheckedAt([]model.Event{ev}, pol, gen, false, now, clock)
+	if stale || reads != 2 || archived[ev.ID] || suppressed[ev.ID] || h.alertStates[ev.ID].Status == AlertResolved {
+		t.Fatal("expiry during audit must leave the P0 open and eligible for notification")
+	}
+}
