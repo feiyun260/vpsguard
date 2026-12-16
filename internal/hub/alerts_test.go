@@ -840,3 +840,84 @@ func TestScan503RejectsInvalidCurrentBan(t *testing.T) {
 		}
 	}
 }
+
+func TestScan503RechecksBanAfterWaitingForAlertLock(t *testing.T) {
+	h := newSwarmHub(t, nil)
+	now := time.Now().UTC()
+	ev := swarmEvent(now, "SCAN_404", "198.51.100.10", "/fixtures/scan")
+	ev.NodeID, ev.ID, ev.Severity = "node-a", "ev-scan-503-ttl", model.P1
+	ev.Evidence.Status, ev.Evidence.Action = 503, "banned"
+	ev.Ban = &model.Ban{
+		IP: ev.TargetIP, Rule: ev.Rule, Backend: "iptables",
+		CreatedAt: now, ExpiresAt: now.Add(25 * time.Millisecond),
+	}
+	postP0Heartbeat(t, h, ev.NodeID, *ev.Ban)
+
+	h.alertMu.Lock()
+	done := make(chan bool, 1)
+	go func() {
+		archived, suppressed := h.autoDisposeEvents([]model.Event{ev}, now, false)
+		done <- archived[ev.ID] || suppressed[ev.ID]
+	}()
+	// Release only after expiry. The initial check always receives the pre-expiry time.
+	<-time.After(time.Until(ev.Ban.ExpiresAt))
+	h.alertMu.Unlock()
+	if <-done {
+		t.Fatal("503 archived or suppressed after the ban expired")
+	}
+}
+
+func TestScan503UsesCurrentBanForNotification(t *testing.T) {
+	for _, tc := range []struct {
+		name, rule                                       string
+		bannedOnly, unban, missingEvidence, wantArchived bool
+	}{
+		{name: "active scan ban", rule: "SCAN_404", wantArchived: true},
+		{name: "active sensitive probe ban", rule: "SENSITIVE_PROBE", wantArchived: true},
+		{name: "applied unban", rule: "SCAN_404", unban: true},
+		{name: "applied unban with banned-only policy", rule: "SCAN_404", bannedOnly: true, unban: true},
+		{name: "active ban with banned-only policy", rule: "SCAN_404", bannedOnly: true, wantArchived: true},
+		{name: "missing event evidence", rule: "SENSITIVE_PROBE", missingEvidence: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSwarmHub(t, func(cfg *config.Config) {
+				archiveNoise := !tc.bannedOnly
+				cfg.Hub.AutoArchiveScanNoise = &archiveNoise
+			})
+			now := time.Now().UTC()
+			ev := swarmEvent(now, tc.rule, "198.51.100.10", "/fixtures/scan")
+			ev.Severity = model.P1
+			ev.Evidence.Status, ev.Evidence.Action = 503, "banned"
+			ban := model.Ban{
+				IP: ev.TargetIP, Rule: ev.Rule, Backend: "iptables",
+				CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+			}
+			ev.Ban = &ban
+			postP0Heartbeat(t, h, "node-a", ban)
+			if tc.unban {
+				h.commands = []model.NodeCommand{{
+					ID: "cmd-fixture", NodeID: "node-a", Action: "unban", TargetIP: ev.TargetIP,
+					CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Minute), Status: "pending",
+				}}
+				postP0Report(t, h, "/api/v1/commands/ack", model.CommandAck{
+					NodeID: "node-a", CommandID: "cmd-fixture", Status: "applied",
+				})
+			}
+			if tc.missingEvidence {
+				ev.Ban = nil
+				ev.Evidence.Action = "alert_only"
+			}
+			postP0Events(t, h, "node-a", ev)
+			got := h.snapshot(time.Now()).Events[0]
+			if tc.wantArchived && (got.Status != AlertResolved || got.Resolution != "blocked_ip") ||
+				!tc.wantArchived && got.Status != AlertOpen {
+				t.Fatalf("unexpected 503 disposition: %s / %s", got.Status, got.Resolution)
+			}
+			for _, queue := range []chan []model.Event{h.notifyCh, h.feishuNotifyCh} {
+				if got := takeP0Batch(queue); (len(got) == 0) != tc.wantArchived {
+					t.Fatalf("unexpected 503 notification batch: %+v", got)
+				}
+			}
+		})
+	}
+}

@@ -250,6 +250,21 @@ func activeIPBan(ip string, ban *model.Ban, now time.Time) bool {
 		ban.Backend != "" && ban.Backend != "noop" && (ban.Permanent || ban.ExpiresAt.After(now))
 }
 
+func hasLiveEventBanAt(ev model.Event, now time.Time) bool {
+	return hasLiveBannedEvidence(ev) && !ev.Ban.CreatedAt.IsZero() && activeIPBan(ev.TargetIP, ev.Ban, now)
+}
+
+func hasCurrentEventBan(ev model.Event, bans []model.Ban, now time.Time) bool {
+	return hasLiveEventBanAt(ev, now) &&
+		slices.ContainsFunc(bans, func(ban model.Ban) bool {
+			return ban.CreatedAt.Equal(ev.Ban.CreatedAt) && ban.Backend == ev.Ban.Backend && matchingLiveBan(ev, &ban, now)
+		})
+}
+
+func isScan503(ev model.Event) bool {
+	return (ev.Rule == "SCAN_404" || ev.Rule == "SENSITIVE_PROBE") && ev.Evidence != nil && ev.Evidence.Status == 503
+}
+
 func isP0SQLIOrRCE(ev model.Event) bool {
 	return ev.Severity == model.P0 && isSQLIOrRCE(ev.Rule)
 }
@@ -268,10 +283,7 @@ func (h *Hub) blockedP0NoteLocked(ev model.Event, now time.Time) string {
 		return ""
 	}
 	if ev.Ban != nil || ev.Evidence.Action == "banned" {
-		if hasLiveBannedEvidence(ev) && !ev.Ban.CreatedAt.IsZero() && activeIPBan(ev.TargetIP, ev.Ban, now) &&
-			slices.ContainsFunc(node.Bans, func(ban model.Ban) bool {
-				return ban.CreatedAt.Equal(ev.Ban.CreatedAt) && ban.Backend == ev.Ban.Backend && matchingLiveBan(ev, &ban, now)
-			}) {
+		if hasCurrentEventBan(ev, node.Bans, now) {
 			return "HTTP request denied and source IP live-banned by agent"
 		}
 		return ""
@@ -328,17 +340,16 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 		return autoDisposeMatch{}, false
 	}
 
-	if (ev.Rule == "SCAN_404" || ev.Rule == "SENSITIVE_PROBE") && ev.Evidence != nil && ev.Evidence.Status == 503 {
-		if !hasLiveBannedEvidence(ev) || ev.Ban.CreatedAt.IsZero() || !activeIPBan(ev.TargetIP, ev.Ban, now) {
-			return autoDisposeMatch{}, false
-		}
-		if pol.AutoArchiveScanNoise {
+	if isScan503(ev) {
+		if (pol.AutoArchiveScanNoise || (ev.Rule == "SCAN_404" && pol.AutoArchiveBanned)) &&
+			hasLiveEventBanAt(ev, now) {
 			return autoDisposeMatch{
 				resolution:     "blocked_ip",
 				note:           "HTTP 503 scan with live IP ban auto-archived",
 				suppressNotify: true,
 			}, true
 		}
+		return autoDisposeMatch{}, false
 	}
 
 	if pol.AutoArchiveScanNoise && isAutoArchivedScanNoise(ev) {
@@ -611,6 +622,7 @@ func (h *Hub) recordP0AutoCloseAuditLocked(ids []string) error {
 func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool, bool) {
 	matches := make(map[string]autoDisposeMatch)
 	blockedP0s := make(map[string]model.Event)
+	scan503s := make(map[string]model.Event)
 	order := make([]string, 0)
 	hasP0Candidate := false
 	for _, ev := range events {
@@ -636,6 +648,8 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		hasP0Candidate = hasP0Candidate || m.isP0
 		if blockedP0 {
 			blockedP0s[ev.ID] = ev
+		} else if isScan503(ev) {
+			scan503s[ev.ID] = ev
 		}
 	}
 	if len(order) == 0 {
@@ -686,7 +700,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 			p0CandidateIDs = append(p0CandidateIDs, id)
 		}
 	}
-	if len(blockedP0s) > 0 {
+	if len(blockedP0s) > 0 || len(scan503s) > 0 {
 		defer h.mu.Unlock()
 	} else {
 		h.mu.Unlock()
@@ -711,6 +725,12 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		m := matches[id]
 		if m.isP0 && !allowP0 {
 			continue
+		}
+		if ev, ok := scan503s[id]; ok {
+			node, exists := h.state.Nodes[ev.NodeID]
+			if !exists || node.DryRun == nil || *node.DryRun || !hasCurrentEventBan(ev, node.Bans, time.Now().UTC()) {
+				continue
+			}
 		}
 		note := m.note
 		if len(note) > maxAlertNote {
