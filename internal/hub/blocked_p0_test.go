@@ -1121,3 +1121,35 @@ func TestBlockedP0AlertStateFailureStillAggregatesPath(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockedP0FollowupGraceAndAction(t *testing.T) {
+	h := newSwarmHub(t, nil)
+	now := time.Now().UTC()
+	created := now.Add(-time.Minute)
+	ban := *blockedP0Event(created, "198.51.100.10", 403).Ban
+	postP0Heartbeat(t, h, "node-a", ban)
+	for _, tc := range []struct {
+		name   string
+		action string
+		at     time.Time
+		want   bool
+	}{
+		{"grace boundary", "alert_only", created.Add(10 * time.Second), true},
+		{"past grace", "alert_only", created.Add(11 * time.Second), false},
+		{"log before ban", "alert_only", created.Add(-time.Second), true},
+		{"missing event time", "alert_only", time.Time{}, false},
+		{"missing action", "", created, false},
+		{"unknown action", "observed", created, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := blockedP0Event(tc.at, ban.IP, 403)
+			ev.NodeID, ev.Ban, ev.Evidence.Action = "node-a", nil, tc.action
+			h.mu.Lock()
+			note := h.blockedP0NoteLocked(ev, now)
+			h.mu.Unlock()
+			if (note != "") != tc.want {
+				t.Fatalf("unexpected follow-up note: %q", note)
+			}
+		})
+	}
+}

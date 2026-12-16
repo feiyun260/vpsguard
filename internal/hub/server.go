@@ -589,6 +589,8 @@ func (h *Hub) persistPathSwarm(events []model.Event) []model.Event {
 	oldEvents, oldSwarm := h.state.Events, h.state.Swarm
 	digests := h.detectSwarmLocked(events, time.Now().UTC())
 	if len(digests) > 0 {
+		// appendEvents assigns IDs in place. Keep the rollback history isolated.
+		h.state.Events = slices.Clone(oldEvents)
 		h.appendEvents(digests)
 	}
 	if err := store.Write(h.path, h.state); err != nil {

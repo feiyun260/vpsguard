@@ -273,6 +273,8 @@ func isBlockedP0Candidate(ev model.Event) bool {
 	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && ev.TargetIP != "" && ev.HasConfirmedHTTPBlock()
 }
 
+const blockedP0FollowupGrace = 10 * time.Second
+
 // blockedP0NoteLocked verifies real bans against the node's current snapshot.
 func (h *Hub) blockedP0NoteLocked(ev model.Event, now time.Time) string {
 	if ev.Evidence == nil || !ev.Evidence.BanFuseSkippedAt.IsZero() {
@@ -288,13 +290,14 @@ func (h *Hub) blockedP0NoteLocked(ev model.Event, now time.Time) string {
 		}
 		return ""
 	}
-	if ev.Evidence.Action == "dry_run" || ev.Evidence.Action == "protected" {
+	if ev.Evidence.Action != "alert_only" || ev.At.IsZero() {
 		return ""
 	}
 
 	const note = "HTTP request denied and source IP covered by the node's active firewall ban"
 	for _, ban := range node.Bans {
-		if isSQLIOrRCE(ban.Rule) && !ban.CreatedAt.IsZero() && activeIPBan(ev.TargetIP, &ban, now) {
+		if isSQLIOrRCE(ban.Rule) && !ban.CreatedAt.IsZero() &&
+			!ev.At.After(ban.CreatedAt.Add(blockedP0FollowupGrace)) && activeIPBan(ev.TargetIP, &ban, now) {
 			return note
 		}
 	}
@@ -341,8 +344,7 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 	}
 
 	if isScan503(ev) {
-		if (pol.AutoArchiveScanNoise || (ev.Rule == "SCAN_404" && pol.AutoArchiveBanned)) &&
-			hasLiveEventBanAt(ev, now) {
+		if pol.AutoArchiveScanNoise && hasLiveEventBanAt(ev, now) {
 			return autoDisposeMatch{
 				resolution:     "blocked_ip",
 				note:           "HTTP 503 scan with live IP ban auto-archived",

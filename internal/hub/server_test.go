@@ -254,7 +254,9 @@ func TestUIServingAndCSP(t *testing.T) {
 					`HUB_ALLOWLIST_INVALID:["白名单同步异常","Hub allowlist invalid"]`,
 					"已暂停新增实际封禁",
 					"has paused new live bans",
-					"Hide blocked scan noise",
+					`hideScanNoise: ["隐藏已拦常规噪音", "Hide blocked scan noise"]`,
+					`e.updated_by==="system"`,
+					`setAttribute("aria-pressed",String(hideScanNoise))`,
 					"{0} routine blocked scans hidden",
 					"All matching routine scans are hidden. Use the button above to show them.",
 				} {

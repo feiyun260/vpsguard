@@ -1441,7 +1441,7 @@ function renderOverview(){
     renderAlertsStatusBar(scoped.events, filtered, scoped.nodes);
     const visible=hideScanNoise?filtered.filter(e=>!(
       (e.rule==="SCAN_404"||e.rule==="SENSITIVE_PROBE")&&alertStatusOf(e)==="resolved"&&
-      e.severity!=="P0"&&(e.resolution==="blocked_ip"||e.resolution==="blocked_scan")
+      e.updated_by==="system"&&e.severity!=="P0"&&(e.resolution==="blocked_ip"||e.resolution==="blocked_scan")
     )):filtered;
     const hiddenCount=filtered.length-visible.length;
     $("toggle-scan-noise").setAttribute("aria-pressed",String(hideScanNoise));

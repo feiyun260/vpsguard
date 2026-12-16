@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,7 @@ import (
 
 	"vpsguard/internal/config"
 	"vpsguard/internal/model"
+	"vpsguard/internal/store"
 )
 
 func newSwarmHub(t *testing.T, mutate func(*config.Config)) *Hub {
@@ -594,5 +597,66 @@ func TestSwarmPathBoundaryInsidePathParam(t *testing.T) {
 		if got := swarmPath(in); got != want {
 			t.Fatalf("%q -> %q (want %q)", in, got, want)
 		}
+	}
+}
+
+func TestPathSwarmWriteFailurePreservesRawEventsAndNotification(t *testing.T) {
+	h := newSwarmHub(t, func(cfg *config.Config) { cfg.Hub.SwarmMinIPs = 2 })
+	now := time.Now().UTC()
+	path := "/fixtures/search"
+	first := swarmEvent(now, "SQLI", "192.0.2.20", path)
+	postP0Events(t, h, "node-a", first)
+	takeP0Batch(h.notifyCh)
+	takeP0Batch(h.feishuNotifyCh)
+
+	second := swarmEvent(now, "SQLI", "192.0.2.21", path)
+	scan := swarmEvent(now, "SCAN_404", "192.0.2.22", "/fixtures/scan")
+	scan.Severity, scan.Evidence.Status = model.P1, 404
+	h.alertMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		postP0Events(t, h, "node-a", second, scan)
+	}()
+
+	// The scan requires disposition, keeping this request at alertMu after
+	// its raw events are durable and before it can write a path digest.
+	var raw []model.Event
+	originalPath := h.path
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		if len(h.state.Events) == 3 {
+			raw = slices.Clone(h.state.Events)
+			h.path = filepath.Join(h.cfg.StateDir, "missing-dir", "hub.json")
+		}
+		h.mu.Unlock()
+		if raw != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.alertMu.Unlock()
+	<-done
+	if raw == nil {
+		t.Fatal("raw events never reached the disposition gate")
+	}
+	if !slices.Equal(h.state.Events, raw) {
+		t.Fatalf("failed path write changed raw event history: %+v", h.state.Events)
+	}
+	if got := h.state.Swarm["SQLI|"+path].IPs; len(got) != 1 || got[0].IP != first.TargetIP {
+		t.Fatalf("failed path write changed the existing bucket: %+v", got)
+	}
+	var disk data
+	if err := store.Read(originalPath, &disk); err != nil || len(disk.Events) != 3 || disk.Events[1].ID != raw[1].ID {
+		t.Fatalf("expected durable raw events: %+v, %v", disk.Events, err)
+	}
+	for _, queue := range []chan []model.Event{h.notifyCh, h.feishuNotifyCh} {
+		if got := takeP0Batch(queue); len(got) != 1 || got[0].ID != raw[1].ID {
+			t.Fatalf("raw notification lost after aggregate write failure: %+v", got)
+		}
+	}
+	if len(h.swarmNotifyCh) != 0 || len(h.swarmFeishuNotifyCh) != 0 {
+		t.Fatal("unpersisted aggregate was notified")
 	}
 }

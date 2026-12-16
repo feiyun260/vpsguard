@@ -860,7 +860,9 @@ func TestScan503RechecksBanAfterWaitingForAlertLock(t *testing.T) {
 		done <- archived[ev.ID] || suppressed[ev.ID]
 	}()
 	// Release only after expiry. The initial check always receives the pre-expiry time.
-	<-time.After(time.Until(ev.Ban.ExpiresAt))
+	for time.Now().Before(ev.Ban.ExpiresAt) {
+		time.Sleep(time.Until(ev.Ban.ExpiresAt))
+	}
 	h.alertMu.Unlock()
 	if <-done {
 		t.Fatal("503 archived or suppressed after the ban expired")
@@ -869,14 +871,16 @@ func TestScan503RechecksBanAfterWaitingForAlertLock(t *testing.T) {
 
 func TestScan503UsesCurrentBanForNotification(t *testing.T) {
 	for _, tc := range []struct {
-		name, rule                                       string
-		bannedOnly, unban, missingEvidence, wantArchived bool
+		name, rule                                                    string
+		bannedOnly, unban, missingEvidence, unknownMode, wantArchived bool
 	}{
 		{name: "active scan ban", rule: "SCAN_404", wantArchived: true},
 		{name: "active sensitive probe ban", rule: "SENSITIVE_PROBE", wantArchived: true},
 		{name: "applied unban", rule: "SCAN_404", unban: true},
 		{name: "applied unban with banned-only policy", rule: "SCAN_404", bannedOnly: true, unban: true},
-		{name: "active ban with banned-only policy", rule: "SCAN_404", bannedOnly: true, wantArchived: true},
+		{name: "scan archive off for SCAN_404", rule: "SCAN_404", bannedOnly: true},
+		{name: "scan archive off for SENSITIVE_PROBE", rule: "SENSITIVE_PROBE", bannedOnly: true},
+		{name: "unknown dry-run mode", rule: "SENSITIVE_PROBE", unknownMode: true},
 		{name: "missing event evidence", rule: "SENSITIVE_PROBE", missingEvidence: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -893,7 +897,11 @@ func TestScan503UsesCurrentBanForNotification(t *testing.T) {
 				CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 			}
 			ev.Ban = &ban
-			postP0Heartbeat(t, h, "node-a", ban)
+			if tc.unknownMode {
+				postP0Report(t, h, "/api/v1/heartbeat", model.Heartbeat{NodeID: "node-a", Bans: []model.Ban{ban}})
+			} else {
+				postP0Heartbeat(t, h, "node-a", ban)
+			}
 			if tc.unban {
 				h.commands = []model.NodeCommand{{
 					ID: "cmd-fixture", NodeID: "node-a", Action: "unban", TargetIP: ev.TargetIP,
