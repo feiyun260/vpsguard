@@ -258,16 +258,17 @@ func isBlockedP0Candidate(ev model.Event) bool {
 	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && ev.TargetIP != "" && ev.HasConfirmedHTTPBlock()
 }
 
-// blockedP0NoteLocked checks the current node state before accepting a candidate.
-// A same-batch ban can bridge the heartbeat gap only when it is newer than
-// the current snapshot. Heartbeats and applied unban acknowledgements advance LastSeen.
-func (h *Hub) blockedP0NoteLocked(ev model.Event, earlier []model.Event, now time.Time) string {
+// blockedP0NoteLocked verifies real bans against the node's current snapshot.
+func (h *Hub) blockedP0NoteLocked(ev model.Event, now time.Time) string {
+	if ev.Evidence == nil || !ev.Evidence.BanFuseSkippedAt.IsZero() {
+		return ""
+	}
 	node, exists := h.state.Nodes[ev.NodeID]
 	if !exists || node.DryRun == nil || *node.DryRun {
 		return ""
 	}
 	if ev.Ban != nil || ev.Evidence.Action == "banned" {
-		if hasLiveBannedEvidence(ev) && activeIPBan(ev.TargetIP, ev.Ban, now) &&
+		if hasLiveBannedEvidence(ev) && !ev.Ban.CreatedAt.IsZero() && activeIPBan(ev.TargetIP, ev.Ban, now) &&
 			slices.ContainsFunc(node.Bans, func(ban model.Ban) bool {
 				return ban.CreatedAt.Equal(ev.Ban.CreatedAt) && ban.Backend == ev.Ban.Backend && matchingLiveBan(ev, &ban, now)
 			}) {
@@ -281,14 +282,7 @@ func (h *Hub) blockedP0NoteLocked(ev model.Event, earlier []model.Event, now tim
 
 	const note = "HTTP request denied and source IP covered by the node's active firewall ban"
 	for _, ban := range node.Bans {
-		if activeIPBan(ev.TargetIP, &ban, now) {
-			return note
-		}
-	}
-	for _, prior := range earlier {
-		if prior.NodeID == ev.NodeID && prior.TargetIP == ev.TargetIP && !prior.At.After(ev.At) &&
-			hasLiveBannedEvidence(prior) && activeIPBan(ev.TargetIP, prior.Ban, now) &&
-			prior.Ban.CreatedAt.After(node.LastSeen) && !prior.Ban.CreatedAt.After(now) {
+		if isSQLIOrRCE(ban.Rule) && !ban.CreatedAt.IsZero() && activeIPBan(ev.TargetIP, &ban, now) {
 			return note
 		}
 	}
@@ -334,6 +328,19 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 		return autoDisposeMatch{}, false
 	}
 
+	if (ev.Rule == "SCAN_404" || ev.Rule == "SENSITIVE_PROBE") && ev.Evidence != nil && ev.Evidence.Status == 503 {
+		if !hasLiveBannedEvidence(ev) || ev.Ban.CreatedAt.IsZero() || !activeIPBan(ev.TargetIP, ev.Ban, now) {
+			return autoDisposeMatch{}, false
+		}
+		if pol.AutoArchiveScanNoise {
+			return autoDisposeMatch{
+				resolution:     "blocked_ip",
+				note:           "HTTP 503 scan with live IP ban auto-archived",
+				suppressNotify: true,
+			}, true
+		}
+	}
+
 	if pol.AutoArchiveScanNoise && isAutoArchivedScanNoise(ev) {
 		match := autoDisposeMatch{
 			resolution:     "blocked_scan",
@@ -345,9 +352,6 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 		}
 		if hasLiveBannedEvidence(ev) {
 			match.resolution = "blocked_ip"
-			if ev.Evidence.Status == 503 {
-				match.note = "HTTP 503 blocked scan auto-archived"
-			}
 			match.note += " (source IP live-banned at event time)"
 		}
 		return match, true
@@ -386,12 +390,11 @@ func isAutoArchivedScanNoise(ev model.Event) bool {
 	if ev.Severity == model.P0 {
 		return false
 	}
-	liveBanned503 := ev.Evidence != nil && ev.Evidence.Status == 503 && hasLiveBannedEvidence(ev)
 	switch ev.Rule {
 	case "SCAN_404":
-		return ev.Evidence == nil || hasBlockedHTTPEvidence(ev) || liveBanned503
+		return ev.Evidence == nil || hasBlockedHTTPEvidence(ev)
 	case "SENSITIVE_PROBE":
-		return hasBlockedHTTPEvidence(ev) || hasUniformFallbackEvidence(ev) || liveBanned503
+		return hasBlockedHTTPEvidence(ev) || hasUniformFallbackEvidence(ev)
 	default:
 		return false
 	}
@@ -607,10 +610,10 @@ func (h *Hub) recordP0AutoCloseAuditLocked(ids []string) error {
 
 func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time) (map[string]bool, map[string]bool, bool) {
 	matches := make(map[string]autoDisposeMatch)
-	blockedP0s := make(map[string]int)
+	blockedP0s := make(map[string]model.Event)
 	order := make([]string, 0)
 	hasP0Candidate := false
-	for i, ev := range events {
+	for _, ev := range events {
 		if !validEventID(ev.ID) {
 			continue
 		}
@@ -632,7 +635,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		matches[ev.ID] = m
 		hasP0Candidate = hasP0Candidate || m.isP0
 		if blockedP0 {
-			blockedP0s[ev.ID] = i
+			blockedP0s[ev.ID] = ev
 		}
 	}
 	if len(order) == 0 {
@@ -670,9 +673,9 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 		if _, exists := next[id]; exists {
 			continue
 		}
-		if i, ok := blockedP0s[id]; ok {
+		if ev, ok := blockedP0s[id]; ok {
 			m := matches[id]
-			m.note = h.blockedP0NoteLocked(events[i], events[:i], checkedAt)
+			m.note = h.blockedP0NoteLocked(ev, checkedAt)
 			if m.note == "" {
 				continue
 			}

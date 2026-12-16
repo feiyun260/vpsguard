@@ -256,6 +256,7 @@ func TestUIServingAndCSP(t *testing.T) {
 					"has paused new live bans",
 					"Hide blocked scan noise",
 					"{0} routine blocked scans hidden",
+					"All matching routine scans are hidden. Use the button above to show them.",
 				} {
 					if !strings.Contains(w.Body.String(), copy) {
 						t.Errorf("missing embedded UI copy: %q", copy)

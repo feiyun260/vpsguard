@@ -207,7 +207,7 @@ func (h *Hub) foldFusedBlockedP0(node string, events []model.Event) []model.Even
 	fuse := h.state.BanFuses[node]
 	snapshot, known := h.state.Nodes[node]
 	h.mu.Unlock()
-	if !known || (snapshot.DryRun != nil && *snapshot.DryRun) {
+	if !known || snapshot.DryRun == nil || *snapshot.DryRun {
 		return nil
 	}
 	var folded []model.Event

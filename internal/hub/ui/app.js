@@ -73,6 +73,7 @@ const copy = {
   selectAllNodes: ["全选当前节点", "Select all visible nodes"], selectNode: ["选择节点 {0}", "Select node {0}"], assignNodeGroup: ["设置节点 {0} 的分组", "Set group for node {0}"],
   scopeLabel: ["分组：{0}", "Group: {0}"],
   hideScanNoise: ["隐藏已拦常规噪音", "Hide blocked scan noise"],
+  allScanNoiseHidden: ["当前筛选结果均为已折叠的常规扫洞，点击上方按钮展开。", "All matching routine scans are hidden. Use the button above to show them."],
   hiddenScanNoise: ["已隐藏 {0} 条常规扫洞", "{0} routine blocked scans hidden"],
   sevBreakdown: ["分级处置概览", "Severity breakdown"], alertStatusFilter: ["处置状态筛选", "Alert status filter"],
   sevP0Title: ["高危入侵", "Critical intrusion"], sevP1Title: ["扫描爆破", "Scan & brute force"], sevP2Title: ["常规变更", "Routine change"],
@@ -1439,15 +1440,16 @@ function renderOverview(){
     });
     renderAlertsStatusBar(scoped.events, filtered, scoped.nodes);
     const visible=hideScanNoise?filtered.filter(e=>!(
-      e.status==="resolved"&&e.severity!=="P0"&&(e.resolution==="blocked_ip"||e.resolution==="blocked_scan")
+      (e.rule==="SCAN_404"||e.rule==="SENSITIVE_PROBE")&&alertStatusOf(e)==="resolved"&&
+      e.severity!=="P0"&&(e.resolution==="blocked_ip"||e.resolution==="blocked_scan")
     )):filtered;
     const hiddenCount=filtered.length-visible.length;
     $("toggle-scan-noise").setAttribute("aria-pressed",String(hideScanNoise));
     const hiddenStatus=$("hidden-scan-noise");
-    hiddenStatus.textContent=hideScanNoise?t("hiddenScanNoise",number(hiddenCount)):"";
+    hiddenStatus.textContent=hiddenCount>0?t("hiddenScanNoise",number(hiddenCount)):"";
     renderAlertBatchBar(visible);
     const emptyKey=scoped.events.length?(alertStatusFilter==="pending"&&!severity&&!select.value&&!keyword?"noPendingAlerts":"noMatches"):"noAlerts";
-    renderAlertsTable(visible, byID, hiddenCount?t("hiddenScanNoise",number(hiddenCount)):t(empty(emptyKey)));
+    renderAlertsTable(visible, byID, t(hiddenCount>0?"allScanNoiseHidden":empty(emptyKey)));
   }else if(activeTab==="bans"){
     const writable=canWriteAdmin();
     const banCols=writable?["node","group","ip","reason","backend","expires","colOps"]:["node","group","ip","reason","backend","expires"];

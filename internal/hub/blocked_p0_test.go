@@ -151,11 +151,14 @@ func TestBlockedP0Followup(t *testing.T) {
 		mutate       func(*model.Event, *model.Ban, *model.Heartbeat)
 		want         bool
 	}{
-		{name: "snapshot remote ban", source: "snapshot", status: 403, want: true},
-		{name: "snapshot permanent manual ban", source: "snapshot", status: 444, want: true, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) {
-			ban.Rule, ban.Permanent, ban.ExpiresAt = "MANUAL_BAN", true, time.Time{}
+		{name: "snapshot SQLI ban", source: "snapshot", status: 403, want: true},
+		{name: "snapshot SCAN_404 ban", source: "snapshot", status: 403, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) { ban.Rule = "SCAN_404" }},
+		{name: "snapshot remote ban", source: "snapshot", status: 403, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) { ban.Rule = "REMOTE_BAN" }},
+		{name: "snapshot manual ban", source: "snapshot", status: 444, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) { ban.Rule = "MANUAL_BAN" }},
+		{name: "snapshot permanent RCE ban", source: "snapshot", status: 444, want: true, mutate: func(_ *model.Event, ban *model.Ban, _ *model.Heartbeat) {
+			ban.Rule, ban.Permanent, ban.ExpiresAt = "RCE", true, time.Time{}
 		}},
-		{name: "preceding live ban", source: "prior", status: 403, want: true},
+		{name: "preceding live ban", source: "prior", status: 403},
 		{name: "later ban", source: "later", status: 403},
 		{name: "newer snapshot omits prior ban", source: "stale", status: 403},
 		{name: "different node", source: "snapshot", status: 403, mutate: func(_ *model.Event, _ *model.Ban, hb *model.Heartbeat) { hb.NodeID = "node-b" }},
@@ -183,9 +186,6 @@ func TestBlockedP0Followup(t *testing.T) {
 			followup.Message = "followup"
 			first := blockedP0Event(now, followup.TargetIP, 403)
 			ban := *first.Ban
-			if tc.source == "snapshot" {
-				ban.Rule = "REMOTE_BAN"
-			}
 			if tc.mutate != nil {
 				tc.mutate(&followup, &ban, &hb)
 			}
@@ -912,7 +912,7 @@ func TestFusedBlockedP0WaveRejectsStaleState(t *testing.T) {
 }
 
 func TestFusedBlockedP0Wave(t *testing.T) {
-	for _, mode := range []string{"active", "expired", "other node", "no evidence", "policy off"} {
+	for _, mode := range []string{"active", "expired", "other node", "no evidence", "policy off", "unknown mode", "dry run", "active ban overlap"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newSwarmHub(t, func(cfg *config.Config) {
 				on := mode != "policy off"
@@ -935,6 +935,26 @@ func TestFusedBlockedP0Wave(t *testing.T) {
 			if batch := takeP0Batch(h.feishuNotifyCh); len(batch) != 1 || batch[0].Rule != "BAN_FUSE" || batch[0].Severity != model.P0 {
 				t.Fatalf("fuse transition must still send P0: %+v", batch)
 			}
+			var bans []model.Ban
+			if mode == "active ban overlap" {
+				for i := 10; i <= 12; i++ {
+					bans = append(bans, *blockedP0Event(now, fmt.Sprintf("192.0.2.%d", i), 403).Ban)
+				}
+				postP0Heartbeat(t, h, "example-node", bans...)
+				live := blockedP0Event(now, bans[2].IP, 403)
+				postP0Events(t, h, "example-node", live)
+				if batch := takeP0Batch(h.feishuNotifyCh); len(batch) != 0 {
+					t.Fatalf("real ban must stay silent: %+v", batch)
+				}
+			}
+			if mode == "unknown mode" || mode == "dry run" {
+				hb := model.Heartbeat{NodeID: "example-node"}
+				if mode == "dry run" {
+					dryRun := true
+					hb.DryRun = &dryRun
+				}
+				postP0Report(t, h, "/api/v1/heartbeat", hb)
+			}
 			if mode == "active" {
 				var err error
 				h, err = Open(h.cfg)
@@ -950,7 +970,7 @@ func TestFusedBlockedP0Wave(t *testing.T) {
 				}
 				postP0Events(t, h, "example-node", ev)
 				batch := takeP0Batch(h.feishuNotifyCh)
-				if mode == "active" && (status == 403 || status == 444) {
+				if (mode == "active" || mode == "active ban overlap") && (status == 403 || status == 444) {
 					if len(batch) != 0 {
 						t.Fatalf("status %d was not folded: %+v", status, batch)
 					}
@@ -959,7 +979,28 @@ func TestFusedBlockedP0Wave(t *testing.T) {
 				}
 			}
 			batch := takeP0Batch(h.swarmFeishuNotifyCh)
-			if mode == "active" {
+			if mode == "active ban overlap" {
+				for _, obs := range h.state.Swarm["SQLI|/fixtures/search"].IPs {
+					for _, ban := range bans[:2] {
+						if obs.IP == ban.IP {
+							t.Fatalf("fused source also entered legacy path aggregation: %s", obs.IP)
+						}
+					}
+				}
+				var real, fused map[string]blockedP0Wave
+				for file, waves := range map[string]*map[string]blockedP0Wave{blockedP0WaveFile: &real, fusedP0WaveFile: &fused} {
+					if err := store.Read(filepath.Join(h.cfg.StateDir, file), waves); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if sources := real["example-node"].Sources; len(sources) != 1 || sources[bans[2].IP].Status != 403 {
+					t.Fatalf("unexpected live ban sources: %+v", sources)
+				}
+				if sources := fused["example-node"].Sources; len(sources) != 2 || sources[bans[0].IP].Status != 403 || sources[bans[1].IP].Status != 444 {
+					t.Fatalf("unexpected fused sources: %+v", sources)
+				}
+			}
+			if mode == "active" || mode == "active ban overlap" {
 				if len(batch) != 1 || batch[0].Swarm == nil || !batch[0].Swarm.BlockedDuringFuse ||
 					strings.Join(batch[0].Swarm.Statuses, ",") != "403,444" || batch[0].Swarm.SourceCount != 2 {
 					t.Fatalf("expected an independent 403/444 fuse digest: %+v", batch)
@@ -1001,8 +1042,15 @@ func TestBlockedP0WaveFailOpen(t *testing.T) {
 					t.Fatalf("failed wave must keep original notifications: %+v", got)
 				}
 			}
-			if len(h.swarmNotifyCh) != 0 {
-				t.Fatal("failed wave was partly enqueued")
+			legacy := takeP0Batch(h.swarmNotifyCh)
+			if len(legacy) != 1 || legacy[0].Swarm == nil || legacy[0].Swarm.BlockedAndBanned || legacy[0].Swarm.BlockedDuringFuse {
+				t.Fatalf("failed quiet wave must leave both sources for legacy aggregation: %+v", legacy)
+			}
+			if fault == "state unavailable" {
+				legacy = takeP0Batch(h.swarmFeishuNotifyCh)
+				if len(legacy) != 1 || legacy[0].Swarm == nil || legacy[0].Swarm.BlockedAndBanned {
+					t.Fatalf("expected only the legacy Feishu digest: %+v", legacy)
+				}
 			}
 			if fault == "state unavailable" {
 				return
@@ -1032,6 +1080,43 @@ func TestBlockedP0WaveFailOpen(t *testing.T) {
 			postP0Events(t, reopened, "node-a", d)
 			if len(reopened.swarmNotifyCh) != 0 || len(reopened.notifyCh) != 0 {
 				t.Fatal("restart reset the wave's notification window")
+			}
+		})
+	}
+}
+
+func TestBlockedP0AlertStateFailureStillAggregatesPath(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("alert_state_failure_", fail), func(t *testing.T) {
+			h := newSwarmHub(t, func(cfg *config.Config) {
+				on := true
+				cfg.Hub.AutoSuppressBlockedBannedP0 = &on
+				cfg.Hub.SwarmMinIPs = 2
+			})
+			if fail {
+				if err := os.Mkdir(filepath.Join(h.cfg.StateDir, "alert_states.json"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now().UTC()
+			a, b := blockedP0Event(now, "198.51.100.10", 403), blockedP0Event(now, "198.51.100.11", 444)
+			postP0Heartbeat(t, h, "node-a", *a.Ban, *b.Ban)
+			postP0Events(t, h, "node-a", a, b)
+			digest := takeP0Batch(h.swarmNotifyCh)
+			if len(digest) != 1 || digest[0].Swarm == nil || digest[0].Swarm.BlockedAndBanned == fail {
+				t.Fatalf("unexpected digest: %+v", digest)
+			}
+			raw := takeP0Batch(h.notifyCh)
+			if fail && len(raw) != 2 || !fail && len(raw) != 0 {
+				t.Fatalf("unexpected raw batch: %+v", raw)
+			}
+			for _, ip := range h.state.Swarm["SQLI|/fixtures/search"].IPs {
+				if !fail && (ip.IP == a.TargetIP || ip.IP == b.TargetIP) {
+					t.Fatalf("quiet event leaked into old path aggregation: %+v", ip)
+				}
+			}
+			if len(h.swarmNotifyCh) != 0 {
+				t.Fatal("duplicate digest")
 			}
 		})
 	}

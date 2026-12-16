@@ -806,11 +806,35 @@ func TestScan503RequiresLiveBan(t *testing.T) {
 				ev := model.Event{
 					At: now, Rule: rule, Severity: tc.severity, TargetIP: "198.51.100.10",
 					Evidence: &model.EventEvidence{Status: tc.status, Action: tc.action},
-					Ban:      &model.Ban{IP: "198.51.100.10", Rule: rule, Backend: "iptables", ExpiresAt: now.Add(time.Hour), DryRun: tc.dryRun},
+					Ban:      &model.Ban{IP: "198.51.100.10", Rule: rule, Backend: "iptables", CreatedAt: now, ExpiresAt: now.Add(time.Hour), DryRun: tc.dryRun},
 				}
-				got, ok := evaluateAutoDisposition(ev, TriagePolicy{AutoArchiveScanNoise: true}, false, now)
+				got, ok := evaluateAutoDisposition(ev, TriagePolicy{AutoArchiveScanNoise: true, AutoArchiveBanned: rule == "SENSITIVE_PROBE"}, false, now)
 				if ok != tc.want || ok && (got.resolution != "blocked_ip" || !got.suppressNotify || !strings.Contains(got.note, "503")) {
 					t.Fatalf("unexpected scan disposition: %+v (%t)", got, ok)
+				}
+			})
+		}
+	}
+}
+
+func TestScan503RejectsInvalidCurrentBan(t *testing.T) {
+	now := time.Now().UTC()
+	for _, rule := range []string{"SCAN_404", "SENSITIVE_PROBE"} {
+		for name, mutate := range map[string]func(*model.Ban){
+			"expired at hub": func(ban *model.Ban) { ban.ExpiresAt = now },
+			"wrong rule":     func(ban *model.Ban) { ban.Rule = "MANUAL_BAN" },
+			"noop":           func(ban *model.Ban) { ban.Backend = "noop" },
+			"zero creation":  func(ban *model.Ban) { ban.CreatedAt = time.Time{} },
+		} {
+			t.Run(rule+"/"+name, func(t *testing.T) {
+				at := now.Add(-time.Minute)
+				ev := model.Event{At: at, Rule: rule, Severity: model.P1, TargetIP: "198.51.100.10",
+					Evidence: &model.EventEvidence{Status: 503, Action: "banned"},
+					Ban:      &model.Ban{IP: "198.51.100.10", Rule: rule, Backend: "iptables", CreatedAt: at, ExpiresAt: now.Add(time.Hour)}}
+				mutate(ev.Ban)
+				pol := TriagePolicy{AutoArchiveScanNoise: true, AutoArchiveBanned: true}
+				if got, ok := evaluateAutoDisposition(ev, pol, false, now); ok {
+					t.Fatalf("invalid 503 ban led to disposition: %+v", got)
 				}
 			})
 		}

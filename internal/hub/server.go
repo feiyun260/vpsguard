@@ -479,7 +479,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	allowBlockedBannedP0 := h.currentTriagePolicy().AutoSuppressBlockedBannedP0
 	h.mu.Lock()
 	oldFuses := h.state.BanFuses
-	node, known := h.state.Nodes[batch.NodeID]
+	_, known := h.state.Nodes[batch.NodeID]
 	fuse := oldFuses[batch.NodeID]
 	if incoming := latestBanFuse(batch.NodeID, now, filtered); known && incoming.At.After(fuse.At) {
 		h.state.BanFuses = maps.Clone(oldFuses)
@@ -491,28 +491,11 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			}
 			h.state.BanFuses[batch.NodeID] = incoming
 		}
-		fuse = h.state.BanFuses[batch.NodeID]
-	}
-	pathScans := filtered
-	if allowBlockedBannedP0 {
-		// Quiet candidates have their own node-level digest. Keep them out of the
-		// legacy per-path digest so a wave on one path does not alert twice.
-		pathScans = make([]model.Event, 0, len(filtered))
-		for i, ev := range filtered {
-			if isBlockedP0Candidate(ev) && h.blockedP0NoteLocked(ev, filtered[:i], now) != "" ||
-				known && (node.DryRun == nil || !*node.DryRun) && isFuseBlockedP0(ev, fuse, now) {
-				continue
-			}
-			pathScans = append(pathScans, ev)
-		}
 	}
 	old := h.state.Events
-	oldSwarm := h.state.Swarm
-	filtered = append(h.detectSwarmLocked(pathScans, now), filtered...)
 	h.appendEvents(filtered)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
-		h.state.Swarm = oldSwarm
 		h.state.BanFuses = oldFuses
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
@@ -530,10 +513,14 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	now = time.Now().UTC()
 	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, now, allowBlockedBannedP0)
-	var blockedP0s []model.Event
+	var blockedP0s, fuseCandidates []model.Event
 	for _, event := range persisted {
-		if suppressNotifyIDs[event.ID] && isP0SQLIOrRCE(event) {
-			blockedP0s = append(blockedP0s, event)
+		if suppressNotifyIDs[event.ID] {
+			if isP0SQLIOrRCE(event) {
+				blockedP0s = append(blockedP0s, event)
+			}
+		} else if allowBlockedBannedP0 && event.Evidence != nil && !event.Evidence.BanFuseSkippedAt.IsZero() {
+			fuseCandidates = append(fuseCandidates, event)
 		}
 	}
 	if len(blockedP0s) > 0 {
@@ -544,8 +531,8 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 			}
 		}
 	}
-	if allowBlockedBannedP0 {
-		folded := h.foldFusedBlockedP0(batch.NodeID, persisted)
+	if len(fuseCandidates) > 0 {
+		folded := h.foldFusedBlockedP0(batch.NodeID, fuseCandidates)
 		if len(folded) > 0 && suppressNotifyIDs == nil {
 			suppressNotifyIDs = make(map[string]bool, len(folded))
 		}
@@ -572,30 +559,44 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		}
 	}
 	if len(notifyBatch) > 0 {
-		// Deliver the synthesized aggregate as its own batch: mixing it with the
-		// raw P0 events would let either kind push the other past the Feishu card
-		// display limit, and a folded-out raw P0 still counts as delivered.
-		var swarmBatch, rawBatch []model.Event
-		for _, ev := range notifyBatch {
-			if ev.Rule == SwarmRule {
-				swarmBatch = append(swarmBatch, ev)
-				continue
-			}
-			rawBatch = append(rawBatch, ev)
+		// Only events still eligible for individual notification feed the old path digest.
+		swarmBatch := h.persistPathSwarm(notifyBatch)
+		for _, event := range swarmBatch {
+			h.appendSecurityEvent(event)
 		}
-		// Raw P0 first: when the notify queue or a channel's hourly budget has
-		// room for only one batch, the real attack event must win over the digest.
-		if len(rawBatch) > 0 {
-			h.enqueueNotify(rawBatch)
-		}
+		h.enqueueNotify(notifyBatch)
 		if len(swarmBatch) > 0 {
 			h.enqueueNotify(swarmBatch)
+			aiBatch = append(slices.Clone(aiBatch), swarmBatch...)
 		}
 	}
 	if len(aiBatch) > 0 {
 		h.enqueueAutoAI(aiBatch)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Persist path observations and any generated events together. The raw events
+// are already durable, so a failed aggregate write must not stop notification.
+func (h *Hub) persistPathSwarm(events []model.Event) []model.Event {
+	if !h.cfg.Hub.SwarmDetectEnabled() || !slices.ContainsFunc(events, func(ev model.Event) bool {
+		return ev.Evidence != nil && isSQLIOrRCE(ev.Rule)
+	}) {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	oldEvents, oldSwarm := h.state.Events, h.state.Swarm
+	digests := h.detectSwarmLocked(events, time.Now().UTC())
+	if len(digests) > 0 {
+		h.appendEvents(digests)
+	}
+	if err := store.Write(h.path, h.state); err != nil {
+		h.state.Events, h.state.Swarm = oldEvents, oldSwarm
+		logError(fmt.Errorf("persist path swarm: %w", err))
+		return nil
+	}
+	return slices.Clone(h.state.Events[len(h.state.Events)-len(digests):])
 }
 
 func (h *Hub) snapshot(now time.Time) Overview {
