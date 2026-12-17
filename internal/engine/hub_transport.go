@@ -51,41 +51,19 @@ func (d *hubEdgeDialer) client(timeout time.Duration) *http.Client {
 	client := notify.Client()
 	client.Timeout = timeout
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	// 经代理建立隧道后的 TLS 仍由 net/http 处理。
+	// 只选择 TCP 端点，代理隧道与 TLS 握手交给 net/http。
 	transport.TLSHandshakeTimeout = hubDialTimeout
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, hubDialTimeout)
-		defer cancel()
-		return d.dialContext(ctx, network, address)
-	}
-	transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, hubDialTimeout)
 		defer cancel()
 		conn, err := d.dialContext(ctx, network, address)
 		if err != nil {
 			return nil, err
 		}
-		// 自定义 TLS 拨号负责握手。证书与 SNI 使用原始主机名。
-		cfg := &tls.Config{}
-		if transport.TLSClientConfig != nil {
-			cfg = transport.TLSClientConfig.Clone()
+		if dialed, ok := ctx.Value(hubDialedConnKey{}).(*atomic.Pointer[hubConn]); ok {
+			dialed.Store(conn)
 		}
-		if transport.ForceAttemptHTTP2 && len(cfg.NextProtos) == 0 {
-			cfg.NextProtos = []string{"h2", "http/1.1"}
-		}
-		if cfg.ServerName == "" {
-			cfg.ServerName, _, _ = net.SplitHostPort(address)
-		}
-		tlsConn := tls.Client(conn, cfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			if errors.Is(err, context.Canceled) {
-				_ = conn.Close()
-			} else {
-				conn.discard(err)
-			}
-			return nil, err
-		}
-		return tlsConn, nil
+		return conn, nil
 	}
 	client.Transport = transport
 	return client
@@ -182,10 +160,7 @@ type hubConn struct {
 	failed sync.Once
 }
 
-func (c *hubConn) discard(err error) {
-	if errors.Is(err, context.Canceled) {
-		return
-	}
+func (c *hubConn) discard() {
 	c.failed.Do(func() {
 		c.dialer.markBad(c.edge, time.Now())
 		// 直接关闭底层 TCP，避免 TLS Close 等待对端以及 HTTP/2 继续复用。
@@ -193,8 +168,12 @@ func (c *hubConn) discard(err error) {
 	})
 }
 
+type hubDialedConnKey struct{}
+
 func traceHubConn(req *http.Request, client *http.Client) (*http.Request, func(error)) {
-	var used atomic.Pointer[hubConn]
+	var used, dialed atomic.Pointer[hubConn]
+	// net/http 拨号脱离请求取消，但保留 context value。
+	ctx := context.WithValue(req.Context(), hubDialedConnKey{}, &dialed)
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 		conn := info.Conn
 		for {
@@ -207,12 +186,20 @@ func traceHubConn(req *http.Request, client *http.Client) (*http.Request, func(e
 		tracked, _ := conn.(*hubConn)
 		used.Store(tracked)
 	}}
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), func(err error) {
-		if conn := used.Load(); conn != nil {
-			conn.discard(err)
+	return req.WithContext(httptrace.WithClientTrace(ctx, trace)), func(err error) {
+		if errors.Is(err, context.Canceled) {
 			return
 		}
-		// 请求可能在获得连接前超时。清池可取消已无等待者的拨号。
+		conn := used.Load()
+		if conn == nil {
+			// TLS 握手失败时请求尚未收到 GotConn。
+			conn = dialed.Load()
+		}
+		if conn != nil {
+			conn.discard()
+			return
+		}
+		// 清理尚无可追踪连接且已无人等待的拨号。
 		client.CloseIdleConnections()
 	}
 }

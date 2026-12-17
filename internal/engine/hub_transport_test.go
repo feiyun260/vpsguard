@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -31,38 +33,173 @@ func TestHeartbeatDefaultALPNClosesTimedOutHTTP2Socket(t *testing.T) {
 	testHeartbeatClosesTimedOutHTTP2Socket(t, true)
 }
 
-func TestHubDialTLSALPN(t *testing.T) {
-	server := newHubTestServer(t, "example.invalid", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
-	for _, test := range []struct {
-		name   string
-		protos []string
-		want   string
-	}{
-		{name: "default", want: "h2"},
-		{name: "explicit", protos: []string{"http/1.1"}, want: "http/1.1"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dialer := newHubDialer()
-			dialer.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+func TestHubHTTPSUsesProxyConnect(t *testing.T) {
+	var heartbeats atomic.Int32
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.URL.Path != "/api/v1/heartbeat" {
+			t.Errorf("unexpected Hub request: %s %s", r.Proto, r.URL.Path)
+		}
+		heartbeats.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	target.EnableHTTP2 = true
+	target.StartTLS()
+	t.Cleanup(target.Close)
+	targetAddr := target.Listener.Addr().String()
+	for _, scheme := range []string{"http", "https"} {
+		t.Run(scheme, func(t *testing.T) {
+			var connects atomic.Int32
+			proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect || r.Host != targetAddr || (r.TLS != nil) != (scheme == "https") {
+					t.Errorf("unexpected proxy request: %s %s, TLS=%t", r.Method, r.Host, r.TLS != nil)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				connects.Add(1)
+				upstream, err := (&net.Dialer{}).DialContext(r.Context(), "tcp", targetAddr)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				defer upstream.Close()
+				downstream, buffered, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer downstream.Close()
+				if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := buffered.Flush(); err != nil {
+					t.Error(err)
+					return
+				}
+				var relay sync.WaitGroup
+				relay.Go(func() {
+					_, _ = io.Copy(upstream, buffered.Reader)
+					_ = upstream.Close()
+				})
+				_, _ = io.Copy(downstream, upstream)
+				_ = downstream.Close()
+				relay.Wait()
+			}))
+			if scheme == "https" {
+				proxy.StartTLS()
+			} else {
+				proxy.Start()
 			}
-			dialer.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
-				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-			}
-			transport := dialer.client(heartbeatTimeout).Transport.(*http.Transport)
-			transport.TLSClientConfig = &tls.Config{RootCAs: roots, NextProtos: test.protos}
-			// 直接调用 TLS 拨号钩子，独立检查该钩子自己的 ALPN 配置。
-			conn, err := transport.DialTLSContext(t.Context(), "tcp", "example.invalid:443")
+			t.Cleanup(proxy.Close)
+
+			proxyURL, err := url.Parse(proxy.URL)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
-			if got := conn.(*tls.Conn).ConnectionState().NegotiatedProtocol; got != test.want {
-				t.Fatalf("negotiated ALPN %q, want %q", got, test.want)
+			roots := x509.NewCertPool()
+			roots.AddCert(target.Certificate())
+			if scheme == "https" {
+				roots.AddCert(proxy.Certificate())
+			}
+			client := newHubDialer().client(heartbeatTimeout)
+			transport := client.Transport.(*http.Transport)
+			transport.Proxy = http.ProxyURL(proxyURL)
+			transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+			t.Cleanup(client.CloseIdleConnections)
+			before := heartbeats.Load()
+			if _, _, err := postHeartbeat(t.Context(), client, config.Hub{URL: target.URL}, model.Heartbeat{}); err != nil {
+				t.Fatal(err)
+			}
+			if connects.Load() != 1 || heartbeats.Load() != before+1 {
+				t.Fatalf("CONNECT=%d, heartbeats=%d", connects.Load(), heartbeats.Load()-before)
 			}
 		})
+	}
+}
+
+func TestHubTLSFailureCoolsDialedEdge(t *testing.T) {
+	server := newHubTestServer(t, "example.invalid", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request passed TLS with a mismatched hostname")
+	}))
+	const address = "wrong.example.invalid:443"
+	ip := netip.MustParseAddr("198.51.100.1")
+	dialer := newHubDialer()
+	dialer.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{ip}, nil
+	}
+	dialer.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	client := dialer.client(heartbeatTimeout)
+	transport := client.Transport.(*http.Transport)
+	transport.Proxy = nil
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	t.Cleanup(client.CloseIdleConnections)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotConn atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+	}))
+	req, discard := traceHubConn(req, client)
+	_, err = client.Do(req)
+	if gotConn.Load() {
+		t.Fatal("failed TLS handshake reached GotConn")
+	}
+	var hostnameErr x509.HostnameError
+	if !errors.As(err, &hostnameErr) {
+		t.Fatalf("expected hostname verification error, got %v", err)
+	}
+	edge := hubEdge{address, ip}
+	if _, cooled := dialer.bad[edge]; cooled {
+		t.Fatal("edge cooled before the request handled its TLS failure")
+	}
+	discard(err)
+	if _, cooled := dialer.bad[edge]; !cooled {
+		t.Fatal("TLS failure before GotConn did not cool the dialed edge")
+	}
+}
+
+func TestHubCanceledRequestLeavesSocketReusable(t *testing.T) {
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+	dialer := newHubDialer()
+	client := dialer.client(heartbeatTimeout)
+	t.Cleanup(client.CloseIdleConnections)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	traced, discard := traceHubConn(req, client)
+	resp, err := client.Do(traced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	discard(context.Canceled)
+	_, discardWithoutConn := traceHubConn(req, client)
+	discardWithoutConn(context.Canceled)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if connections.Load() != 1 || len(dialer.bad) != 0 {
+		t.Fatalf("client cancellation opened %d connections and cooled %d edges", connections.Load(), len(dialer.bad))
 	}
 }
 
