@@ -150,7 +150,11 @@ func (h *Hub) appendSecurityEvent(event model.Event) bool {
 	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
 	key := event.NodeID + "\x00" + event.Rule + "\x00" + event.TargetIP
 	if event.HasConfirmedHTTPBlock() {
-		key += "\x00blocked"
+		if event.Evidence != nil && event.Evidence.Status == 400 {
+			key += "\x00blocked_400"
+		} else {
+			key += "\x00blocked"
+		}
 	} else {
 		key += "\x00other"
 	}

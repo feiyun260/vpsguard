@@ -542,7 +542,7 @@
                 <input type="checkbox" id="tp-suppress-blocked-banned-p0">
                 <span class="trigger-card-body">
                   <strong data-t="tpSuppressBlockedBannedP0Title">静默已拒绝且已实封的 SQL 注入/RCE</strong>
-                  <small data-t="tpSuppressBlockedBannedP0Desc">默认关闭。开启后，仅对新上报中返回 403 或 444 且来源 IP 仍被实封的高危告警生效。永久取证、审计与处置落盘后跳过单条通知，同节点多源扫描达到阈值仍发汇总。</small>
+                  <small data-t="tpSuppressBlockedBannedP0Desc">默认关闭。开启后，仅对新上报中返回 403/444（或仅限 RCE 的纯 GET 越根路径穿越如 /..%2F..%2Fetc%2Fpasswd 且响应体 1–1024B 的 400）且来源 IP 仍被实封的高危告警生效。永久取证、审计与处置落盘后跳过单条通知，同节点多源扫描达到阈值仍发汇总。</small>
                 </span>
               </label>
             </div>

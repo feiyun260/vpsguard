@@ -704,3 +704,40 @@ func TestFeishuFusedBlockedWave(t *testing.T) {
 		t.Errorf("fuse digest falsely implies bans were applied: %s", event)
 	}
 }
+
+func TestRootTraversal400CooldownAndFeishuMessage(t *testing.T) {
+	now := time.Now().UTC()
+	blocked403 := model.Event{
+		Rule: "RCE", Severity: model.P0, TargetIP: "198.51.100.42",
+		Evidence: &model.EventEvidence{Method: "GET", Path: "/index.php?s=invokefunction", Status: 403, Bytes: 146},
+	}
+	confirmed400 := model.Event{
+		Rule: "RCE", Severity: model.P0, TargetIP: "198.51.100.42",
+		Evidence: &model.EventEvidence{Method: "GET", Path: "/static/..%2F..%2F..%2F..%2F..%2F..%2Fetc%2Fpasswd", Status: 400, Bytes: 150},
+	}
+	generic400 := model.Event{
+		Rule: "RCE", Severity: model.P0, TargetIP: "198.51.100.42",
+		Evidence: &model.EventEvidence{Method: "GET", Path: "/index.php?s=invokefunction", Status: 400, Bytes: 150},
+	}
+	if got := Key(blocked403); got != "RCE|blocked|198.51.100.42" {
+		t.Fatalf("403 Key = %q, want RCE|blocked|198.51.100.42", got)
+	}
+	if got := Key(confirmed400); got != "RCE|blocked_400|198.51.100.42" {
+		t.Fatalf("confirmed 400 Key = %q, want RCE|blocked_400|198.51.100.42", got)
+	}
+	if got := Key(generic400); got != "RCE|unconfirmed|198.51.100.42" {
+		t.Fatalf("generic 400 Key = %q, want RCE|unconfirmed|198.51.100.42", got)
+	}
+	// Verify 403, confirmed 400, and generic 400 do not cool down one another for the same IP.
+	last := map[string]time.Time{}
+	selected := Filter([]model.Event{blocked403, confirmed400, generic400}, last, 5*time.Minute, now)
+	if len(selected) != 3 {
+		t.Fatalf("expected all 3 distinct RCE cooldown buckets to pass Filter, got %d", len(selected))
+	}
+	if got := feishuRequestOutcome(confirmed400); got != "服务器返回 400，已拒绝该请求。" {
+		t.Fatalf("confirmed 400 feishuRequestOutcome = %q", got)
+	}
+	if got := feishuRequestOutcome(generic400); got != "服务器返回了 400，无法确认请求已被拦截。" {
+		t.Fatalf("generic 400 feishuRequestOutcome = %q", got)
+	}
+}

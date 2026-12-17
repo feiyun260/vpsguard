@@ -298,6 +298,9 @@ func Key(event model.Event) string {
 	}
 	if event.Severity == model.P0 && (event.Rule == "SQLI" || event.Rule == "RCE") {
 		if event.HasConfirmedHTTPBlock() {
+			if event.Evidence != nil && event.Evidence.Status == 400 {
+				return event.Rule + "|blocked_400|" + event.TargetIP
+			}
 			return event.Rule + "|blocked|" + event.TargetIP
 		}
 		return event.Rule + "|unconfirmed|" + event.TargetIP

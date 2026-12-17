@@ -75,6 +75,65 @@ func TestBlockedP0Suppression(t *testing.T) {
 	}{
 		{name: "403 real ban", status: 403, suppressed: true},
 		{name: "444 real ban RCE", status: 444, suppressed: true, mutate: func(ev *model.Event) { ev.Rule, ev.Ban.Rule = "RCE", "RCE" }},
+		{name: "400 real ban RCE root traversal", status: 400, suppressed: true, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/static/..%2F..%2F..%2F..%2F..%2F..%2Fetc%2Fpasswd"
+			ev.Evidence.Bytes = 150
+		}},
+		{name: "400 real ban RCE root traversal shadow GET", status: 400, suppressed: true, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/..%2f..%2fetc%2fshadow"
+			ev.Evidence.Bytes = 150
+		}},
+		{name: "400 RCE HEAD never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "HEAD"
+			ev.Evidence.Path = "/..%2f..%2fetc%2fshadow"
+			ev.Evidence.Bytes = 150
+		}},
+		{name: "400 RCE zero or missing bytes never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/..%2f..%2fetc%2fpasswd"
+			ev.Evidence.Bytes = 0
+		}},
+		{name: "400 RCE oversized body never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/static/..%2F..%2F..%2Fetc%2Fpasswd"
+			ev.Evidence.Bytes = 2048
+		}},
+		{name: "400 SQLI never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/..%2F..%2Fetc%2Fpasswd"
+		}},
+		{name: "400 RCE non-traversal never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/index.php"
+		}},
+		{name: "400 RCE double-encoded traversal never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/download/%252e%252e%252f%252e%252e%252fetc%252fpasswd"
+		}},
+		{name: "400 RCE POST traversal never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "POST"
+			ev.Evidence.Path = "/..%2F..%2Fetc%2Fpasswd"
+		}},
+		{name: "400 RCE query traversal never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/..%2F..%2Fetc%2Fpasswd?s=invokefunction"
+		}},
+		{name: "400 RCE non-escaping traversal never suppressed", status: 400, mutate: func(ev *model.Event) {
+			ev.Rule, ev.Ban.Rule = "RCE", "RCE"
+			ev.Evidence.Method = "GET"
+			ev.Evidence.Path = "/static/..%2Fetc%2Fpasswd"
+		}},
 		{name: "permanent ban", status: 403, suppressed: true, mutate: func(ev *model.Event) { ev.Ban.Permanent, ev.Ban.ExpiresAt = true, time.Time{} }},
 		{name: "200", status: 200}, {name: "302", status: 302}, {name: "404", status: 404},
 		{name: "429", status: 429}, {name: "500", status: 500}, {name: "missing status"},

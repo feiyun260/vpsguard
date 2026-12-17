@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"net/url"
+	"strings"
+	"time"
+)
 
 // Version is the single source of truth for the VPSGuard release version.
 const Version = "0.7.1"
@@ -80,9 +84,90 @@ type Event struct {
 	Swarm     *ScanSwarmSummary `json:"-"` // Hub notification detail, never accepted from agent JSON
 }
 
-// HasConfirmedHTTPBlock reports the response codes eligible for SQLI/RCE suppression.
+// HasConfirmedHTTPBlock reports the response evidence eligible for SQLI/RCE suppression.
+// HTTP 403 and 444 are accepted directly; HTTP 400 is accepted only for strict, small-body
+// (1..1024B) GET single-decoded root-escaping path-traversal RCE requests ending in etc/passwd or etc/shadow.
 func (ev Event) HasConfirmedHTTPBlock() bool {
-	return ev.Evidence != nil && (ev.Evidence.Status == 403 || ev.Evidence.Status == 444)
+	if ev.Evidence == nil {
+		return false
+	}
+	if ev.Evidence.Status == 403 || ev.Evidence.Status == 444 {
+		return true
+	}
+	return isConfirmedRootTraversal400(ev)
+}
+
+const maxConfirmedTraversal400Bytes = 1024
+
+func isConfirmedRootTraversal400(ev Event) bool {
+	if ev.Rule != "RCE" || ev.Evidence == nil || ev.Evidence.Status != 400 {
+		return false
+	}
+	if ev.Evidence.Method != "GET" {
+		return false
+	}
+	if ev.Evidence.Bytes <= 0 || ev.Evidence.Bytes > maxConfirmedTraversal400Bytes {
+		return false
+	}
+	raw := ev.Evidence.Path
+	if !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "?#\\") || strings.HasSuffix(raw, "...") {
+		return false
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || !strings.HasPrefix(decoded, "/") || strings.ContainsAny(decoded, "?#\\\x00%") || strings.HasSuffix(decoded, "...") {
+		return false
+	}
+	// Enforce strict 3-phase path shape: /(<safe_prefix>/)*(../)+etc/(passwd|shadow)
+	// with dotDotCount > prefixCount (strictly escaping web root on a single URL decode,
+	// no empty/dot/interleaved segments, and exact lowercase terminal target).
+	segs := strings.Split(decoded[1:], "/")
+	if len(segs) < 3 {
+		return false
+	}
+	prefixCount := 0
+	dotDotCount := 0
+	inTraversal := false
+	i := 0
+	for ; i < len(segs); i++ {
+		seg := segs[i]
+		if seg == "" || seg == "." {
+			return false
+		}
+		if seg == ".." {
+			inTraversal = true
+			dotDotCount++
+			continue
+		}
+		if inTraversal {
+			break
+		}
+		if strings.Contains(seg, "..") || !isSafeTraversalSegment(seg) {
+			return false
+		}
+		lowerSeg := strings.ToLower(seg)
+		if strings.Contains(lowerSeg, "invokefunction") || strings.Contains(lowerSeg, "pearcmd") {
+			return false
+		}
+		prefixCount++
+	}
+	if dotDotCount == 0 || dotDotCount <= prefixCount {
+		return false
+	}
+	rem := segs[i:]
+	return len(rem) == 2 && rem[0] == "etc" && (rem[1] == "passwd" || rem[1] == "shadow")
+}
+
+func isSafeTraversalSegment(seg string) bool {
+	if len(seg) == 0 {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // WithoutBanFuseEvidence keeps the event compatible with the legacy wire schema.

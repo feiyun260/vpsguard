@@ -790,3 +790,70 @@ func TestAppendDeployUnverifiedReasonClampsTo2048(t *testing.T) {
 		t.Fatalf("multibyte truncation invalid: len=%d valid=%v", len(got), utf8.ValidString(got))
 	}
 }
+
+func TestWebRootTraversal400BytesBoundaries(t *testing.T) {
+	now := time.Date(2026, 12, 17, 19, 56, 30, 0, time.FixedZone("CST", 8*3600))
+	ts := now.Format("02/Jan/2006:15:04:05 -0700")
+	net := &Network{Config: config.Defaults(), Counters: make(map[string]Counter)}
+
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{
+			name: "150 bytes nginx 400 confirmed",
+			line: `198.51.100.10 - - [` + ts + `] "GET /static/..%2F..%2F..%2F..%2F..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400 150 "-" "curl/8.0"`,
+			want: true,
+		},
+		{
+			name: "1024 bytes cap confirmed",
+			line: `198.51.100.10 - - [` + ts + `] "GET /..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400 1024 "-" "curl/8.0"`,
+			want: true,
+		},
+		{
+			name: "1025 bytes over cap rejected",
+			line: `198.51.100.10 - - [` + ts + `] "GET /..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400 1025 "-" "curl/8.0"`,
+			want: false,
+		},
+		{
+			name: "zero bytes rejected",
+			line: `198.51.100.10 - - [` + ts + `] "GET /..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400 0 "-" "curl/8.0"`,
+			want: false,
+		},
+		{
+			name: "missing bytes field rejected",
+			line: `198.51.100.10 - - [` + ts + `] "GET /..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400`,
+			want: false,
+		},
+		{
+			name: "dash unknown bytes rejected",
+			line: `198.51.100.10 - - [` + ts + `] "GET /..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400 - "-" "curl/8.0"`,
+			want: false,
+		},
+		{
+			name: "overflow bytes rejected",
+			line: `198.51.100.10 - - [` + ts + `] "GET /..%2F..%2Fetc%2Fpasswd HTTP/1.1" 400 999999999999999999999999 "-" "curl/8.0"`,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			events := net.Web(tc.line, now)
+			var rceEv *model.Event
+			for i := range events {
+				if events[i].Rule == RCE {
+					rceEv = &events[i]
+					break
+				}
+			}
+			if rceEv == nil {
+				t.Fatalf("expected RCE event from line: %s", tc.line)
+			}
+			if got := rceEv.HasConfirmedHTTPBlock(); got != tc.want {
+				t.Fatalf("HasConfirmedHTTPBlock() = %v, want %v (evidence=%+v)", got, tc.want, rceEv.Evidence)
+			}
+		})
+	}
+}
