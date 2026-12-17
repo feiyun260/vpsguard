@@ -24,6 +24,50 @@ import (
 )
 
 func TestHeartbeatClosesTimedOutHTTP2Socket(t *testing.T) {
+	testHeartbeatClosesTimedOutHTTP2Socket(t, false)
+}
+
+func TestHeartbeatDefaultALPNClosesTimedOutHTTP2Socket(t *testing.T) {
+	testHeartbeatClosesTimedOutHTTP2Socket(t, true)
+}
+
+func TestHubDialTLSALPN(t *testing.T) {
+	server := newHubTestServer(t, "example.invalid", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	for _, test := range []struct {
+		name   string
+		protos []string
+		want   string
+	}{
+		{name: "default", want: "h2"},
+		{name: "explicit", protos: []string{"http/1.1"}, want: "http/1.1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dialer := newHubDialer()
+			dialer.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			}
+			dialer.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			transport := dialer.client(heartbeatTimeout).Transport.(*http.Transport)
+			transport.TLSClientConfig = &tls.Config{RootCAs: roots, NextProtos: test.protos}
+			// 直接调用 TLS 拨号钩子，独立检查该钩子自己的 ALPN 配置。
+			conn, err := transport.DialTLSContext(t.Context(), "tcp", "example.invalid:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if got := conn.(*tls.Conn).ConnectionState().NegotiatedProtocol; got != test.want {
+				t.Fatalf("negotiated ALPN %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func testHeartbeatClosesTimedOutHTTP2Socket(t *testing.T, defaultALPN bool) {
+	t.Helper()
 	started := make(chan string, 2)
 	closed := make(chan string, 2)
 	recovered := make(chan string, 1)
@@ -32,6 +76,10 @@ func TestHeartbeatClosesTimedOutHTTP2Socket(t *testing.T) {
 			t.Errorf("expected HTTP/2, got %s", r.Proto)
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/probe" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.URL.Path == "/hold/api/v1/heartbeat" || r.URL.Path == "/timeout/api/v1/heartbeat" {
 			started <- r.RemoteAddr
 			<-r.Context().Done()
@@ -52,10 +100,28 @@ func TestHeartbeatClosesTimedOutHTTP2Socket(t *testing.T) {
 	defer server.Close()
 
 	client := newHubDialer().client(heartbeatTimeout)
-	client.Transport.(*http.Transport).TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	transport := client.Transport.(*http.Transport)
+	transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	if defaultALPN {
+		roots := x509.NewCertPool()
+		roots.AddCert(server.Certificate())
+		transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	}
 	defer client.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	probe, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/probe", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2 response, got %s", resp.Proto)
+	}
 	send := func(ctx context.Context, path string) error {
 		_, _, err := postHeartbeat(ctx, client, config.Hub{URL: server.URL + path}, model.Heartbeat{})
 		return err
@@ -230,6 +296,55 @@ func TestHubDialWhenAllEdgesCooling(t *testing.T) {
 	}
 }
 
+func TestHubDialWithoutDeadline(t *testing.T) {
+	const address = "198.51.100.1:80"
+	dialer := newHubDialer()
+	dialer.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, ok := ctx.Deadline(); ok {
+			return nil, errors.New("unexpected dial deadline")
+		}
+		client, peer := net.Pipe()
+		t.Cleanup(func() { _ = peer.Close() })
+		return client, nil
+	}
+	conn, err := dialer.dialContext(context.WithoutCancel(t.Context()), "tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+}
+
+func TestHubDialExhaustedBudgetDoesNotCoolUntriedEdges(t *testing.T) {
+	const address = "example.invalid:80"
+	dialer := newHubDialer()
+	dialer.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")}, nil
+	}
+	attempts := 0
+	dialer.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		attempts++
+		return nil, context.DeadlineExceeded
+	}
+	// 模拟绝对截止时间刚过，但父 context 的定时器尚未发布 Err。
+	ctx := hubElapsedDeadline{Context: t.Context(), deadline: time.Now().Add(-time.Nanosecond)}
+	if _, err := dialer.dialContext(ctx, "tcp", address); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected exhausted budget, got %v", err)
+	}
+	if attempts != 0 || len(dialer.bad) != 0 {
+		t.Fatalf("attempts=%d, cooled=%d after budget expired", attempts, len(dialer.bad))
+	}
+}
+
+type hubElapsedDeadline struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c hubElapsedDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+
 func TestHubConcurrentFailuresReleaseConnections(t *testing.T) {
 	const requests = 8
 	started := make(chan struct{}, requests)
@@ -293,7 +408,10 @@ func newHubTestServer(t *testing.T, host string, handler http.Handler) *httptest
 	}
 	server := httptest.NewUnstartedServer(handler)
 	server.EnableHTTP2 = true
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: signer}}}
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: signer}},
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	return server

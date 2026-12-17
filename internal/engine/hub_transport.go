@@ -65,10 +65,13 @@ func (d *hubEdgeDialer) client(timeout time.Duration) *http.Client {
 		if err != nil {
 			return nil, err
 		}
-		// net/http 已完成 ALPN 配置。证书与 SNI 始终使用原始主机名。
+		// 自定义 TLS 拨号负责握手。证书与 SNI 使用原始主机名。
 		cfg := &tls.Config{}
 		if transport.TLSClientConfig != nil {
 			cfg = transport.TLSClientConfig.Clone()
+		}
+		if transport.ForceAttemptHTTP2 && len(cfg.NextProtos) == 0 {
+			cfg.NextProtos = []string{"h2", "http/1.1"}
 		}
 		if cfg.ServerName == "" {
 			cfg.ServerName, _, _ = net.SplitHostPort(address)
@@ -107,12 +110,24 @@ func (d *hubEdgeDialer) dialContext(ctx context.Context, network, address string
 	ips = d.candidates(address, ips, time.Now())
 	var dialErr error
 	for i, ip := range ips {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		// 为剩余候选保留时间，避免单个 TCP 黑洞吞掉拨号预算。
-		deadline, _ := ctx.Deadline()
-		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(ips)-i))
+		attempt := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			// 给剩余地址分摊预算，小份额最多补足至 10ms。
+			share := remaining / time.Duration(len(ips)-i)
+			attempt, cancel = context.WithTimeout(ctx, min(remaining, max(share, 10*time.Millisecond)))
+		}
+		if err := attempt.Err(); err != nil {
+			cancel()
+			return nil, err
+		}
 		conn, err := d.dial(attempt, network, net.JoinHostPort(ip.String(), port))
 		cancel()
 		edge := hubEdge{address, ip}
