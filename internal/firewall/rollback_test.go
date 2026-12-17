@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/detector"
+	"vpsguard/internal/model"
+	"vpsguard/internal/store"
 )
 
 func openGuardedTest(dir string, cfg config.Firewall, dry bool, hosts []string) (*Manager, error) {
@@ -22,6 +25,140 @@ func openGuardedTest(dir string, cfg config.Firewall, dry bool, hosts []string) 
 		m.bootID = func() (string, error) { return "test-boot", nil }
 	}
 	return m, err
+}
+
+func TestSteadyBansUseTTL(t *testing.T) {
+	cfg := config.Defaults().Firewall
+	cfg.DryRun, cfg.Backend = false, "iptables"
+	dir := t.TempDir()
+	fw := &memoryFirewall{active: map[netip.Addr]bool{}}
+	management := netip.MustParseAddr("192.0.2.99")
+	open := func() *Manager {
+		t.Helper()
+		m, err := openGuardedTest(dir, cfg, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.selectBackend = func(context.Context, string) (Firewall, error) { return fw, nil }
+		m.resolve = func(string) (Firewall, error) { return fw, nil }
+		m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) {
+			return map[netip.Addr]bool{management: true}, nil
+		}
+		m.arm = func(context.Context, string, string) error {
+			return errors.New("steady bans must not need a timer")
+		}
+		return m
+	}
+
+	ctx := t.Context()
+	now := time.Now().UTC()
+	m := open()
+	if ban, _, err := m.Ban(ctx, management.String(), "REMOTE_BAN", "", time.Hour, now); !errors.Is(err, ErrProtected) || ban != nil || fw.bans != 0 {
+		t.Fatalf("management SSH peer was not protected: ban=%+v err=%v writes=%d", ban, err, fw.bans)
+	}
+	checks := 0
+	m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) {
+		checks++
+		if checks == 1 {
+			return nil, nil
+		}
+		return map[netip.Addr]bool{management: true}, nil
+	}
+	if ban, _, err := m.Ban(ctx, management.String(), detector.SSHBrute, "", time.Hour, now); !errors.Is(err, ErrProtected) || ban != nil || fw.bans != 0 || len(m.Active()) != 0 {
+		t.Fatalf("SSH session appearing during the ban was not protected: ban=%+v err=%v writes=%d active=%v", ban, err, fw.bans, m.Active())
+	}
+	m = open()
+	for _, tt := range []struct {
+		ip, rule string
+		ttl      time.Duration
+	}{
+		{"192.0.2.10", detector.SSHBrute, time.Hour},
+		{"192.0.2.11", "REMOTE_BAN", 24 * time.Hour},
+	} {
+		ban, _, err := m.Ban(ctx, tt.ip, tt.rule, "", tt.ttl, now)
+		if err != nil || ban == nil || ban.DryRun || !ban.ExpiresAt.Equal(now.Add(tt.ttl)) {
+			t.Fatalf("%s: ban=%+v err=%v", tt.rule, ban, err)
+		}
+	}
+	var saved registry
+	if err := store.Read(m.path, &saved); err != nil || len(saved.Pending) != 0 {
+		t.Fatalf("steady bans left rollback receipts on disk: %v, %v", saved.Pending, err)
+	}
+	for _, step := range []struct {
+		elapsed time.Duration
+		active  int
+	}{
+		{confirmationWindow + time.Second, 2},
+		{time.Hour - time.Nanosecond, 2},
+		{time.Hour, 1},
+		{24 * time.Hour, 0},
+	} {
+		m = open()
+		if err := m.Reap(ctx, now.Add(step.elapsed)); err != nil || len(fw.active) != step.active || len(m.Active()) != step.active {
+			t.Fatalf("after %s: kernel=%v registry=%v err=%v", step.elapsed, fw.active, m.Active(), err)
+		}
+	}
+}
+
+func TestLegacyMixedBatchKeepsSteadyBans(t *testing.T) {
+	for _, action := range []string{"timer", "reap", "confirm"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now().UTC()
+			dir := t.TempDir()
+			cfg := config.Defaults().Firewall
+			cfg.DryRun, cfg.Backend = false, "iptables"
+			fw := &memoryFirewall{active: map[netip.Addr]bool{}}
+			const automatic, remote, manual, permanent = "192.0.2.20", "192.0.2.21", "192.0.2.22", "192.0.2.23"
+			receipt := Receipt{ID: strings.Repeat("a", 32), Deadline: now.Add(confirmationWindow), Boot: "test-boot"}
+			state := registry{Active: map[string]model.Ban{}, Pending: map[string]Receipt{}}
+			for ip, rule := range map[string]string{automatic: detector.SSHBrute, remote: "REMOTE_BAN", manual: ManualBanRule, permanent: "REMOTE_BAN"} {
+				ban := model.Ban{IP: ip, Rule: rule, Backend: "iptables", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+				if ip == permanent {
+					ban.Permanent, ban.ExpiresAt = true, time.Time{}
+				}
+				state.Active[ip], state.Pending[ip] = ban, receipt
+				fw.active[netip.MustParseAddr(ip)] = true
+			}
+			if err := store.Write(filepath.Join(dir, "bans.json"), state); err != nil {
+				t.Fatal(err)
+			}
+			m, err := openGuardedTest(dir, cfg, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.resolve = func(string) (Firewall, error) { return fw, nil }
+			m.selectBackend = func(context.Context, string) (Firewall, error) { return fw, nil }
+			m.guard.Peers = func(context.Context) (map[netip.Addr]bool, error) { return nil, nil }
+			pending := m.Pending()
+			if len(pending) != 2 || pending[manual] != receipt || pending[permanent] != receipt {
+				t.Fatalf("unexpected receipts after open: %v", pending)
+			}
+			switch action {
+			case "timer":
+				err = m.rollback(ctx, receipt.ID)
+			case "reap":
+				err = m.Reap(ctx, receipt.Deadline)
+			case "confirm":
+				err = m.Confirm(receipt.ID, now)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			confirmed := action == "confirm"
+			var saved registry
+			if err := store.Read(m.path, &saved); err != nil || len(saved.Pending) != 0 {
+				t.Fatalf("unexpected persisted receipts: %v, %v", saved.Pending, err)
+			}
+			for ip, original := range state.Active {
+				want := confirmed || ip == automatic || ip == remote
+				got, exists := saved.Active[ip]
+				if fw.active[netip.MustParseAddr(ip)] != want || exists != want || (exists && got != original) {
+					t.Fatalf("%s: kernel=%v recorded=%+v exists=%v want=%v", ip, fw.active, got, exists, want)
+				}
+			}
+		})
+	}
 }
 
 func TestIndependentRollbackOnlyPending(t *testing.T) {
@@ -41,7 +178,7 @@ func TestIndependentRollbackOnlyPending(t *testing.T) {
 	}
 	ctx := t.Context()
 	ban := func(m *Manager, ip string) string {
-		if b, _, e := m.Ban(ctx, ip, "TEST", "", time.Hour, time.Now()); e != nil || b == nil || b.DryRun {
+		if b, _, e := m.Ban(ctx, ip, ManualBanRule, "", time.Hour, time.Now()); e != nil || b == nil || b.DryRun {
 			t.Fatalf("ban %v %v", b, e)
 		}
 		return m.Pending()[ip].ID
@@ -105,7 +242,7 @@ func TestNoWatchdogNeverMutates(t *testing.T) {
 		case "readback":
 			m.armed = func(context.Context, string) error { return errors.New("failed") }
 		}
-		b, _, err := m.Ban(t.Context(), "192.0.2.99", "TEST", "", time.Hour, time.Now())
+		b, _, err := m.Ban(t.Context(), "192.0.2.99", ManualBanRule, "", time.Hour, time.Now())
 		if err == nil || b == nil || !b.DryRun || !m.Dry() || fw.bans != 0 || len(m.Active()) != 0 {
 			t.Fatalf("%s: %v %v", stage, b, err)
 		}
@@ -145,7 +282,7 @@ func TestRebootedPendingRevokedEvenInDryRun(t *testing.T) {
 	now := time.Now().UTC()
 	// A live ban arms a pending batch and records the boot ID at arm time.
 	m := openLive()
-	if b, _, err := m.Ban(ctx, "192.0.2.60", "TEST", "", time.Hour, now); err != nil || b == nil || b.DryRun {
+	if b, _, err := m.Ban(ctx, "192.0.2.60", ManualBanRule, "", time.Hour, now); err != nil || b == nil || b.DryRun {
 		t.Fatalf("live ban failed: %v %v", b, err)
 	}
 	if len(m.Pending()) != 1 || len(fw.active) != 1 {
@@ -228,18 +365,14 @@ func TestPermanentUpgradeNeedsIndependentRollback(t *testing.T) {
 		return m
 	}
 	now := time.Now().UTC()
-	// Seed a confirmed limited ban.
+	// Seed a steady timed ban.
 	m := open()
 	first, _, err := m.Ban(ctx, "198.51.100.96", "REMOTE_BAN", "scanner", time.Hour, now)
 	if err != nil || first == nil {
 		t.Fatal(err)
 	}
-	firstID := m.Pending()[first.IP].ID
-	if err := m.Confirm(firstID, now); err != nil {
-		t.Fatal(err)
-	}
 	if len(m.Pending()) != 0 {
-		t.Fatalf("confirmed ban should have no pending, got %v", m.Pending())
+		t.Fatalf("timed remote ban should have no pending, got %v", m.Pending())
 	}
 	// Upgrading to permanent in a fresh manager must arm its own rollback batch.
 	up := open()
@@ -248,8 +381,8 @@ func TestPermanentUpgradeNeedsIndependentRollback(t *testing.T) {
 		t.Fatalf("upgrade failed: %+v %v", upgraded, err)
 	}
 	pid := up.Pending()[upgraded.IP].ID
-	if pid == "" || pid == firstID {
-		t.Fatalf("upgrade must arm a fresh rollback batch, got %q vs %q", pid, firstID)
+	if pid == "" {
+		t.Fatal("permanent upgrade must arm a rollback batch")
 	}
 	// An unconfirmed upgrade is revoked by its rollback batch.
 	if err := open().rollback(ctx, pid); err != nil || len(fw.active) != 0 || len(open().Active()) != 0 {
@@ -272,8 +405,8 @@ func TestPermanentUpgradeForcesNewBatchOnSameManager(t *testing.T) {
 	m.resolve = func(string) (Firewall, error) { return fw, nil }
 
 	now := time.Now().UTC()
-	// A limited ban arms batch A on this same Manager.
-	limited, _, err := m.Ban(ctx, "198.51.100.97", "REMOTE_BAN", "scanner", time.Hour, now)
+	// A local manual ban arms batch A on this same Manager.
+	limited, _, err := m.Ban(ctx, "198.51.100.97", ManualBanRule, "scanner", time.Hour, now)
 	if err != nil || limited == nil {
 		t.Fatal(err)
 	}
@@ -305,7 +438,7 @@ func TestConfirmRejectsCrossBoot(t *testing.T) {
 	m.resolve = func(string) (Firewall, error) { return fw, nil }
 
 	now := time.Now().UTC()
-	if _, _, err := m.Ban(ctx, "198.51.100.98", "REMOTE_BAN", "scanner", time.Hour, now); err != nil {
+	if _, _, err := m.Ban(ctx, "198.51.100.98", ManualBanRule, "scanner", time.Hour, now); err != nil {
 		t.Fatal(err)
 	}
 	id := m.Pending()["198.51.100.98"].ID

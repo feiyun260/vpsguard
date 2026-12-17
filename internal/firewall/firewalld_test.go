@@ -204,7 +204,7 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	manager := open(false)
 	ip := netip.MustParseAddr("192.0.2.31")
 	rules := []string{richRule(ip)}
-	if ban, _, err := manager.Ban(ctx, ip.String(), "TEST", "test", time.Hour, now); err != nil || ban == nil {
+	if ban, _, err := manager.Ban(ctx, ip.String(), "REMOTE_BAN", "test", time.Hour, now); err != nil || ban == nil {
 		t.Fatalf("seed runtime rule: %v", err)
 	}
 	drop := func() {
@@ -239,8 +239,11 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 		t.Fatalf("reconciliation bypassed fresh SSH check: %v", err)
 	}
 	manager = open(false)
-	if err := manager.Reap(ctx, now.Add(time.Minute)); err != nil || !present() {
-		t.Fatalf("reload repair: %v", err)
+	manager.arm = func(context.Context, string, string) error {
+		return errors.New("timed remote repair must not need a timer")
+	}
+	if err := manager.Reap(ctx, now.Add(3*time.Minute)); err != nil || !present() || len(manager.Pending()) != 0 {
+		t.Fatalf("reload repair: pending=%v err=%v", manager.Pending(), err)
 	}
 	legacy := legacyRichSSH(ip)
 	mock.rules["inactive"] = map[string]bool{legacy: true}
@@ -268,7 +271,7 @@ func TestReapRepairsFirewalldReloadAndPreservesRebootEscape(t *testing.T) {
 	drop()
 	boot = "second-boot"
 	manager = open(false)
-	if err := manager.Reap(ctx, now.Add(2*time.Minute)); err != nil || len(manager.Active()) != 0 ||
+	if err := manager.Reap(ctx, now.Add(4*time.Minute)); err != nil || len(manager.Active()) != 0 ||
 		present() || len(open(false).Active()) != 0 {
 		t.Fatalf("old runtime rules were resurrected after reboot: %v", err)
 	}

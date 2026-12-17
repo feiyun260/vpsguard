@@ -20,6 +20,8 @@ const (
 	// PermanentTTL marks an explicit non-expiring ban (still removable via Unban/Cleanup
 	// and automatically revoked if the IP later matches an allowlist or active SSH session).
 	PermanentTTL time.Duration = -1
+	// ManualBanRule identifies the local CLI in persisted ban records.
+	ManualBanRule = "MANUAL_BAN"
 )
 
 var (
@@ -34,6 +36,12 @@ type registry struct {
 	Recent        []time.Time          `json:"recent"`
 	Fused         bool                 `json:"fused"`
 	FirewalldBoot string               `json:"firewalld_boot,omitempty"`
+}
+
+// Timed probe and Hub bans carry a rule name distinct from the local CLI.
+// Records missing a rule or an expiry keep the independent rollback safeguard.
+func usesTTLOnly(ban model.Ban) bool {
+	return !ban.Permanent && !ban.ExpiresAt.IsZero() && ban.Rule != "" && ban.Rule != ManualBanRule
 }
 
 type Manager struct {
@@ -83,8 +91,14 @@ func Open(dir string, cfg config.Firewall, forceDry bool, selfHosts []string) (*
 		m.state.Pending = make(map[string]Receipt)
 	}
 	for ip, r := range m.state.Pending {
-		if ban, ok := m.state.Active[ip]; !ok || ban.IP != ip || !validBatch(r.ID) || r.Deadline.IsZero() {
+		ban, ok := m.state.Active[ip]
+		if !ok || ban.IP != ip || !validBatch(r.ID) || r.Deadline.IsZero() {
 			return nil, errors.New("invalid pending rollback")
+		}
+		// The agent and the independent timer both load through Open. Discard
+		// legacy timed receipts without changing the underlying ban or expiry.
+		if usesTTLOnly(ban) {
+			delete(m.state.Pending, ip)
 		}
 	}
 	if m.state.Simulate {
@@ -259,23 +273,31 @@ func (m *Manager) Ban(ctx context.Context, raw, rule, reason string, ttl time.Du
 	if _, err := m.guard.Check(ctx, ban.IP, true); err != nil {
 		return nil, nil, err
 	}
-	if err := m.armBatch(ctx); err != nil {
-		ban.DryRun = true
-		return &ban, nil, err
+	requiresConfirmation := !usesTTLOnly(ban)
+	if requiresConfirmation {
+		if err := m.armBatch(ctx); err != nil {
+			ban.DryRun = true
+			return &ban, nil, err
+		}
+		m.state.Pending[ban.IP] = m.batch
+	} else {
+		// An expired record can be replaced before Reap removes its receipt.
+		delete(m.state.Pending, ban.IP)
 	}
 	ban.Backend = target.Name()
-	m.state.Pending[ban.IP] = m.batch
 	m.state.Recent = append(m.state.Recent, now)
 	m.state.Active[ban.IP] = ban
-	// Persist the rollback record before invoking a kernel mutation.
+	// Persist the ban and any rollback receipt before invoking a kernel mutation.
 	if err := store.Write(m.path, m.state); err != nil {
 		m.Suspend(err)
 		return nil, nil, err
 	}
 	// Recheck as close to the IP rule mutation as the backend permits.
 	before := func() error {
-		if err := m.checkArmed(ctx, m.batch); err != nil {
-			return err
+		if requiresConfirmation {
+			if err := m.checkArmed(ctx, m.batch); err != nil {
+				return err
+			}
 		}
 		_, err := m.guard.Check(ctx, ban.IP, true)
 		return err

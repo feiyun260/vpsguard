@@ -231,8 +231,12 @@ func (m *Manager) newBatch(ctx context.Context) error {
 	return m.checkArmed(ctx, m.batch)
 }
 
-// A missing runtime firewalld rule must not be reinstalled without protection.
+// Restoring a manual or permanent firewalld rule requires rollback protection.
+// Timed probe and Hub bans retain their original TTL when restored.
 func (m *Manager) protectRepair(ctx context.Context, ip string) error {
+	if usesTTLOnly(m.state.Active[ip]) {
+		return nil
+	}
 	if r, ok := m.state.Pending[ip]; ok {
 		return m.checkArmed(ctx, r)
 	}

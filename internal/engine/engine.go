@@ -618,9 +618,9 @@ func Manage(ctx context.Context, cfg config.Config, action, ip, reason string, t
 	switch action {
 	case "ban":
 		var fuse *model.Event
-		ban, fuse, err = m.Ban(ctx, ip, "MANUAL_BAN", reason, ttl, now)
+		ban, fuse, err = m.Ban(ctx, ip, firewall.ManualBanRule, reason, ttl, now)
 		if ban != nil {
-			event := detector.Event(now, "MANUAL_BAN", model.P2, ban.IP, reason)
+			event := detector.Event(now, firewall.ManualBanRule, model.P2, ban.IP, reason)
 			event.Ban, event.NodeID = ban, cfg.NodeID
 			events = append(events, event)
 		}
