@@ -22,15 +22,11 @@ import (
 
 const heartbeatTimeout = 12 * time.Second
 
-// 跨轮复用，初始化后不再修改。事件与命令回执继续使用原连接池。
-var heartbeatClient = newHeartbeatClient(heartbeatTimeout)
-
-func newHeartbeatClient(timeout time.Duration) *http.Client {
-	client := notify.Client()
-	client.Timeout = timeout
-	client.Transport = http.DefaultTransport.(*http.Transport).Clone()
-	return client
-}
+// 心跳和其他 Hub 请求各自复用连接池，共享失败边缘记录。
+var (
+	heartbeatClient = newHeartbeatClient(heartbeatTimeout)
+	hubReportClient = hubDialer.client(notify.Client().Timeout)
+)
 
 func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Time) error {
 	channel := make(chan error, 1)
@@ -39,7 +35,7 @@ func Deliver(ctx context.Context, cfg config.Config, report Report, now time.Tim
 	}()
 	var hubErr error
 	if cfg.Hub.URL != "" {
-		client := notify.Client()
+		client := hubReportClient
 		hbResp, fuseEvidence, syncErr := heartbeatAndSyncAllowlist(ctx, cfg, report.Bans, report.DryRun)
 		hubErr = errors.Join(hubErr, syncErr)
 		// 普通检测与只读巡检同轮累加时仍遵守 Hub 每批上限。
@@ -172,9 +168,10 @@ func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb 
 	}
 	request.Header.Set("Authorization", "Bearer "+hub.WriteToken)
 	request.Header.Set("Content-Type", "application/json")
+	request, discard := traceHubConn(request, client)
 	response, err := client.Do(request)
 	if err != nil {
-		client.CloseIdleConnections()
+		discard(err)
 		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat transport failed")
 	}
 	resetPool := false
@@ -196,13 +193,13 @@ func postHeartbeat(ctx context.Context, client *http.Client, hub config.Hub, hb 
 	}
 	const maxBody = 256 << 10
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
+	if err != nil {
+		discard(err)
+		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat response read failed")
+	}
 	if len(body) > maxBody {
 		resetPool = true
 		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat response exceeds 256 KiB")
-	}
-	if err != nil {
-		resetPool = true
-		return model.HeartbeatResponse{}, false, errors.New("hub /api/v1/heartbeat response read failed")
 	}
 	var resp model.HeartbeatResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -317,8 +314,10 @@ func post(ctx context.Context, client *http.Client, hub config.Hub, path string,
 	}
 	request.Header.Set("Authorization", "Bearer "+hub.WriteToken)
 	request.Header.Set("Content-Type", "application/json")
+	request, discard := traceHubConn(request, client)
 	response, err := client.Do(request)
 	if err != nil {
+		discard(err)
 		return 0, false, fmt.Errorf("hub %s transport failed", path)
 	}
 	defer response.Body.Close()
