@@ -14,18 +14,9 @@ func (h *Hub) handleBatchActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate batch actions
-	resp := h.createBatchActions(req)
-
-	// Update the placeholder "batch-action" actor with real actor from request context
 	actor := retentionActor(h, r)
-	if actor != "batch-action" && resp.Succeeded > 0 {
-		// Re-write the audit entry with correct actor
-		h.appendAudit("security", "BATCH_ACTION_REQUESTED", actor, clientIP(r, h.cfg.Hub.TrustProxy),
-			"success", "batch")
-	}
+	resp := h.createBatchActionsWithActor(req, actor, clientIP(r, h.cfg.Hub.TrustProxy))
 
-	// Return response
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)

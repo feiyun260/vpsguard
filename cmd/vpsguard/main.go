@@ -273,7 +273,15 @@ func agent(ctx context.Context, cfg config.Config, once, dry bool, out, stderr i
 		}
 	}
 	for ctx.Err() == nil {
-		report, err := engine.Round(ctx, cfg, dry, time.Now())
+		var (
+			report engine.Report
+			err    error
+		)
+		if once {
+			report, err = engine.RoundOnce(ctx, cfg, dry, time.Now())
+		} else {
+			report, err = engine.Round(ctx, cfg, dry, time.Now())
+		}
 		if once || len(report.Events) != 0 {
 			err = errors.Join(err, json.NewEncoder(out).Encode(report))
 		}

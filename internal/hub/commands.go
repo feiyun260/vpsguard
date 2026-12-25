@@ -25,19 +25,12 @@ const (
 	maxRecentCmdsView = 60
 )
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
 func isHubProtectedIP(raw string) bool {
 	ip, err := netip.ParseAddr(raw)
 	if err != nil || ip.Zone() != "" {
 		return true
 	}
-	ip = ip.Unmap()
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified() || cgnatPrefix.Contains(ip) {
-		return true
-	}
-	return false
+	return model.IsProtectedIP(ip)
 }
 
 var hubWebWorkerOwners = map[string]bool{
@@ -300,9 +293,12 @@ func (h *Hub) createNodeAction(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:   now.Add(commandTTLWindow),
 		Status:      "pending",
 	}
-	next := append(slices.Clone(h.commands), cmd)
-	if len(next) > maxStoredCommands {
-		next = next[len(next)-maxStoredCommands:]
+	next := slices.Clone(h.commands)
+	next, ok := appendCommandWithCap(next, cmd)
+	if !ok {
+		h.cmdMu.Unlock()
+		http.Error(w, "command queue is full of pending commands", http.StatusServiceUnavailable)
+		return
 	}
 	if err := h.atomicWriteJSON("commands", "commands.json", next); err != nil {
 		h.cmdMu.Unlock()
@@ -433,42 +429,45 @@ type BatchActionResponse struct {
 	Skipped   int                 `json:"skipped"`
 }
 
-// createBatchActions generates and queues multiple NodeCommand objects.
-// Returns BatchActionResponse with per-node results.
-// Called by: handlers_batch.go createBatchAction HTTP handler.
+// createBatchActions preserves the test-friendly entry point with default actor.
 func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
+	return h.createBatchActionsWithActor(req, "batch-action", "0.0.0.0")
+}
+
+// createBatchActionsWithActor generates and persists multiple NodeCommand objects
+// atomically (rolling back memory state if disk write fails) and records a single
+// security audit entry attributed to the real actor and source IP.
+func (h *Hub) createBatchActionsWithActor(req BatchActionRequest, actor, sourceIP string) *BatchActionResponse {
+	if actor == "" {
+		actor = "batch-action"
+	}
+	if sourceIP == "" {
+		sourceIP = "0.0.0.0"
+	}
+	reqErr := func(msg string) *BatchActionResponse {
+		h.appendAudit("security", "BATCH_ACTION_REQUESTED", actor, sourceIP,
+			"failure", fmt.Sprintf("action=%s target_ip=%s err=%s", sanitizeAudit(strings.TrimSpace(req.Action), 32), sanitizeAudit(strings.TrimSpace(req.TargetIP), 64), sanitizeAudit(msg, 120)))
+		return &BatchActionResponse{
+			Results: []BatchActionResult{{Status: "error", Message: msg}},
+			Failed:  1,
+		}
+	}
 	// Step 1: Validate action
 	action := strings.TrimSpace(req.Action)
 	if action != "ban" && action != "unban" {
-		return &BatchActionResponse{
-			Results: []BatchActionResult{
-				{Status: "error", Message: "action must be ban or unban"},
-			},
-		}
+		return reqErr("action must be ban or unban")
 	}
 
 	// Step 2: Validate target IP
 	ipRaw := strings.TrimSpace(req.TargetIP)
 	if !validIP(ipRaw) {
-		return &BatchActionResponse{
-			Results: []BatchActionResult{
-				{Status: "error", Message: "invalid target_ip"},
-			},
-		}
+		return reqErr("invalid target_ip")
 	}
 	if action == "ban" && isHubProtectedIP(ipRaw) {
-		return &BatchActionResponse{
-			Results: []BatchActionResult{
-				{Status: "error", Message: "target_ip is protected (loopback/private/reserved)"},
-			},
-		}
+		return reqErr("target_ip is protected (loopback/private/reserved)")
 	}
 	if action == "ban" && h.isAllowlistedIP(ipRaw) {
-		return &BatchActionResponse{
-			Results: []BatchActionResult{
-				{Status: "error", Message: "target_ip is in Hub allowlist"},
-			},
-		}
+		return reqErr("target_ip is in Hub allowlist")
 	}
 
 	// Step 3: Validate & normalize TTL (only for ban)
@@ -479,14 +478,9 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 		} else if strings.EqualFold(ttl, "permanent") {
 			ttl = "permanent"
 		} else {
-			// Try to parse as duration
 			d, err := time.ParseDuration(ttl)
 			if err != nil || d < 5*time.Minute || d > 720*time.Hour {
-				return &BatchActionResponse{
-					Results: []BatchActionResult{
-						{Status: "error", Message: "ttl must be between 5m and 720h, or permanent"},
-					},
-				}
+				return reqErr("ttl must be between 5m and 720h, or permanent")
 			}
 		}
 	} else {
@@ -498,11 +492,7 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 	// Step 4: Resolve target nodes
 	nodes, err := h.resolveNodesForBatch(req.NodeIDs, req.GroupID)
 	if err != nil {
-		return &BatchActionResponse{
-			Results: []BatchActionResult{
-				{Status: "error", Message: err.Error()},
-			},
-		}
+		return reqErr(err.Error())
 	}
 
 	// Step 5: Prepare node snapshot for iteration
@@ -510,7 +500,6 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 	h.mu.Lock()
 	nodeMap := make(map[string]Node)
 	for k, v := range h.state.Nodes {
-		// Deep copy Bans slice to avoid race condition with concurrent modifications
 		v.Bans = append([]model.Ban{}, v.Bans...)
 		nodeMap[k] = v
 	}
@@ -522,6 +511,8 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 
 	h.cmdMu.Lock()
 	h.expireCommandsLocked(now)
+	oldCommands := slices.Clone(h.commands)
+	queuedIndices := make([]int, 0, len(nodes))
 
 	for _, nodeID := range nodes {
 		node, exists := nodeMap[nodeID]
@@ -535,13 +526,12 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 			continue
 		}
 
-		// Step 6a: Check for already-banned IP (only for ban action)
+		// Step 6a: Check for active (non-dry-run, non-expired) ban
 		if action == "ban" {
-			existingBan := findBanForIP(node.Bans, ipRaw)
+			existingBan := findActiveBanForIP(node.Bans, ipRaw, now)
 			if existingBan != nil {
-				isPermanent := existingBan.ExpiresAt.IsZero()
+				isPermanent := existingBan.Permanent || existingBan.ExpiresAt.IsZero()
 
-				// If requesting permanent and not already permanent, offer upgrade path
 				if strings.EqualFold(ttl, "permanent") && !isPermanent {
 					results = append(results, BatchActionResult{
 						NodeID:  nodeID,
@@ -552,7 +542,6 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 					continue
 				}
 
-				// Already banned with same or stricter TTL
 				expiresStr := "permanently"
 				if !isPermanent {
 					expiresStr = fmt.Sprintf("until %s", existingBan.ExpiresAt.Format(time.RFC3339))
@@ -586,7 +575,16 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 			continue
 		}
 
-		// Step 6c: Generate new command
+		// Step 6c: Generate new command while preserving pending queue capacity
+		if !h.ensureCommandCapacityLocked() {
+			results = append(results, BatchActionResult{
+				NodeID:  nodeID,
+				Status:  "error",
+				Message: "command queue is full of pending commands",
+			})
+			failed++
+			continue
+		}
 		cmdID, err := newCommandID()
 		if err != nil {
 			results = append(results, BatchActionResult{
@@ -604,16 +602,13 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 			TargetIP:    ipRaw,
 			TTL:         ttl,
 			Reason:      reason,
-			RequestedBy: "batch-action", // Will be overridden in HTTP handler with real actor
+			RequestedBy: actor,
 			CreatedAt:   now,
 			ExpiresAt:   now.Add(commandTTLWindow),
 			Status:      "pending",
 		}
 		h.commands = append(h.commands, cmd)
-		if len(h.commands) > maxStoredCommands {
-			h.commands = h.commands[len(h.commands)-maxStoredCommands:]
-		}
-
+		queuedIndices = append(queuedIndices, len(results))
 		results = append(results, BatchActionResult{
 			NodeID:  nodeID,
 			Status:  "queued",
@@ -623,19 +618,41 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 		succeeded++
 	}
 
-	// Step 7: Persist commands
-	if err := h.atomicWriteJSON("commands", "commands.json", h.commands); err != nil {
-		h.cmdMu.Unlock()
-		// If persistence fails, we still return results but log the error
-		logError(fmt.Errorf("batch actions: persist commands failed: %w", err))
-	} else {
-		h.cmdMu.Unlock()
+	// Step 7: Persist commands (roll back memory state if write fails)
+	if len(queuedIndices) > 0 {
+		if err := h.atomicWriteJSON("commands", "commands.json", h.commands); err != nil {
+			h.commands = oldCommands
+			h.cmdMu.Unlock()
+			logError(fmt.Errorf("batch actions: persist commands failed: %w", err))
+			for _, idx := range queuedIndices {
+				results[idx].Status = "error"
+				results[idx].Message = "failed to persist commands"
+				results[idx].Command = nil
+			}
+			failed += succeeded
+			succeeded = 0
+			h.appendAudit("security", "BATCH_ACTION_REQUESTED", actor, sourceIP,
+				"failure", fmt.Sprintf("action=%s target_ip=%s nodes=%s err=persist", action, ipRaw, strings.Join(nodes, ",")))
+			return &BatchActionResponse{
+				Results:   results,
+				Succeeded: succeeded,
+				Failed:    failed,
+				Skipped:   skipped,
+			}
+		}
 	}
+	h.cmdMu.Unlock()
 
-	// Step 8: Record single audit entry for entire batch
+	// Step 8: Record single security audit entry attributed to the real actor
 	nodeIDsList := strings.Join(nodes, ",")
-	h.appendAudit("security", "BATCH_ACTION_REQUESTED", "batch-action", "0.0.0.0",
-		"success", fmt.Sprintf("action=%s target_ip=%s nodes=%s", action, ipRaw, nodeIDsList))
+	auditResult := "success"
+	if succeeded == 0 && failed > 0 {
+		auditResult = "failure"
+	} else if succeeded > 0 && failed > 0 {
+		auditResult = "partial"
+	}
+	h.appendAudit("security", "BATCH_ACTION_REQUESTED", actor, sourceIP,
+		auditResult, fmt.Sprintf("action=%s target_ip=%s queued=%d skipped=%d failed=%d nodes=%s", action, ipRaw, succeeded, skipped, failed, nodeIDsList))
 
 	return &BatchActionResponse{
 		Results:   results,
@@ -645,12 +662,50 @@ func (h *Hub) createBatchActions(req BatchActionRequest) *BatchActionResponse {
 	}
 }
 
-// findBanForIP searches node.Bans for a matching IP, returns nil if not found.
-func findBanForIP(bans []model.Ban, ip string) *model.Ban {
-	for i := range bans {
-		if bans[i].IP == ip {
-			return &bans[i]
+// appendCommandWithCap appends cmd while keeping len <= maxStoredCommands by
+// evicting the oldest non-pending command first. It never drops a pending
+// command; if every slot is pending, it returns ok=false.
+func appendCommandWithCap(cmds []model.NodeCommand, cmd model.NodeCommand) ([]model.NodeCommand, bool) {
+	if len(cmds) < maxStoredCommands {
+		return append(cmds, cmd), true
+	}
+	for i, c := range cmds {
+		if c.Status != "pending" {
+			cmds = append(cmds[:i], cmds[i+1:]...)
+			return append(cmds, cmd), true
 		}
+	}
+	return cmds, false
+}
+
+// ensureCommandCapacityLocked evicts the oldest non-pending command when the
+// command buffer reaches maxStoredCommands. It never drops an active pending
+// command; if every slot is pending, it returns false.
+func (h *Hub) ensureCommandCapacityLocked() bool {
+	if len(h.commands) < maxStoredCommands {
+		return true
+	}
+	for i, c := range h.commands {
+		if c.Status != "pending" {
+			h.commands = append(h.commands[:i], h.commands[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// findActiveBanForIP searches node.Bans for an active (non-dry-run, non-expired)
+// ban matching ip, returning nil if none is currently active.
+func findActiveBanForIP(bans []model.Ban, ip string, now time.Time) *model.Ban {
+	for i := range bans {
+		b := &bans[i]
+		if b.IP != ip || b.DryRun {
+			continue
+		}
+		if !b.Permanent && !b.ExpiresAt.IsZero() && !b.ExpiresAt.After(now) {
+			continue
+		}
+		return b
 	}
 	return nil
 }

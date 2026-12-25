@@ -52,13 +52,14 @@ type data struct {
 }
 
 type Overview struct {
-	Nodes     []Node              `json:"nodes"`
-	Events    []OverviewEvent     `json:"events"`
-	Groups    []NodeGroup         `json:"groups"`
-	AIReady   bool                `json:"ai_ready"`
-	Commands  []model.NodeCommand `json:"commands"`
-	Allowlist []AllowlistEntry    `json:"allowlist"`
-	IPGeo     map[string]IPGeo    `json:"ip_geo,omitempty"`
+	Nodes         []Node              `json:"nodes"`
+	Events        []OverviewEvent     `json:"events"`
+	Groups        []NodeGroup         `json:"groups"`
+	AIReady       bool                `json:"ai_ready"`
+	Commands      []model.NodeCommand `json:"commands"`
+	Allowlist     []AllowlistEntry    `json:"allowlist"`
+	RepeatSources []RepeatSource      `json:"repeat_sources,omitempty"`
+	IPGeo         map[string]IPGeo    `json:"ip_geo,omitempty"`
 }
 
 type Hub struct {
@@ -122,6 +123,8 @@ type Hub struct {
 	triagePolicy        TriagePolicy
 	triageFromDisk      bool
 	triageGen           uint64
+	repeatMu            sync.Mutex
+	repeatHits          map[string][]repeatHit
 	nodeRecordsSem      chan struct{}
 }
 
@@ -190,6 +193,9 @@ func Open(cfg config.Config) (*Hub, error) {
 		return nil, err
 	}
 	if err := h.loadCommands(); err != nil {
+		return nil, err
+	}
+	if err := h.loadRepeatSources(); err != nil {
 		return nil, err
 	}
 	if err := h.loadAllowlist(); err != nil {
@@ -503,15 +509,16 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	}
 	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(filtered)):]...)
 	h.mu.Unlock()
+	now = time.Now().UTC()
 	for _, event := range persisted {
 		if isSecurityEvent(event) {
 			h.appendSecurityEvent(event)
 		}
+		h.recordRepeatSource(event, now, nodeID)
 		if event.TargetIP != "" {
 			h.enqueueIPGeo(event.TargetIP)
 		}
 	}
-	now = time.Now().UTC()
 	archivedIDs, suppressNotifyIDs := h.autoDisposeEvents(persisted, now, allowBlockedBannedP0)
 	var blockedP0s, fuseCandidates []model.Event
 	for _, event := range persisted {
@@ -693,8 +700,14 @@ func (h *Hub) snapshot(now time.Time) Overview {
 			geoIPs = append(geoIPs, a.CIDR)
 		}
 	}
+	repeatSources := h.repeatSourcesSnapshot(now)
+	for _, src := range repeatSources {
+		if src.IP != "" {
+			geoIPs = append(geoIPs, src.IP)
+		}
+	}
 	ipGeo := h.ipGeoSnapshotFor(geoIPs)
-	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds, Allowlist: allowlist, IPGeo: ipGeo}
+	return Overview{Nodes: nodes, Events: ovEvents, Groups: groups, AIReady: aiReady, Commands: cmds, Allowlist: allowlist, RepeatSources: repeatSources, IPGeo: ipGeo}
 }
 
 func (h *Hub) protected(next http.HandlerFunc) http.HandlerFunc {

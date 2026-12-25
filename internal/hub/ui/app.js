@@ -191,6 +191,13 @@ const copy = {
   remoteActionErr: ["下发远程指令失败：{0}", "Remote action failed: {0}"],
   confirmUnban: ["确定向节点「{0}」下发解封 {1} 吗？", "Queue remote unban for {1} on {0}?"],
   remoteActionsTitle: ["近期远程封禁/解封指令", "Recent remote ban/unban commands"],
+  repeatSourcesTitle: ["跨节点重复高危源（近 24 小时 ≥3 节点）", "Cross-node repeat P0 sources (24h, ≥3 nodes)"],
+  repeatSourcesDesc: ["以下公网来源已在多台节点触发 P0 实封，可按需一键对全舰队在线实封节点下发 24 小时联防封禁。", "Public sources that triggered live-banned P0 alerts across multiple nodes. Queue a 24h fleet-wide ban on online live nodes if needed."],
+  colAffectedNodes: ["涉及节点", "Affected nodes"], colRules: ["命中规则", "Rules"], colHits: ["次数", "Hits"], colLastSeen: ["最近命中", "Last seen"],
+  fleetBanBtn: ["未封节点封 24h", "Ban unbanned 24h"],
+  fleetBanConfirm: ["确定向全部 {0} 台在线实封节点下发 24 小时封禁 {1} 吗？（未封禁节点将新增 24h 封禁，已有活跃封禁的节点保留原规则并跳过；各节点自动校验白名单与活跃 SSH）", "Queue a 24h ban for {1} across {0} online live nodes? Unbanned nodes receive a 24h ban; nodes with an active ban are skipped. Allowlists and active SSH stay protected."],
+  fleetBanNoTargets: ["当前没有可下发指令的在线实封节点。", "No online live nodes available for remote ban."],
+  fleetBanDone: ["已对 {0} 下发全舰队封禁：成功 {1} 台，已封/跳过 {2} 台，失败 {3} 台。", "Fleet ban for {0}: queued {1}, skipped/already banned {2}, failed {3}."],
   cmdStatusPending: ["指令待执行", "Pending"], cmdStatusApplied: ["已远程执行", "Applied"],
   cmdStatusDryRun: ["演练未实封", "Dry-run only"], cmdStatusFailed: ["执行失败", "Failed"], cmdStatusExpired: ["已超时", "Expired"],
   cmdActionBan: ["远程封禁", "Ban"], cmdActionUnban: ["远程解封", "Unban"],
@@ -1452,6 +1459,28 @@ function renderOverview(){
     renderAlertsTable(visible, byID, t(hiddenCount>0?"allScanNoiseHidden":empty(emptyKey)));
   }else if(activeTab==="bans"){
     const writable=canWriteAdmin();
+    const repeatList=overview?.repeat_sources??[];
+    $("repeat-sources-section").hidden=!repeatList.length;
+    if(repeatList.length){
+      const repCols=writable?["ip","colAffectedNodes","colRules","colHits","colLastSeen","colOps"]:["ip","colAffectedNodes","colRules","colHits","colLastSeen"];
+      const repRows=repeatList.map(src=>{
+        const labels=(src.nodes??[]).map(id=>{const n=byID.get(id);return n&&n.alias&&n.alias!==id?`${n.alias}(${id})`:id;});
+        const preview=labels.length>4?`${labels.slice(0,4).join("、")} +${labels.length-4}`:labels.join("、");
+        const nodesCell=element("div",undefined,"cell-stack");
+        nodesCell.append(pill(`${number(labels.length)} 台`, "danger"), element("span", preview, "footnote"));
+        const rulesCell=element("div",undefined,"ev-pills");
+        for(const r of (src.rules??[]))rulesCell.append(pill(r,"danger"));
+        const row=[ipCell(src.ip),nodesCell,rulesCell,mono(number(src.count??0)),timestamp(src.last_seen,true)];
+        if(writable){
+          const bFleet=element("button",t("fleetBanBtn"),"danger-btn");bFleet.type="button";
+          bFleet.addEventListener("click",()=>queueFleetBan24h(src,bFleet));
+          const wrap=element("div",undefined,"row-actions");wrap.append(bFleet);
+          row.push(wrap);
+        }
+        return row;
+      });
+      table("repeat-sources-table","repeatSourcesTitle",repCols,repRows,"noBans");
+    }
     const banCols=writable?["node","group","ip","reason","backend","expires","colOps"]:["node","group","ip","reason","backend","expires"];
     const banRows=bans.map(({node,ban})=>{
       const expCell=ban.permanent?pill(t("banPermanent"),"danger"):timestamp(ban.expires_at);
@@ -2211,6 +2240,29 @@ async function queueRemoteUnban(node, ip, btn){
     await request(`/api/v1/nodes/${encodeURIComponent(node.node_id)}/actions`,{method:"POST",body:{action:"unban",target_ip:ip}});
     await refreshOverview();
     notice("bans-message","remoteUnbanQueued","ok",nodeText(node),ip);
+  }catch(e){notice("bans-message","remoteActionErr","danger",e.detail||e.message);}
+  finally{writing=false;btn.disabled=false;}
+}
+async function queueFleetBan24h(src, btn){
+  if(writing)return;
+  const targetIDs=(overview?.nodes??[]).filter(n=>n.online&&!n.dry_run&&n.supports_commands).map(n=>n.node_id);
+  if(!targetIDs.length){notice("bans-message","fleetBanNoTargets","warn");return;}
+  if(!window.confirm(t("fleetBanConfirm",number(targetIDs.length),src.ip)))return;
+  writing=true;btn.disabled=true;notice("bans-message");
+  try{
+    const res=await request("/api/v1/nodes/batch-actions",{method:"POST",body:{node_ids:targetIDs,action:"ban",target_ip:src.ip,ttl:"24h",reason:"Cross-node P0 repeat scanner"}});
+    const items=Array.isArray(res?.results)?res.results:[];
+    const okCount=typeof res?.succeeded==="number"?res.succeeded:items.filter(r=>r.status==="queued").length;
+    const errItems=items.filter(r=>r.status==="error");
+    const failCount=Math.max(typeof res?.failed==="number"?res.failed:0, errItems.length);
+    const skipCount=typeof res?.skipped==="number"?res.skipped:items.filter(r=>r.status==="skipped"||r.status==="already_banned"||r.status==="already_banned_permanent").length;
+    if(okCount===0&&failCount>0){
+      const detail=errItems.map(r=>r.message).filter(Boolean).slice(0,2).join("; ")||"request failed";
+      notice("bans-message","remoteActionErr","danger",detail);
+    }else{
+      notice("bans-message","fleetBanDone",failCount>0?"warn":"ok",src.ip,number(okCount),number(skipCount),number(failCount));
+    }
+    try{await refreshOverview();}catch(_){}
   }catch(e){notice("bans-message","remoteActionErr","danger",e.detail||e.message);}
   finally{writing=false;btn.disabled=false;}
 }

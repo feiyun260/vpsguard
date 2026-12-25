@@ -1,13 +1,35 @@
 package model
 
 import (
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 )
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.7.1"
+const Version = "0.7.2"
+
+var protectedReservedPrefixes = [...]netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+// IsProtectedIP is the single source of truth across firewall and Hub for
+// non-routable / reserved addresses that must never be banned.
+func IsProtectedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return true
+	}
+	for _, p := range protectedReservedPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
 
 // ScanSwarm is a Hub-synthesized cross-source event, never an agent rule.
 const ScanSwarm = "SCAN_SWARM"

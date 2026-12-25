@@ -74,7 +74,7 @@ func TestWebScanLimitContinuesWithoutLeakingRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	events, err := collect(context.Background(), cfg, s, time.Now())
+	events, err := collect(context.Background(), cfg, &s, time.Now(), true)
 	if err != nil || len(events) != 2 || events[0].Rule != detector.WebshellDrop || events[1].Rule != "WEB_SCAN_LIMIT" || events[1].Severity != model.P2 {
 		t.Fatalf("want a finding from the second root and one coverage alert; got %v, %v", events, err)
 	}
@@ -459,5 +459,242 @@ func TestAllocateSyncSeqIsStrictlyMonotonic(t *testing.T) {
 			t.Fatalf("non-monotonic sequence %d", seq)
 		}
 		seen[seq] = true
+	}
+}
+
+func TestWebScanIntervalThrottleDedupeAndOnce(t *testing.T) {
+	ctx := context.Background()
+	webRoot := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(logPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.NginxLogs = []string{logPath}
+	cfg.SSHLogs = nil
+	cfg.AuthorizedKeys = nil
+	// Deliberate duplicate entries (with trailing slash) to verify deduplication.
+	cfg.WebRoots = []string{webRoot, webRoot + "/"}
+	cfg.WebScanInterval = "60s"
+	cfg.WebWindow = "10m"
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	// Round 1 (first run): must run web scan and record LastWebScan.
+	if _, err := Round(ctx, cfg, true, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop a new PHP script 15s later (inside web_scan_interval) and also append a web attack log.
+	shell1 := filepath.Join(webRoot, "drop1.php")
+	if err := os.WriteFile(shell1, []byte("<?php system($_GET['c']); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(shell1, t0.Add(15*time.Second), t0.Add(15*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	logLine := fmt.Sprintf("203.0.113.55 - - [%s] \"GET /index.php?s=/index/\\x5Cthink\\x5Capp/invokefunction&function=call_user_func_array&vars[0]=system HTTP/1.1\" 404 146 \"-\" \"scanner\"\n",
+		t0.Add(15*time.Second).Format("02/Jan/2006:15:04:05 -0700"))
+	if err := os.WriteFile(logPath, []byte(logLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 at t0+15s: web scan skipped, but log detection still runs immediately!
+	rep2, err := Round(ctx, cfg, true, t0.Add(15*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep2.Events) != 1 || rep2.Events[0].Rule != detector.RCE {
+		t.Fatalf("t0+15s expected only RCE (web scan throttled), got: %+v", rep2.Events)
+	}
+
+	// Round 3 at t0+60s: interval elapsed, web scan runs once (deduped root -> single event).
+	rep3, err := Round(ctx, cfg, true, t0.Add(60*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep3.Events) != 1 || rep3.Events[0].Rule != detector.WebshellDrop || rep3.Events[0].Severity != model.P0 {
+		t.Fatalf("t0+60s expected single P0 WEBSHELL_DROP, got: %+v", rep3.Events)
+	}
+
+	// Drop another PHP script at t0+70s (within interval), verify RoundOnce forces immediate scan.
+	shell2 := filepath.Join(webRoot, "drop2.php")
+	if err := os.WriteFile(shell2, []byte("<?php eval($_POST['x']); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(shell2, t0.Add(70*time.Second), t0.Add(70*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	repOnce, err := RoundOnce(ctx, cfg, true, t0.Add(70*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repOnce.Events) != 1 || repOnce.Events[0].Rule != detector.WebshellDrop {
+		t.Fatalf("RoundOnce must force web scan immediately, got: %+v", repOnce.Events)
+	}
+
+	// Clock rollback (t0+65s < LastWebScan=t0+70s) must fail-safe and run web scan.
+	shell3 := filepath.Join(webRoot, "drop3.php")
+	if err := os.WriteFile(shell3, []byte("<?php shell_exec('id'); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(shell3, t0.Add(65*time.Second), t0.Add(65*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	repBack, err := Round(ctx, cfg, true, t0.Add(65*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repBack.Events) != 1 || repBack.Events[0].Rule != detector.WebshellDrop {
+		t.Fatalf("clock rollback must fail-safe scan immediately, got: %+v", repBack.Events)
+	}
+}
+
+func TestWebScanOverlapWindowAndRetryAfterError(t *testing.T) {
+	ctx := context.Background()
+	webRoot := t.TempDir()
+	missingRoot := filepath.Join(t.TempDir(), "not-created-yet")
+
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	cfg.NginxLogs, cfg.SSHLogs, cfg.AuthorizedKeys = nil, nil, nil
+	cfg.PollInterval = "15s"
+	cfg.WebWindow = "20s"
+	cfg.WebScanInterval = "10s"
+	cfg.WebRoots = []string{webRoot, missingRoot}
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	// Round 1 fails on missingRoot: LastWebScan must NOT advance.
+	if _, err := Round(ctx, cfg, true, t0); err == nil {
+		t.Fatal("expected error for missing web root")
+	}
+	// Fix missingRoot and drop a script 3s later (well inside 10s interval):
+	// because Round 1 errored, Round 2 MUST retry immediately without cooling down.
+	if err := os.MkdirAll(missingRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shell := filepath.Join(missingRoot, "retry.php")
+	if err := os.WriteFile(shell, []byte("<?php system('id'); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(shell, t0.Add(3*time.Second), t0.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := Round(ctx, cfg, true, t0.Add(3*time.Second))
+	if err != nil || len(rep2.Events) != 1 || rep2.Events[0].Rule != detector.WebshellDrop {
+		t.Fatalf("retry after root error must scan immediately, got events=%+v err=%v", rep2.Events, err)
+	}
+
+	// Simulate a delayed poll (35s later > WebWindow 20s) with a file created 2s
+	// after Round 2: dynamic overlap window must still catch it without a blind gap.
+	delayed := filepath.Join(webRoot, "gap.php")
+	if err := os.WriteFile(delayed, []byte("<?php eval($_GET['a']); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(delayed, t0.Add(5*time.Second), t0.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rep3, err := Round(ctx, cfg, true, t0.Add(38*time.Second))
+	if err != nil || len(rep3.Events) != 1 || rep3.Events[0].Rule != detector.WebshellDrop {
+		t.Fatalf("delayed poll must cover gap since LastWebScan, got events=%+v err=%v", rep3.Events, err)
+	}
+
+	// Simulate >24h downtime (48h) with a webshell dropped 36h ago: must NOT miss it.
+	downtimeShell := filepath.Join(webRoot, "downtime.php")
+	if err := os.WriteFile(downtimeShell, []byte("<?php system($_POST['x']); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dropAt := t0.Add(12 * time.Hour)
+	if err := os.Chtimes(downtimeShell, dropAt, dropAt); err != nil {
+		t.Fatal(err)
+	}
+	rep4, err := Round(ctx, cfg, true, t0.Add(48*time.Hour))
+	if err != nil || len(rep4.Events) != 1 || rep4.Events[0].Rule != detector.WebshellDrop {
+		t.Fatalf("downtime >24h must still detect files written after LastWebScan, got events=%+v err=%v", rep4.Events, err)
+	}
+
+	// Seed 5000 entries in s.Files (hitting detector's 5000 cap) and verify
+	// pruneFileStateCap recovers cleanly so a new script is still detected.
+	s, err := readState(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atCap := t0.Add(49 * time.Hour)
+	for i := 0; i < 5000; i++ {
+		s.Files[fmt.Sprintf("synthetic-%04d.php", i)] = detector.FileMark{
+			MTime: atCap.Add(-time.Duration(i%10) * time.Second).UnixNano(),
+		}
+	}
+	if err := saveEvents(cfg.StateDir, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	capShell := filepath.Join(webRoot, "aftercap.php")
+	if err := os.WriteFile(capShell, []byte("<?php shell_exec('whoami'); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(capShell, atCap, atCap); err != nil {
+		t.Fatal(err)
+	}
+	rep5, err := Round(ctx, cfg, true, atCap.Add(time.Second))
+	if err != nil || len(rep5.Events) != 1 || rep5.Events[0].Rule != detector.WebshellDrop {
+		t.Fatalf("full 5000-entry file state must prune and still detect new webshell, got events=%+v err=%v", rep5.Events, err)
+	}
+}
+
+func TestWebScanRealFilesExceeding5000StateCapStillDetectTailShell(t *testing.T) {
+	ctx := context.Background()
+	webRoot := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Part 1 (deterministic regardless of filesystem ReadDir order): pre-fill
+	// previous to the exact 5000-entry cap so ANY newly discovered real script is
+	// guaranteed to execute the post-cap path.
+	preFilled := make(map[string]detector.FileMark, 5000)
+	for i := 0; i < 5000; i++ {
+		preFilled[fmt.Sprintf("pre_%05d.php", i)] = detector.FileMark{MTime: now.UnixNano()}
+	}
+	shellPath := filepath.Join(webRoot, "zzz_shell.php")
+	if err := os.WriteFile(shellPath, []byte("<?php system($_GET['c']); ?>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var foundPreFilled bool
+	if err := detector.ScanWebRedacted(ctx, webRoot, 10*time.Minute, now.Add(time.Second), preFilled, nil, nil, func(ev model.Event) {
+		if ev.Rule == detector.WebshellDrop && ev.Severity == model.P0 && strings.Contains(ev.Message, "zzz_shell.php") {
+			foundPreFilled = true
+		}
+	}); err != nil {
+		t.Fatalf("ScanWebRedacted aborted when previous was already at 5000 cap: %v", err)
+	}
+	if !foundPreFilled {
+		t.Fatal("P0 webshell missed when previous map was pre-filled to 5000")
+	}
+	if len(preFilled) != 5000 {
+		t.Fatalf("dedup cache exceeded 5000 cap: %d", len(preFilled))
+	}
+
+	// Part 2 (scale check): 5010 real benign PHP files + the webshell in one directory.
+	benign := []byte("<?php echo 1;\n")
+	for i := 0; i < 5010; i++ {
+		p := filepath.Join(webRoot, fmt.Sprintf("a_%05d.php", i))
+		if err := os.WriteFile(p, benign, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := make(map[string]detector.FileMark)
+	var foundP0 bool
+	err := detector.ScanWebRedacted(ctx, webRoot, 10*time.Minute, now.Add(time.Second), previous, nil, nil, func(ev model.Event) {
+		if ev.Rule == detector.WebshellDrop && ev.Severity == model.P0 && strings.Contains(ev.Message, "zzz_shell.php") {
+			foundP0 = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("ScanWebRedacted aborted on >5000 real files: %v", err)
+	}
+	if !foundP0 {
+		t.Fatal("P0 webshell beyond 5000-entry cache cap was missed")
+	}
+	if len(previous) > 5000 {
+		t.Fatalf("dedup cache exceeded 5000 cap: %d", len(previous))
 	}
 }

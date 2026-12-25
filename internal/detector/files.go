@@ -125,6 +125,7 @@ var ErrWebRootTooLarge = errors.New("web root exceeds entry cap")
 // maxWebEntries bounds the number of directory entries visited per root so an
 // oversized root cannot peg a core. Variable only so tests can lower it.
 var maxWebEntries = 50000
+var maxTrackedWebFiles = 5000
 
 type FileMark struct {
 	Digest string `json:"digest"`
@@ -269,10 +270,12 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 					Dev:    readFID.dev,
 					Ino:    readFID.ino,
 				}
-				if len(previous) >= 5000 && last.Digest == "" && last.MTime == 0 {
-					return errors.New("web file change state reached its limit")
+				// Cap the deduplication cache at maxTrackedWebFiles without aborting
+				// traversal: files beyond the cache cap are still inspected and
+				// reported so a mass deploy can never hide later webshells.
+				if len(previous) < maxTrackedWebFiles || last.Digest != "" || last.MTime != 0 {
+					previous[key] = mark
 				}
-				previous[key] = mark
 				// Content-hash dedup: skip mtime-only touches only when full-file SHA-256 and size match.
 				if complete && last.Digest != "" && last.Digest == mark.Digest && last.Size == mark.Size &&
 					(last.Ino == 0 || (last.Dev == mark.Dev && last.Ino == mark.Ino)) {

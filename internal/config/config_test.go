@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInitAndStrictLoad(t *testing.T) {
@@ -222,5 +223,37 @@ func TestHubPublicURLValidation(t *testing.T) {
 		if cfg.Validate() == nil {
 			t.Fatalf("invalid hub.public_url accepted: %q", bad)
 		}
+	}
+}
+
+func TestWebScanIntervalAndCleanWebRoots(t *testing.T) {
+	cfg := Defaults()
+	if got := cfg.EffectiveWebScanInterval(); got != 60*time.Second {
+		t.Fatalf("default EffectiveWebScanInterval=%v, want 60s", got)
+	}
+	cfg.WebWindow = "30s"
+	if got := cfg.EffectiveWebScanInterval(); got != 15*time.Second {
+		t.Fatalf("clamped EffectiveWebScanInterval=%v, want 15s (web_window/2)", got)
+	}
+	cfg.WebWindow = "10m"
+	cfg.WebScanInterval = "2m"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid web_scan_interval rejected: %v", err)
+	}
+	if got := cfg.EffectiveWebScanInterval(); got != 2*time.Minute {
+		t.Fatalf("explicit EffectiveWebScanInterval=%v, want 2m", got)
+	}
+	cfg.WebScanInterval = "6m"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("web_scan_interval exceeding web_window/2 must be rejected")
+	}
+	cfg.WebScanInterval = "500ms"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("sub-second web_scan_interval must be rejected")
+	}
+
+	got := CleanWebRoots([]string{"/srv/app/", "/srv/app", "/srv/link/../real", "/srv/other/"})
+	if len(got) != 3 || got[0] != "/srv/app" || got[1] != "/srv/link/../real" || got[2] != "/srv/other" {
+		t.Fatalf("CleanWebRoots=%v", got)
 	}
 }

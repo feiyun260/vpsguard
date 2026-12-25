@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -107,19 +108,58 @@ func (h *Hub) loadSecurityLoggedIDs() {
 		h.securityLoggedIDs = make(map[string]bool)
 	}
 	p := filepath.Join(h.cfg.StateDir, "security_events.jsonl")
-	b, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
 		return
 	}
-	for _, line := range bytes.Split(b, []byte("\n")) {
-		line = bytes.TrimSpace(line)
+	defer f.Close()
+	const maxSecurityLineBytes = 1 << 20
+	rd := bufio.NewReaderSize(f, 64<<10)
+	skippedOversized := 0
+	for {
+		var lineBuf []byte
+		oversized := false
+		for {
+			chunk, readErr := rd.ReadSlice('\n')
+			if len(lineBuf)+len(chunk) > maxSecurityLineBytes {
+				oversized = true
+				lineBuf = nil
+			} else if !oversized {
+				lineBuf = append(lineBuf, chunk...)
+			}
+			if readErr == nil {
+				break
+			}
+			if readErr == bufio.ErrBufferFull {
+				continue
+			}
+			if readErr == io.EOF {
+				break
+			}
+			logError(fmt.Errorf("read security_events.jsonl: %w", readErr))
+			return
+		}
+		if oversized {
+			skippedOversized++
+			continue
+		}
+		line := bytes.TrimSpace(lineBuf)
 		if len(line) == 0 {
+			if len(lineBuf) == 0 {
+				break
+			}
 			continue
 		}
 		var ev model.Event
 		if json.Unmarshal(line, &ev) == nil && ev.ID != "" {
 			h.securityLoggedIDs[ev.ID] = true
 		}
+		if len(lineBuf) == 0 || lineBuf[len(lineBuf)-1] != '\n' {
+			break
+		}
+	}
+	if skippedOversized > 0 {
+		logError(fmt.Errorf("security_events.jsonl: skipped %d oversized line(s) >1MiB during startup index load", skippedOversized))
 	}
 }
 

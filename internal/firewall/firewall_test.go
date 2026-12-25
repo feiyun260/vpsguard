@@ -833,3 +833,102 @@ func TestUnbanMustVerifyDeletion(t *testing.T) {
 		t.Fatal("unverified removal succeeded")
 	}
 }
+
+func TestParseSSHPeersFromSSBoundaries(t *testing.T) {
+	cmdlines := map[int]string{
+		1001: "sshd: root@pts/0",
+		1002: "sshd: root [priv]",
+		1003: "sshd: root@notty",
+		1004: "sshd: deploy@internal-sftp",
+		2001: "sshd: [accepted]",
+		2002: "sshd: unknown [priv]",
+		2003: "sshd: unknown [net]",
+		2004: "sshd-session: admin [net]",
+		2005: "sshd-auth: root [net]",
+		3001: "sshd: root [priv]", // standalone [priv] without [net] -> must protect (fail-closed)
+		3002: "dropbear -F",       // non-OpenSSH daemon -> must protect (fail-closed)
+		3004: "custom-ssh -p 443", // custom SSH daemon even on port 443 after rebind -> must protect
+		3005: "sshd: x [net]",     // spoofed binary name sshd-foo -> must protect (fail-closed)
+		// 3003 intentionally missing -> read error -> must protect (fail-closed)
+	}
+	readCmd := func(pid int) (string, error) {
+		if c, ok := cmdlines[pid]; ok {
+			return c, nil
+		}
+		return "", errors.New("enoent")
+	}
+
+	ssOut := strings.Join([]string{
+		// Authenticated interactive SSH (priv + pts) -> MUST protect
+		`0 0 10.0.0.1:22 198.51.100.10:50001 users:(("sshd",pid=1001,fd=4),("sshd",pid=1002,fd=4))`,
+		// Authenticated non-interactive SSH (@notty) -> MUST protect
+		`0 0 10.0.0.1:22 198.51.100.11:50002 users:(("sshd",pid=1003,fd=4))`,
+		// Authenticated SFTP on custom SSH port 2222 -> MUST protect
+		`ESTAB 0 0 10.0.0.1:2222 198.51.100.12:50003 users:(("sshd",pid=1004,fd=4))`,
+		// Dropbear custom port 2223 (with users AND orphan without users) -> MUST protect
+		`0 0 10.0.0.1:2223 198.51.100.13:50004 users:(("dropbear",pid=3002,fd=4))`,
+		`0 0 10.0.0.1:2223 198.51.100.14:50005`,
+		// Orphan sockets without users:( on port 443/80 (e.g. surviving session after port rebind) -> MUST protect!
+		`0 0 10.0.0.1:443 198.51.100.16:50007`,
+		`0 0 10.0.0.1:80 198.51.100.24:50010`,
+		// Malformed / partial / corrupt PID or missing/duplicate fd= fields -> MUST protect (fail-closed)
+		`0 0 10.0.0.1:22 198.51.100.17:50008 users:(("sshd",pid=2001,fd=4),("sshd",fd=5))`,
+		`0 0 10.0.0.1:22 198.51.100.26:50012 users:(("sshd",pid=2001garbage,fd=4))`,
+		`0 0 10.0.0.1:22 198.51.100.27:50013 users:(("sshd",pid=2001,pid=1001,fd=4))`,
+		`0 0 10.0.0.1:22 198.51.100.29:50015 users:(("sshd",pid=2001,junk=abc))`,
+		`0 0 10.0.0.1:22 198.51.100.31:50016 users:(("sshd",pid=2001))`,
+		`0 0 10.0.0.1:22 198.51.100.32:50017 users:(("sshd",pid=2001,fd=4,fd=5))`,
+		// Non-exact OpenSSH prefix name "sshd-foo" on BOTH port 22 and custom non-22 port -> MUST protect (fail-closed)
+		`0 0 10.0.0.1:22 198.51.100.28:50014 users:(("sshd-foo",pid=3005,fd=4))`,
+		`0 0 10.0.0.1:2225 198.51.100.33:50018 users:(("sshd-foo",pid=3005,fd=4))`,
+		// Preauth [accepted] -> MUST NOT protect (bannable)
+		`0 0 10.0.0.1:22 203.0.113.10:51001 users:(("sshd",pid=2001,fd=4))`,
+		// Preauth [priv] + [net] brute-force -> MUST NOT protect (bannable)
+		`0 0 10.0.0.1:22 203.0.113.11:51002 users:(("sshd",pid=2002,fd=4),("sshd",pid=2003,fd=4))`,
+		// OpenSSH 9.8+ sshd-session [net] on custom port -> MUST NOT protect
+		`0 0 10.0.0.1:2222 203.0.113.12:51003 users:(("sshd-session",pid=2004,fd=4))`,
+		// OpenSSH 10+ sshd-auth [net] -> MUST NOT protect
+		`0 0 10.0.0.1:22 203.0.113.13:51004 users:(("sshd-auth",pid=2005,fd=4))`,
+		// Standalone [priv] with no [net] -> MUST protect (fail-closed)
+		`0 0 10.0.0.1:22 198.51.100.20:52001 users:(("sshd",pid=3001,fd=4))`,
+		// Non-OpenSSH on port 22 -> MUST protect (fail-closed)
+		`0 0 10.0.0.1:22 198.51.100.21:52002 users:(("dropbear",pid=3002,fd=4))`,
+		// Unreadable /proc/<pid>/cmdline -> MUST protect (fail-closed)
+		`0 0 10.0.0.1:22 198.51.100.22:52003 users:(("sshd",pid=3003,fd=4))`,
+		// Hidden process on port 22 -> MUST protect (fail-closed)
+		`0 0 10.0.0.1:22 198.51.100.23:52004`,
+		// Same IP has BOTH an authenticated session AND a preauth probe -> MUST protect
+		`0 0 10.0.0.1:22 198.51.100.10:51999 users:(("sshd",pid=2001,fd=4))`,
+		// Normal non-SSH web worker sockets on 443/80 -> MUST NOT protect
+		`0 0 10.0.0.1:443 203.0.113.20:53001 users:(("nginx",pid=20,fd=12))`,
+		`0 0 10.0.0.1:80 203.0.113.21:53002 users:(("openresty",pid=21,fd=13))`,
+		// Known web process on port 22 (edge case) -> MUST still protect (port 22 never skips)
+		`0 0 10.0.0.1:22 198.51.100.30:53003 users:(("nginx",pid=20,fd=14))`,
+	}, "\n")
+
+	peers, err := parseSSHPeersFromSS(ssOut, readCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustProtect := []string{
+		"198.51.100.10", "198.51.100.11", "198.51.100.12", "198.51.100.13",
+		"198.51.100.14", "198.51.100.16", "198.51.100.17",
+		"198.51.100.20", "198.51.100.21", "198.51.100.22", "198.51.100.23",
+		"198.51.100.24", "198.51.100.26", "198.51.100.27",
+		"198.51.100.28", "198.51.100.29", "198.51.100.30", "198.51.100.31", "198.51.100.32", "198.51.100.33",
+	}
+	for _, ip := range mustProtect {
+		if !peers[netip.MustParseAddr(ip)] {
+			t.Errorf("expected %s to be protected, got peers=%v", ip, peers)
+		}
+	}
+	mustNotProtect := []string{
+		"203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.13",
+		"203.0.113.20", "203.0.113.21",
+	}
+	for _, ip := range mustNotProtect {
+		if peers[netip.MustParseAddr(ip)] {
+			t.Errorf("expected %s NOT to be protected, got peers=%v", ip, peers)
+		}
+	}
+}

@@ -26,6 +26,7 @@ type state struct {
 	Probes         map[string]detector.ProbeTrack `json:"probes,omitempty"`
 	Keys           map[string][]string            `json:"keys"`
 	Files          map[string]detector.FileMark   `json:"files"`
+	LastWebScan    time.Time                      `json:"last_web_scan,omitempty"`
 	StaticCooldown map[string]time.Time           `json:"static_cooldown,omitempty"`
 	Cooldown       map[string]time.Time           `json:"cooldown"`
 	Events         []model.Event                  `json:"events"`
@@ -127,7 +128,7 @@ func (f *findings) add(event model.Event) {
 	f.events = append(f.events, event)
 }
 
-func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]model.Event, error) {
+func collect(ctx context.Context, cfg config.Config, s *state, now time.Time, forceWebScan bool) ([]model.Event, error) {
 	f := findings{keys: make(map[string]bool)}
 	network := detector.Network{Config: cfg, Counters: s.Counters, Probes: s.Probes}
 	network.Prune(now)
@@ -198,40 +199,103 @@ func collect(ctx context.Context, cfg config.Config, s state, now time.Time) ([]
 			}
 		}
 	}
-	window := config.Duration(cfg.WebWindow)
-	for key, mark := range s.Files {
-		if time.Unix(0, mark.MTime).Before(now.Add(-window)) {
-			delete(s.Files, key)
-		}
-	}
-	// The dedicated static scan emits record-only evidence; do not also send
-	// general Web findings containing the same private paths.
-	owned := map[string]bool{}
-	for _, t := range cfg.QuarantineTargets {
-		owned[t.StaticDir] = true
-	}
-	var truncated int
-	for _, path := range cfg.WebRoots {
-		if ctx.Err() != nil {
-			break
-		}
-		if err := detector.ScanWebRedacted(ctx, path, window, now, s.Files, cfg.WebExcludeDirs, owned, f.add); err != nil {
-			if errors.Is(err, detector.ErrWebRootTooLarge) {
-				truncated++
-				continue
+	roots := config.CleanWebRoots(cfg.WebRoots)
+	shouldScanWeb := len(roots) > 0 && (forceWebScan ||
+		s.LastWebScan.IsZero() ||
+		now.Before(s.LastWebScan) ||
+		now.Sub(s.LastWebScan) >= cfg.EffectiveWebScanInterval())
+	if shouldScanWeb {
+		window := config.Duration(cfg.WebWindow)
+		scanWindow := window
+		// Cover back to the previous successful scan plus one poll interval
+		// (bounded at 365 days with overflow-safe comparison) so downtime
+		// longer than 24h or slow rounds cannot leave a blind gap.
+		if !s.LastWebScan.IsZero() && now.After(s.LastWebScan) {
+			pad := config.Duration(cfg.PollInterval)
+			if pad < time.Second {
+				pad = time.Second
 			}
-			result = errors.Join(result, fmt.Errorf("scan web root %s: %w", path, err))
+			const maxSpan = 365 * 24 * time.Hour
+			elapsed := now.Sub(s.LastWebScan)
+			needed := maxSpan
+			if pad < maxSpan && elapsed < maxSpan-pad {
+				needed = elapsed + pad
+			}
+			if needed > scanWindow {
+				scanWindow = needed
+			}
 		}
-	}
-	if truncated > 0 {
-		// Report incomplete coverage without forwarding any local root paths.
-		f.events = append(f.events, detector.Event(now, detector.WebScanLimit, model.P2, "",
-			fmt.Sprintf("Web scan incomplete: %d root(s) exceeded the entry cap; configure narrower web_roots", truncated)))
+		// Keep dedup marks for the full active scanWindow so previously alerted
+		// files are not re-reported after downtime; only cap the map when it
+		// exceeds 4000 entries (evicting oldest marks first).
+		for key, mark := range s.Files {
+			if time.Unix(0, mark.MTime).Before(now.Add(-scanWindow)) {
+				delete(s.Files, key)
+			}
+		}
+		pruneFileStateCap(s.Files, 4000)
+		// The dedicated static scan emits record-only evidence; do not also send
+		// general Web findings containing the same private paths.
+		owned := map[string]bool{}
+		for _, t := range cfg.QuarantineTargets {
+			owned[t.StaticDir] = true
+		}
+		var truncated int
+		scanIncomplete := false
+		for _, path := range roots {
+			if ctx.Err() != nil {
+				break
+			}
+			if err := detector.ScanWebRedacted(ctx, path, scanWindow, now, s.Files, cfg.WebExcludeDirs, owned, f.add); err != nil {
+				scanIncomplete = true
+				if errors.Is(err, detector.ErrWebRootTooLarge) {
+					truncated++
+					continue
+				}
+				result = errors.Join(result, fmt.Errorf("scan web root %s: %w", path, err))
+			}
+		}
+		// Only advance LastWebScan when every root completed without error or
+		// entry-cap truncation and the round was not cancelled.
+		if ctx.Err() == nil && !scanIncomplete {
+			s.LastWebScan = now
+		}
+		if truncated > 0 {
+			// Report incomplete coverage without forwarding any local root paths.
+			f.events = append(f.events, detector.Event(now, detector.WebScanLimit, model.P2, "",
+				fmt.Sprintf("Web scan incomplete: %d root(s) exceeded the entry cap; configure narrower web_roots", truncated)))
+		}
 	}
 	if f.dropped {
 		f.events = append(f.events, detector.Event(now, "EVENT_LIMIT", model.P0, "", "Findings exceeded the per-round event limit"))
 	}
 	return f.events, errors.Join(result, ctx.Err())
+}
+
+func pruneFileStateCap(files map[string]detector.FileMark, keep int) {
+	if len(files) <= keep {
+		return
+	}
+	type item struct {
+		key   string
+		mtime int64
+	}
+	all := make([]item, 0, len(files))
+	for k, m := range files {
+		all = append(all, item{key: k, mtime: m.MTime})
+	}
+	slices.SortFunc(all, func(a, b item) int {
+		if a.mtime < b.mtime {
+			return -1
+		}
+		if a.mtime > b.mtime {
+			return 1
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	for _, drop := range all[:len(all)-keep] {
+		delete(files, drop.key)
+	}
 }
 
 func agentLock(cfg config.Config) (*os.File, error) {
@@ -243,11 +307,21 @@ func agentLock(cfg config.Config) (*os.File, error) {
 	return store.Lock(cfg.StateDir, "agent")
 }
 func Round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
+	return round(ctx, cfg, forceDry, now, false)
+}
+
+// RoundOnce runs a single poll and forces a full web_roots scan regardless of
+// web_scan_interval, used by `vpsguard agent --once`.
+func RoundOnce(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
+	return round(ctx, cfg, forceDry, now, true)
+}
+
+func round(ctx context.Context, cfg config.Config, forceDry bool, now time.Time, forceWebScan bool) (Report, error) {
 	lock, err := agentLock(cfg)
 	if err != nil {
 		return Report{}, err
 	}
-	report, roundErr := runLocked(ctx, cfg, forceDry, now)
+	report, roundErr := runLocked(ctx, cfg, forceDry, now, forceWebScan)
 	roundErr = errors.Join(roundErr, lock.Close())
 	if ctx.Err() != nil || report.Bans == nil {
 		return report, roundErr
@@ -467,7 +541,7 @@ func filterIgnoredEvents(events []model.Event, prefixes []netip.Prefix) []model.
 	return out
 }
 
-func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.Time) (Report, error) {
+func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.Time, forceWebScan bool) (Report, error) {
 	s, err := readState(cfg.StateDir)
 	if err != nil {
 		return Report{}, err
@@ -481,7 +555,7 @@ func runLocked(ctx context.Context, cfg config.Config, forceDry bool, now time.T
 		manager.Suspend(allowErr)
 	}
 	result := errors.Join(allowErr, manager.Reap(ctx, now))
-	events, err := collect(ctx, cfg, s, now)
+	events, err := collect(ctx, cfg, &s, now, forceWebScan)
 	result = errors.Join(result, err)
 	events = filterIgnoredEvents(events, compileIgnorePrefixes(cfg, hubAllow.Entries))
 	qEvents, qErr := quarantineRound(ctx, cfg, manager.FilePreview(), now)

@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -11,11 +12,13 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"vpsguard/internal/config"
+	"vpsguard/internal/model"
 )
 
 var ErrProtected = errors.New("address is protected")
@@ -48,23 +51,8 @@ func ParseIP(raw string) (netip.Addr, error) {
 	return addr.Unmap(), nil
 }
 
-var reserved = [...]netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-}
-
 func staticProtected(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return true
-	}
-	for _, prefix := range reserved {
-		if prefix.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return model.IsProtectedIP(ip)
 }
 
 func (g Guard) Check(ctx context.Context, raw string, inspect bool) (netip.Addr, error) {
@@ -130,39 +118,15 @@ func SSHPeers(ctx context.Context) (map[netip.Addr]bool, error) {
 	if os.Geteuid() != 0 {
 		return nil, errors.New("root is required to verify active SSH peers")
 	}
-	// A record with hidden process ownership might still be SSH. Preserve it.
+	// A record with hidden process ownership might still be SSH (e.g. a
+	// surviving session after listener exit or port rebind). Preserve it.
 	out, err := systemRunner(ctx, "ss", "-Htnp", "state", "established")
 	if err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 0 {
-				continue
-			}
-			if len(fields) < 4 {
-				err = errors.New("unrecognized ss output")
-				break
-			}
-			local, peer := fields[2], fields[3]
-			if fields[0] == "ESTAB" && len(fields) >= 5 {
-				local, peer = fields[3], fields[4]
-			}
-			_, port, localErr := net.SplitHostPort(local)
-			host, _, peerErr := net.SplitHostPort(peer)
-			if localErr != nil || peerErr != nil {
-				err = errors.New("unrecognized ss endpoint")
-				break
-			}
-			host, _, _ = strings.Cut(host, "%")
-			addr, parseErr := ParseIP(host)
-			if parseErr != nil {
-				err = parseErr
-				break
-			}
-			if port == "22" || strings.Contains(line, "\"sshd") || !strings.Contains(line, "users:(") {
+		parsed, parseErr := parseSSHPeersFromSS(out, readProcCmdline)
+		if parseErr == nil {
+			for addr := range parsed {
 				peers[addr] = true
 			}
-		}
-		if err == nil {
 			return peers, nil
 		}
 	}
@@ -183,6 +147,350 @@ func SSHPeers(ctx context.Context) (map[netip.Addr]bool, error) {
 		}
 	}
 	return peers, nil
+}
+
+type ssUserEntry struct {
+	Name string
+	PID  int
+}
+
+func extractSSPort(endpoint string) (string, error) {
+	if _, port, err := net.SplitHostPort(endpoint); err == nil {
+		if isValidPort(port) {
+			return port, nil
+		}
+		return "", errors.New("unrecognized ss port")
+	}
+	idx := strings.LastIndexByte(endpoint, ':')
+	if idx <= 0 || idx == len(endpoint)-1 {
+		return "", errors.New("unrecognized ss endpoint")
+	}
+	port := endpoint[idx+1:]
+	if !isValidPort(port) {
+		return "", errors.New("unrecognized ss port")
+	}
+	return port, nil
+}
+
+func isValidPort(port string) bool {
+	if port == "" || len(port) > 5 {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func extractSSHost(endpoint string) (string, error) {
+	if host, _, err := net.SplitHostPort(endpoint); err == nil {
+		host, _, _ = strings.Cut(host, "%")
+		return host, nil
+	}
+	idx := strings.LastIndexByte(endpoint, ':')
+	if idx <= 0 || idx == len(endpoint)-1 || !isValidPort(endpoint[idx+1:]) {
+		return "", errors.New("unrecognized ss endpoint")
+	}
+	host := endpoint[:idx]
+	host, _, _ = strings.Cut(host, "%")
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	if host == "" {
+		return "", errors.New("unrecognized ss host")
+	}
+	return host, nil
+}
+
+func isOpenSSHProcName(name string) bool {
+	return name == "sshd" || name == "sshd-session" || name == "sshd-auth"
+}
+
+// isAnySSHProcName matches every process name protected as SSH (strictly
+// preserving baseline "sshd" prefix protection plus dropbear), while pre-auth
+// exemption remains restricted to exact OpenSSH binaries via isOpenSSHProcName.
+func isAnySSHProcName(name string) bool {
+	return strings.HasPrefix(name, "sshd") || name == "dropbear"
+}
+
+// parseSSUserEntries strictly parses `users:(("proc",pid=N,fd=M),...)`.
+// It returns ok=false whenever `users:(` is malformed, empty, or ANY entry lacks
+// a valid process name or positive PID so callers fail closed.
+func parseSSUserEntries(line string) ([]ssUserEntry, bool) {
+	idx := strings.Index(line, "users:(")
+	if idx < 0 {
+		return nil, false
+	}
+	rest := line[idx+len("users:("):]
+	depth := 1
+	end := -1
+	inQuote := false
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				end = i
+				break
+			}
+		}
+	}
+	if end <= 0 || inQuote {
+		return nil, false
+	}
+	inner := strings.TrimSpace(rest[:end])
+	if inner == "" {
+		return nil, false
+	}
+	var entries []ssUserEntry
+	i := 0
+	for i < len(inner) {
+		for i < len(inner) && (inner[i] == ',' || inner[i] == ' ' || inner[i] == '\t') {
+			i++
+		}
+		if i >= len(inner) {
+			break
+		}
+		if inner[i] != '(' {
+			return nil, false
+		}
+		j := i + 1
+		q := false
+		for j < len(inner) {
+			if inner[j] == '"' {
+				q = !q
+			} else if !q && inner[j] == ')' {
+				break
+			}
+			j++
+		}
+		if j >= len(inner) || q {
+			return nil, false
+		}
+		tuple := strings.TrimSpace(inner[i+1 : j])
+		entry, ok := parseSingleSSUserTuple(tuple)
+		if !ok {
+			return nil, false
+		}
+		entries = append(entries, entry)
+		i = j + 1
+	}
+	if len(entries) == 0 {
+		return nil, false
+	}
+	return entries, true
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSingleSSUserTuple(tuple string) (ssUserEntry, bool) {
+	if !strings.HasPrefix(tuple, "\"") {
+		return ssUserEntry{}, false
+	}
+	closeQ := strings.IndexByte(tuple[1:], '"')
+	if closeQ <= 0 {
+		return ssUserEntry{}, false
+	}
+	name := tuple[1 : 1+closeQ]
+	rest := tuple[2+closeQ:]
+	if rest == "" || rest[0] != ',' {
+		return ssUserEntry{}, false
+	}
+	fields := strings.Split(rest[1:], ",")
+	pid := 0
+	sawFD := false
+	for _, rawField := range fields {
+		field := strings.TrimSpace(rawField)
+		k, v, hasEq := strings.Cut(field, "=")
+		if !hasEq || k == "" || !isASCIIDigits(v) {
+			return ssUserEntry{}, false
+		}
+		switch k {
+		case "pid":
+			if pid != 0 {
+				// Reject duplicate/conflicting pid= fields.
+				return ssUserEntry{}, false
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return ssUserEntry{}, false
+			}
+			pid = n
+		case "fd":
+			if sawFD {
+				// Reject duplicate fd= fields.
+				return ssUserEntry{}, false
+			}
+			sawFD = true
+		default:
+			return ssUserEntry{}, false
+		}
+	}
+	if pid <= 0 || !sawFD {
+		return ssUserEntry{}, false
+	}
+	return ssUserEntry{Name: name, PID: pid}, true
+}
+
+// parseSSHPeersFromSS parses `ss -Htnp state established` output and returns
+// peer IPs that must be protected from banning.
+//
+// Fail-closed protection rules:
+//   - Any socket missing `users:(` or carrying malformed/incomplete user tuples
+//     (missing/duplicate pid= or fd=, or unexpected fields) is ALWAYS protected.
+//   - Any socket on port 22 or owned by an SSH daemon (sshd/sshd-session/
+//     sshd-auth/dropbear) is protected UNLESS every owning process is verified
+//     as an exact OpenSSH binary whose /proc/<pid>/cmdline is conclusively
+//     pre-auth ([accepted] / [net], optionally paired with [priv]).
+//   - Established sockets on non-22 ports with strictly valid non-SSH process
+//     tuples retain the existing non-SSH behavior; topologies that tunnel SSH
+//     through a TCP reverse proxy (e.g. nginx/haproxy/envoy) must explicitly
+//     exempt operator source IPs via firewall.allow_ips.
+func parseSSHPeersFromSS(out string, readCmdline func(int) (string, error)) (map[netip.Addr]bool, error) {
+	peers := make(map[netip.Addr]bool)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) < 4 {
+			return nil, errors.New("unrecognized ss output")
+		}
+		local, peer := fields[2], fields[3]
+		if fields[0] == "ESTAB" && len(fields) >= 5 {
+			local, peer = fields[3], fields[4]
+		}
+		port, localErr := extractSSPort(local)
+		host, peerErr := extractSSHost(peer)
+		if localErr != nil || peerErr != nil {
+			return nil, errors.New("unrecognized ss endpoint")
+		}
+		addr, parseErr := ParseIP(host)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		entries, ok := parseSSUserEntries(line)
+		if !ok {
+			// Missing, malformed, or partial users:( tuple -> fail closed.
+			peers[addr] = true
+			continue
+		}
+		hasSSHProc := false
+		for _, e := range entries {
+			if isAnySSHProcName(e.Name) {
+				hasSSHProc = true
+				break
+			}
+		}
+		if port != "22" && !hasSSHProc {
+			continue
+		}
+		if isConfirmedOpenSSHPreauth(entries, readCmdline) {
+			continue
+		}
+		peers[addr] = true
+	}
+	return peers, nil
+}
+
+// isConfirmedOpenSSHPreauth returns true ONLY when every parsed user entry
+// belongs to OpenSSH, every PID's /proc/<pid>/cmdline is readable, every PID
+// is preauth ([accepted]/[net]) or [priv], and at least one PID is explicitly
+// preauth. Any authenticated session, standalone [priv], non-OpenSSH daemon
+// (e.g. Dropbear), username containing '@', or read error returns false
+// (fail-closed -> protect the peer).
+func isConfirmedOpenSSHPreauth(entries []ssUserEntry, readCmdline func(int) (string, error)) bool {
+	if readCmdline == nil || len(entries) == 0 {
+		return false
+	}
+	sawPreauth := false
+	seenPID := make(map[int]bool, len(entries))
+	for _, entry := range entries {
+		if !isOpenSSHProcName(entry.Name) || entry.PID <= 0 {
+			return false
+		}
+		if seenPID[entry.PID] {
+			continue
+		}
+		seenPID[entry.PID] = true
+		cmdline, err := readCmdline(entry.PID)
+		if err != nil {
+			return false
+		}
+		switch classifyOpenSSHCmdline(cmdline) {
+		case "preauth":
+			sawPreauth = true
+		case "priv":
+			// A [priv] monitor also stays alive after authentication alongside
+			// user@pts/N or user@notty; only treat it as preauth when paired with
+			// an explicit [net]/[accepted] holder on the same socket.
+		default:
+			return false
+		}
+	}
+	return sawPreauth
+}
+
+func classifyOpenSSHCmdline(cmdline string) string {
+	s := strings.TrimSpace(cmdline)
+	var title string
+	switch {
+	case strings.HasPrefix(s, "sshd: "):
+		title = strings.TrimSpace(strings.TrimPrefix(s, "sshd: "))
+	case strings.HasPrefix(s, "sshd-session: "):
+		title = strings.TrimSpace(strings.TrimPrefix(s, "sshd-session: "))
+	case strings.HasPrefix(s, "sshd-auth: "):
+		title = strings.TrimSpace(strings.TrimPrefix(s, "sshd-auth: "))
+	default:
+		return "other"
+	}
+	if title == "" || strings.Contains(title, "@") {
+		return "other"
+	}
+	if title == "[accepted]" || strings.HasSuffix(title, " [net]") {
+		return "preauth"
+	}
+	if strings.HasSuffix(title, " [priv]") {
+		return "priv"
+	}
+	return "other"
+}
+
+func readProcCmdline(pid int) (string, error) {
+	f, err := os.Open(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return "", err
+	}
+	raw = bytes.TrimRight(raw, "\x00")
+	if len(raw) == 0 {
+		return "", errors.New("empty cmdline")
+	}
+	for i, b := range raw {
+		if b == 0 {
+			raw[i] = ' '
+		}
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 func readProcPeers(source io.Reader, peers map[netip.Addr]bool) error {

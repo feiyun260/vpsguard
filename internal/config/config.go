@@ -45,6 +45,7 @@ type Config struct {
 	QuarantinePaused   bool               `json:"quarantine_paused,omitempty"`
 	WebExcludeDirs     []string           `json:"web_exclude_dirs,omitempty"`
 	WebWindow          string             `json:"web_window"`
+	WebScanInterval    string             `json:"web_scan_interval,omitempty"`
 	AdminPaths         []string           `json:"admin_paths"`
 	Window             string             `json:"window"`
 	AdminThreshold     int                `json:"admin_threshold"`
@@ -307,10 +308,71 @@ func Load(path string) (Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
+	cfg.WebRoots = CleanWebRoots(cfg.WebRoots)
 	if !filepath.IsAbs(cfg.StateDir) {
 		cfg.StateDir = filepath.Join(filepath.Dir(path), cfg.StateDir)
 	}
 	return cfg, nil
+}
+
+// CleanWebRoots deduplicates web_roots while preserving order and symlink
+// semantics (it trims redundant trailing slashes without collapsing ".." segments).
+func CleanWebRoots(roots []string) []string {
+	if len(roots) == 0 {
+		return roots
+	}
+	out := make([]string, 0, len(roots))
+	seen := make(map[string]bool, len(roots))
+	for _, raw := range roots {
+		if raw == "" {
+			continue
+		}
+		norm := strings.TrimRight(raw, "/")
+		if norm == "" {
+			norm = "/"
+		}
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+const defaultWebScanInterval = 60 * time.Second
+
+func maxWebScanInterval(webWindow time.Duration) time.Duration {
+	if webWindow <= 0 {
+		return 0
+	}
+	if webWindow >= 2*time.Second {
+		return webWindow / 2
+	}
+	return webWindow
+}
+
+// EffectiveWebScanInterval returns the minimum interval between full web_roots
+// scans. Unset configs default to 60s, clamped to at most web_window/2 (when
+// web_window >= 2s) so consecutive scans retain overlap margin.
+func (c Config) EffectiveWebScanInterval() time.Duration {
+	maxAllowed := maxWebScanInterval(Duration(c.WebWindow))
+	if c.WebScanInterval != "" {
+		if d, err := time.ParseDuration(c.WebScanInterval); err == nil && d >= time.Second {
+			if maxAllowed > 0 && d > maxAllowed {
+				return maxAllowed
+			}
+			return d
+		}
+	}
+	d := defaultWebScanInterval
+	if poll := Duration(c.PollInterval); poll > d {
+		d = poll
+	}
+	if maxAllowed > 0 && d > maxAllowed {
+		d = maxAllowed
+	}
+	return d
 }
 
 // ValidPublicHTTPSURL validates a clean public-facing https:// base URL suitable for dashboard links.
@@ -349,6 +411,15 @@ func (c Config) Validate() error {
 	} {
 		if d := Duration(value); d < time.Second || d > 365*24*time.Hour {
 			return fmt.Errorf("%s must be between 1s and 8760h", key)
+		}
+	}
+	if c.WebScanInterval != "" {
+		d, err := time.ParseDuration(c.WebScanInterval)
+		if err != nil || d < time.Second || d > 365*24*time.Hour {
+			return errors.New("web_scan_interval must be between 1s and 8760h")
+		}
+		if maxAllowed := maxWebScanInterval(Duration(c.WebWindow)); maxAllowed > 0 && d > maxAllowed {
+			return errors.New("web_scan_interval must not exceed half of web_window")
 		}
 	}
 	if c.Hub.StartupGrace != "" {
