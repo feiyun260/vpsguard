@@ -125,30 +125,31 @@ func DefaultMaxPerHour(chType string) int {
 }
 
 type Hub struct {
-	IPGeoEnabled                bool              `json:"ip_geo_enabled"`
-	Listen                      string            `json:"listen"`
-	URL                         string            `json:"url,omitempty"`
-	PublicURL                   string            `json:"public_url,omitempty"`
-	WriteToken                  string            `json:"write_token,omitempty"`
-	NodeTokens                  map[string]string `json:"node_tokens,omitempty"`
-	ReadToken                   string            `json:"read_token,omitempty"`
-	OfflineAfter                string            `json:"offline_after"`
-	StartupGrace                string            `json:"startup_grace,omitempty"`
-	UIUsers                     []UIUser          `json:"ui_users,omitempty"`
-	SessionTTL                  string            `json:"session_ttl,omitempty"`
-	TrustProxy                  bool              `json:"trust_proxy,omitempty"`
-	Retention                   *RetentionPolicy  `json:"retention,omitempty"`
-	AllowLocalNotifyURLs        []string          `json:"allow_local_notify_urls,omitempty"`
-	AllowLocalAIURLs            []string          `json:"allow_local_ai_urls,omitempty"`
-	AutoArchiveScanNoise        *bool             `json:"auto_archive_scan_noise,omitempty"`
-	AutoArchiveVerifiedDeploy   *bool             `json:"auto_archive_verified_deploy,omitempty"`
-	AutoArchiveBanned           *bool             `json:"auto_archive_banned,omitempty"`
-	AutoArchiveVerifiedDeployP0 *bool             `json:"auto_archive_verified_deploy_p0,omitempty"`
-	AutoResolveBannedP0         *bool             `json:"auto_resolve_banned_p0,omitempty"`
-	AutoSuppressBlockedBannedP0 *bool             `json:"auto_suppress_blocked_banned_p0,omitempty"`
-	SwarmDetect                 *bool             `json:"swarm_detect,omitempty"`
-	SwarmWindow                 string            `json:"swarm_window,omitempty"`
-	SwarmMinIPs                 int               `json:"swarm_min_ips,omitempty"`
+	IPGeoEnabled                  bool              `json:"ip_geo_enabled"`
+	Listen                        string            `json:"listen"`
+	URL                           string            `json:"url,omitempty"`
+	PublicURL                     string            `json:"public_url,omitempty"`
+	WriteToken                    string            `json:"write_token,omitempty"`
+	NodeTokens                    map[string]string `json:"node_tokens,omitempty"`
+	ReadToken                     string            `json:"read_token,omitempty"`
+	OfflineAfter                  string            `json:"offline_after"`
+	StartupGrace                  string            `json:"startup_grace,omitempty"`
+	UIUsers                       []UIUser          `json:"ui_users,omitempty"`
+	SessionTTL                    string            `json:"session_ttl,omitempty"`
+	TrustProxy                    bool              `json:"trust_proxy,omitempty"`
+	Retention                     *RetentionPolicy  `json:"retention,omitempty"`
+	AllowLocalNotifyURLs          []string          `json:"allow_local_notify_urls,omitempty"`
+	AllowLocalAIURLs              []string          `json:"allow_local_ai_urls,omitempty"`
+	AutoArchiveScanNoise          *bool             `json:"auto_archive_scan_noise,omitempty"`
+	AutoArchiveVerifiedDeploy     *bool             `json:"auto_archive_verified_deploy,omitempty"`
+	AutoArchiveBanned             *bool             `json:"auto_archive_banned,omitempty"`
+	AutoArchiveVerifiedDeployP0   *bool             `json:"auto_archive_verified_deploy_p0,omitempty"`
+	AutoResolveBannedP0           *bool             `json:"auto_resolve_banned_p0,omitempty"`
+	AutoSuppressBlockedBannedP0   *bool             `json:"auto_suppress_blocked_banned_p0,omitempty"`
+	AutoSuppressBlockedLoopbackP0 *bool             `json:"auto_suppress_blocked_loopback_p0,omitempty"`
+	SwarmDetect                   *bool             `json:"swarm_detect,omitempty"`
+	SwarmWindow                   string            `json:"swarm_window,omitempty"`
+	SwarmMinIPs                   int               `json:"swarm_min_ips,omitempty"`
 }
 
 // maxSwarmMinIPs mirrors the hub swarm bucket source cap in internal/hub; a
@@ -192,6 +193,10 @@ func (h Hub) StartupGraceDuration() time.Duration {
 
 func (h Hub) AutoSuppressBlockedBannedP0Enabled() bool {
 	return h.AutoSuppressBlockedBannedP0 != nil && *h.AutoSuppressBlockedBannedP0
+}
+
+func (h Hub) AutoSuppressBlockedLoopbackP0Enabled() bool {
+	return h.AutoSuppressBlockedLoopbackP0 != nil && *h.AutoSuppressBlockedLoopbackP0
 }
 
 type UIUser struct {

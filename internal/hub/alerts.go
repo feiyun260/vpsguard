@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -72,22 +73,24 @@ func validAlertResolution(code string) bool {
 }
 
 type TriagePolicy struct {
-	AutoArchiveScanNoise        bool `json:"auto_archive_scan_noise"`
-	AutoArchiveVerifiedDeploy   bool `json:"auto_archive_verified_deploy"`
-	AutoArchiveBanned           bool `json:"auto_archive_banned"`
-	AutoArchiveVerifiedDeployP0 bool `json:"auto_archive_verified_deploy_p0"`
-	AutoResolveBannedP0         bool `json:"auto_resolve_banned_p0"`
-	AutoSuppressBlockedBannedP0 bool `json:"auto_suppress_blocked_banned_p0"`
+	AutoArchiveScanNoise          bool `json:"auto_archive_scan_noise"`
+	AutoArchiveVerifiedDeploy     bool `json:"auto_archive_verified_deploy"`
+	AutoArchiveBanned             bool `json:"auto_archive_banned"`
+	AutoArchiveVerifiedDeployP0   bool `json:"auto_archive_verified_deploy_p0"`
+	AutoResolveBannedP0           bool `json:"auto_resolve_banned_p0"`
+	AutoSuppressBlockedBannedP0   bool `json:"auto_suppress_blocked_banned_p0"`
+	AutoSuppressBlockedLoopbackP0 bool `json:"auto_suppress_blocked_loopback_p0"`
 }
 
 func triagePolicyFromConfig(cfg config.Hub) TriagePolicy {
 	return TriagePolicy{
-		AutoArchiveScanNoise:        cfg.AutoArchiveScanNoiseEnabled(),
-		AutoArchiveVerifiedDeploy:   cfg.AutoArchiveVerifiedDeployEnabled(),
-		AutoArchiveBanned:           cfg.AutoArchiveBannedEnabled(),
-		AutoArchiveVerifiedDeployP0: cfg.AutoArchiveVerifiedDeployP0Enabled(),
-		AutoResolveBannedP0:         cfg.AutoResolveBannedP0Enabled(),
-		AutoSuppressBlockedBannedP0: cfg.AutoSuppressBlockedBannedP0Enabled(),
+		AutoArchiveScanNoise:          cfg.AutoArchiveScanNoiseEnabled(),
+		AutoArchiveVerifiedDeploy:     cfg.AutoArchiveVerifiedDeployEnabled(),
+		AutoArchiveBanned:             cfg.AutoArchiveBannedEnabled(),
+		AutoArchiveVerifiedDeployP0:   cfg.AutoArchiveVerifiedDeployP0Enabled(),
+		AutoResolveBannedP0:           cfg.AutoResolveBannedP0Enabled(),
+		AutoSuppressBlockedBannedP0:   cfg.AutoSuppressBlockedBannedP0Enabled(),
+		AutoSuppressBlockedLoopbackP0: cfg.AutoSuppressBlockedLoopbackP0Enabled(),
 	}
 }
 
@@ -179,16 +182,22 @@ func (h *Hub) getTriageSettings(w http.ResponseWriter, r *http.Request) {
 func (h *Hub) putTriageSettings(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		TriagePolicy
-		AutoSuppressBlockedBannedP0 *bool `json:"auto_suppress_blocked_banned_p0"`
+		AutoSuppressBlockedBannedP0   *bool `json:"auto_suppress_blocked_banned_p0"`
+		AutoSuppressBlockedLoopbackP0 *bool `json:"auto_suppress_blocked_loopback_p0"`
 	}
 	if !decode(w, r, &input) {
 		return
 	}
 	h.triageMu.Lock()
+	cur := h.triagePolicyLocked()
 	req := input.TriagePolicy
-	req.AutoSuppressBlockedBannedP0 = h.triagePolicyLocked().AutoSuppressBlockedBannedP0
+	req.AutoSuppressBlockedBannedP0 = cur.AutoSuppressBlockedBannedP0
 	if input.AutoSuppressBlockedBannedP0 != nil {
 		req.AutoSuppressBlockedBannedP0 = *input.AutoSuppressBlockedBannedP0
+	}
+	req.AutoSuppressBlockedLoopbackP0 = cur.AutoSuppressBlockedLoopbackP0
+	if input.AutoSuppressBlockedLoopbackP0 != nil {
+		req.AutoSuppressBlockedLoopbackP0 = *input.AutoSuppressBlockedLoopbackP0
 	}
 	if err := h.saveTriagePolicyLocked(req); err != nil {
 		h.triageMu.Unlock()
@@ -202,9 +211,10 @@ func (h *Hub) putTriageSettings(w http.ResponseWriter, r *http.Request) {
 	h.triageMu.Unlock()
 
 	h.appendAudit("security", "TRIAGE_POLICY_UPDATED", retentionActor(h, r), clientIP(r, h.cfg.Hub.TrustProxy), "success",
-		fmt.Sprintf("scan_noise=%t verified_deploy=%t banned=%t verified_deploy_p0=%t banned_p0=%t suppress_blocked_banned_p0=%t",
+		fmt.Sprintf("scan_noise=%t verified_deploy=%t banned=%t verified_deploy_p0=%t banned_p0=%t suppress_blocked_banned_p0=%t suppress_blocked_loopback_p0=%t",
 			req.AutoArchiveScanNoise, req.AutoArchiveVerifiedDeploy, req.AutoArchiveBanned,
-			req.AutoArchiveVerifiedDeployP0, req.AutoResolveBannedP0, req.AutoSuppressBlockedBannedP0))
+			req.AutoArchiveVerifiedDeployP0, req.AutoResolveBannedP0, req.AutoSuppressBlockedBannedP0,
+			req.AutoSuppressBlockedLoopbackP0))
 
 	// Retroactively apply this exact policy snapshot to currently open alerts.
 	// Note: AutoResolveBannedP0 only closes live-banned P0s after confirmed notification delivery.
@@ -273,6 +283,131 @@ func isBlockedP0Candidate(ev model.Event) bool {
 	return isP0SQLIOrRCE(ev) && ev.NodeID != "" && ev.TargetIP != "" && ev.HasConfirmedHTTPBlock()
 }
 
+const (
+	loopbackBlockedP0BurstWindow = 10 * time.Minute
+	loopbackBlockedP0BurstMax    = 3
+)
+
+// isBlockedLoopbackP0 matches a loopback-sourced (127.0.0.0/8 or ::1) P0
+// SQLI/RCE request explicitly denied by the web server with HTTP 403 or 444
+// and left unbanned by the agent as a protected address. Non-403/444 statuses
+// (200/302/400/404/500) and RFC1918 private IPs never match so local SSRF or
+// lateral movement stays loudly alerted.
+func isBlockedLoopbackP0(ev model.Event) bool {
+	if !isP0SQLIOrRCE(ev) || ev.At.IsZero() || ev.NodeID == "" || ev.TargetIP == "" || ev.Ban != nil || ev.Evidence == nil {
+		return false
+	}
+	if ev.Evidence.Action != "protected" || (ev.Evidence.Status != 403 && ev.Evidence.Status != 444) {
+		return false
+	}
+	addr, err := netip.ParseAddr(ev.TargetIP)
+	if err != nil || addr.Zone() != "" {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+func cloneLoopbackP0s(src map[string][]loopbackP0Sample) map[string][]loopbackP0Sample {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string][]loopbackP0Sample, len(src))
+	for k, v := range src {
+		dst[k] = slices.Clone(v)
+	}
+	return dst
+}
+
+// recordLoopbackP0Locked tracks per-node loopback 403/444 P0 timestamps in
+// durable Hub state independent of the global 512-event history ring so
+// high-volume normal events on other nodes cannot evict burst-window history.
+func (h *Hub) recordLoopbackP0Locked(events []model.Event) {
+	for _, ev := range events {
+		if !isBlockedLoopbackP0(ev) || !validEventID(ev.ID) {
+			continue
+		}
+		if h.state.LoopbackP0s == nil {
+			h.state.LoopbackP0s = make(map[string][]loopbackP0Sample)
+		}
+		samples, exists := h.state.LoopbackP0s[ev.NodeID]
+		if !exists && len(h.state.LoopbackP0s) >= maxNodes {
+			continue
+		}
+		dup := false
+		for _, s := range samples {
+			if s.ID == ev.ID {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		samples = append(samples, loopbackP0Sample{ID: ev.ID, At: ev.At.UTC()})
+		sort.SliceStable(samples, func(i, j int) bool { return samples[i].At.Before(samples[j].At) })
+		if len(samples) > maxLoopbackP0SamplesPerNode {
+			samples = append([]loopbackP0Sample(nil), samples[len(samples)-maxLoopbackP0SamplesPerNode:]...)
+		}
+		h.state.LoopbackP0s[ev.NodeID] = samples
+	}
+}
+
+// withinLoopbackBlockedP0BurstLocked enforces a strict per-node ceiling
+// (at most 3 loopback 403/444 P0 events within ±10 minutes around ev.At) using
+// durable per-node samples plus active history. It fails closed whenever
+// window evidence may be incomplete (node table at maxNodes capacity, event
+// absent from durable per-node samples, or buffer truncated within the window).
+func (h *Hub) withinLoopbackBlockedP0BurstLocked(ev model.Event) bool {
+	if !isBlockedLoopbackP0(ev) || !validEventID(ev.ID) {
+		return false
+	}
+	samples, ok := h.state.LoopbackP0s[ev.NodeID]
+	if !ok || len(samples) == 0 {
+		return false
+	}
+	if len(samples) >= maxLoopbackP0SamplesPerNode && !ev.At.After(samples[0].At.Add(loopbackBlockedP0BurstWindow)) {
+		return false
+	}
+	selfInDurable := false
+	seen := make(map[string]struct{}, loopbackBlockedP0BurstMax+1)
+	countIfInWindow := func(id string, at time.Time) bool {
+		if id == "" || at.IsZero() {
+			return true
+		}
+		if _, dup := seen[id]; dup {
+			return true
+		}
+		diff := at.Sub(ev.At)
+		if diff >= -loopbackBlockedP0BurstWindow && diff <= loopbackBlockedP0BurstWindow {
+			seen[id] = struct{}{}
+			if len(seen) > loopbackBlockedP0BurstMax {
+				return false
+			}
+		}
+		return true
+	}
+	for _, sample := range samples {
+		if sample.ID == ev.ID {
+			selfInDurable = true
+		}
+		if !countIfInWindow(sample.ID, sample.At) {
+			return false
+		}
+	}
+	if !selfInDurable {
+		return false
+	}
+	for _, other := range h.state.Events {
+		if other.NodeID != ev.NodeID || !isBlockedLoopbackP0(other) {
+			continue
+		}
+		if !countIfInWindow(other.ID, other.At) {
+			return false
+		}
+	}
+	return true
+}
+
 const blockedP0FollowupGrace = 10 * time.Second
 
 // blockedP0NoteLocked verifies real bans against the node's current snapshot.
@@ -333,6 +468,14 @@ func evaluateAutoDisposition(ev model.Event, pol TriagePolicy, postNotifyDeliver
 			return autoDisposeMatch{
 				resolution:     "normal_deploy",
 				note:           fmt.Sprintf("Agent-attested git-clean deploy P0 auto-archived (%s, owner=%s)", ev.Evidence.GitCommit, ev.Evidence.FileOwner),
+				suppressNotify: true,
+				isP0:           true,
+			}, true
+		}
+		if pol.AutoSuppressBlockedLoopbackP0 && isBlockedLoopbackP0(ev) {
+			return autoDisposeMatch{
+				resolution:     "blocked_scan",
+				note:           "Loopback HTTP 403/444 probe denied by web server (protected source)",
 				suppressNotify: true,
 				isP0:           true,
 			}, true
@@ -628,6 +771,7 @@ func (h *Hub) autoDisposeEventsChecked(events []model.Event, pol TriagePolicy, e
 func (h *Hub) autoDisposeEventsCheckedAt(events []model.Event, pol TriagePolicy, expectedGen uint64, postNotifyDelivered bool, now time.Time, clock func() time.Time) (map[string]bool, map[string]bool, bool) {
 	matches := make(map[string]autoDisposeMatch)
 	blockedP0s := make(map[string]model.Event)
+	loopbackP0s := make(map[string]model.Event)
 	scan503s := make(map[string]model.Event)
 	order := make([]string, 0)
 	hasP0Candidate := false
@@ -636,7 +780,8 @@ func (h *Hub) autoDisposeEventsCheckedAt(events []model.Event, pol TriagePolicy,
 			continue
 		}
 		m, ok := evaluateAutoDisposition(ev, pol, postNotifyDelivered, now)
-		blockedP0 := !postNotifyDelivered && pol.AutoSuppressBlockedBannedP0 && isBlockedP0Candidate(ev)
+		loopbackP0 := !postNotifyDelivered && pol.AutoSuppressBlockedLoopbackP0 && isBlockedLoopbackP0(ev)
+		blockedP0 := !postNotifyDelivered && pol.AutoSuppressBlockedBannedP0 && isBlockedP0Candidate(ev) && !isBlockedLoopbackP0(ev)
 		if blockedP0 {
 			m, ok = autoDisposeMatch{resolution: "blocked_ip", suppressNotify: true, isP0: true}, true
 		}
@@ -654,6 +799,8 @@ func (h *Hub) autoDisposeEventsCheckedAt(events []model.Event, pol TriagePolicy,
 		hasP0Candidate = hasP0Candidate || m.isP0
 		if blockedP0 {
 			blockedP0s[ev.ID] = ev
+		} else if loopbackP0 {
+			loopbackP0s[ev.ID] = ev
 		} else if isScan503(ev) {
 			scan503s[ev.ID] = ev
 		}
@@ -700,13 +847,15 @@ func (h *Hub) autoDisposeEventsCheckedAt(events []model.Event, pol TriagePolicy,
 				continue
 			}
 			matches[id] = m
+		} else if ev, ok := loopbackP0s[id]; ok && !h.withinLoopbackBlockedP0BurstLocked(ev) {
+			continue
 		}
 		candidateIDs = append(candidateIDs, id)
 		if matches[id].isP0 {
 			p0CandidateIDs = append(p0CandidateIDs, id)
 		}
 	}
-	if len(blockedP0s) > 0 || len(scan503s) > 0 {
+	if len(blockedP0s) > 0 || len(scan503s) > 0 || len(loopbackP0s) > 0 {
 		defer h.mu.Unlock()
 	} else {
 		h.mu.Unlock()
@@ -830,6 +979,28 @@ func (h *Hub) autoResolveNodeOffline(eventIDs []string, now time.Time) int {
 
 func (h *Hub) autoArchiveNoiseEvents(events []model.Event, now time.Time) map[string]bool {
 	archived, _ := h.autoDisposeEvents(events, now, false)
+	return archived
+}
+
+// autoArchiveOpenLoopbackBlockedP0 sweeps historical open loopback 403/444 P0
+// events on startup when AutoSuppressBlockedLoopbackP0 is enabled, without
+// touching public blocked P0 events or operator-marked/reopened alerts.
+func (h *Hub) autoArchiveOpenLoopbackBlockedP0(now time.Time) map[string]bool {
+	if !h.currentTriagePolicy().AutoSuppressBlockedLoopbackP0 {
+		return nil
+	}
+	h.mu.Lock()
+	var candidates []model.Event
+	for _, ev := range h.state.Events {
+		if isBlockedLoopbackP0(ev) {
+			candidates = append(candidates, ev)
+		}
+	}
+	h.mu.Unlock()
+	if len(candidates) == 0 {
+		return nil
+	}
+	archived, _ := h.autoDisposeEvents(candidates, now, false)
 	return archived
 }
 
@@ -1021,7 +1192,12 @@ func (h *Hub) updateAlertsStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, ev := range targets {
 		if req.Status == AlertOpen {
-			delete(next, ev.ID)
+			next[ev.ID] = AlertResolution{
+				Status:    AlertOpen,
+				Note:      note,
+				UpdatedBy: actor,
+				UpdatedAt: now,
+			}
 		} else {
 			next[ev.ID] = AlertResolution{
 				Status:     req.Status,

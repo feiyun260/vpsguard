@@ -29,10 +29,16 @@ import (
 var assets embed.FS
 
 const (
-	maxBody    = 1 << 20
-	maxNodes   = 64
-	maxHistory = 512
+	maxBody                     = 1 << 20
+	maxNodes                    = 64
+	maxHistory                  = 512
+	maxLoopbackP0SamplesPerNode = 32
 )
+
+type loopbackP0Sample struct {
+	ID string    `json:"id"`
+	At time.Time `json:"at"`
+}
 
 type Node struct {
 	model.Heartbeat
@@ -43,12 +49,13 @@ type Node struct {
 }
 
 type data struct {
-	Nodes          map[string]Node        `json:"nodes"`
-	Events         []model.Event          `json:"events"`
-	Swarm          map[string]swarmBucket `json:"swarm,omitempty"`
-	BanFuses       map[string]model.Event `json:"ban_fuses,omitempty"`
-	OfflineSent    map[string]bool        `json:"offline_sent,omitempty"`
-	OfflineEventID map[string]string      `json:"offline_event_id,omitempty"`
+	Nodes          map[string]Node               `json:"nodes"`
+	Events         []model.Event                 `json:"events"`
+	Swarm          map[string]swarmBucket        `json:"swarm,omitempty"`
+	BanFuses       map[string]model.Event        `json:"ban_fuses,omitempty"`
+	OfflineSent    map[string]bool               `json:"offline_sent,omitempty"`
+	OfflineEventID map[string]string             `json:"offline_event_id,omitempty"`
+	LoopbackP0s    map[string][]loopbackP0Sample `json:"loopback_p0s,omitempty"`
 }
 
 type Overview struct {
@@ -151,8 +158,13 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := store.Read(h.path, &h.state); err != nil {
 		return nil, err
 	}
-	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory || len(h.state.BanFuses) > maxNodes {
+	if h.state.Nodes == nil || len(h.state.Nodes) > maxNodes || len(h.state.Events) > maxHistory || len(h.state.BanFuses) > maxNodes || len(h.state.LoopbackP0s) > maxNodes {
 		return nil, errors.New("invalid stored hub state")
+	}
+	for _, samples := range h.state.LoopbackP0s {
+		if len(samples) > maxLoopbackP0SamplesPerNode {
+			return nil, errors.New("invalid stored hub state")
+		}
 	}
 	if h.state.OfflineSent == nil {
 		h.state.OfflineSent = make(map[string]bool)
@@ -204,6 +216,7 @@ func Open(cfg config.Config) (*Hub, error) {
 	if err := h.loadIPGeo(); err != nil {
 		return nil, err
 	}
+	h.autoArchiveOpenLoopbackBlockedP0(h.startedAt.UTC())
 	return h, nil
 }
 
@@ -499,15 +512,19 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 		}
 	}
 	old := h.state.Events
+	oldLoopbackP0s := cloneLoopbackP0s(h.state.LoopbackP0s)
 	h.appendEvents(filtered)
+	persistedTail := h.state.Events[max(0, len(h.state.Events)-len(filtered)):]
+	h.recordLoopbackP0Locked(persistedTail)
 	if err := store.Write(h.path, h.state); err != nil {
 		h.state.Events = old
 		h.state.BanFuses = oldFuses
+		h.state.LoopbackP0s = oldLoopbackP0s
 		h.mu.Unlock()
 		http.Error(w, "cannot persist events", http.StatusInsufficientStorage)
 		return
 	}
-	persisted := append([]model.Event{}, h.state.Events[max(0, len(h.state.Events)-len(filtered)):]...)
+	persisted := append([]model.Event{}, persistedTail...)
 	h.mu.Unlock()
 	now = time.Now().UTC()
 	for _, event := range persisted {
@@ -523,7 +540,7 @@ func (h *Hub) events(w http.ResponseWriter, r *http.Request, nodeID string) {
 	var blockedP0s, fuseCandidates []model.Event
 	for _, event := range persisted {
 		if suppressNotifyIDs[event.ID] {
-			if isP0SQLIOrRCE(event) {
+			if isP0SQLIOrRCE(event) && !isBlockedLoopbackP0(event) {
 				blockedP0s = append(blockedP0s, event)
 			}
 		} else if allowBlockedBannedP0 && event.Evidence != nil && !event.Evidence.BanFuseSkippedAt.IsZero() {
