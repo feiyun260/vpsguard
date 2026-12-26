@@ -1,4 +1,4 @@
-# VPSGuard v0.7.3 现行规格
+# VPSGuard v0.7.4 现行规格
 
 本文件是仓内现行规格。核心规则、配置、CLI 和 HTTP 契约随代码一并更新。
 
@@ -128,7 +128,7 @@ Go 1.25+ 标准库。一个二进制同时支持 agent 与 hub。Linux amd64/arm
 v0.6.1 在 v0.6.0 的宿主真相与 Hub 确定性自动处置引擎基础上，补充两项生产运维优化（策略持久化于 `StateDir/triage_policy.json`，0600，可通过 `/api/v1/settings/triage` 与看板「日志清理策略」页签实时切换，更新后立即回扫待处理队列）：
 
 - **探针侧宿主真相取证（由各节点 `node_tokens` 鉴权声明）**：
-  - `ScanWeb`（`WEBSHELL_DROP`）在全文件（≤2 MiB）SHA-256 摘要、文件大小与 `(dev, ino)` 均未变时跳过纯 mtime 重复上报（旧版无 `Ino` 且带完整摘要的记录会在首轮自动补齐且不重复告警，超大无摘要文件除外；已追踪文件即使被替换后回拨窗口外 mtime 也会因 inode 变化强制重扫；超大文件不做部分摘要去重）；并执行 fail-closed 的 `git-clean` 发版验真（校验脚本文件本身、`repoRoot`、`.git`、`.git/HEAD`、符号引用目标 ref/`packed-refs`、`.git/objects`、`.git/refs`、`.git/config` 均非符号链接、非世界可写且仅对 `root:root` 允许组可写、非未知 UID 与非 Web 进程属主；对仓库根之下的中间工作树目录兼容宝塔等面板 `www:www 0755` 目录属主，并在 git 验真前后均通过同一 `os.Root` 锚定校验文件 inode 与工作树目录链 `(dev, ino)` 身份非符号链接且非世界可写，且仅在后置路径与目录链校验通过后才按 `(repoRoot, dev, ino)` 缓存仓库快照以收窄竞态窗口，剥离外部 `GIT_*` 环境、单次解析 40 位 `HEAD` SHA 后流式有界读取 `ls-tree` ≤4 MiB / 全扫描 ≤10 万条目），在 `evidence` 中附带 `deploy_verified`、`file_owner`、`git_commit`（证明扫描时读取到的精确字节匹配 `HEAD`，而非内核级原子路径冻结）；当 `deploy_verified=false` 时，Agent 将诊断原因以静态短文案（不含路径/UID/git输出）追加在事件正文尾部 `(deploy_unverified: <reason>)`，不引入新 JSON 字段以兼容旧 Hub 的 DisallowUnknownFields 严格解码。
+  - `ScanWeb`（`WEBSHELL_DROP`）在全文件（≤2 MiB）SHA-256 摘要、文件大小与 `(dev, ino)` 均未变时跳过纯 mtime 重复上报（旧版无 `Ino` 且带完整摘要的记录会在首轮自动补齐且不重复告警，超大无摘要文件除外；已追踪文件即使被替换后回拨窗口外 mtime 也会因 inode 变化强制重扫；超大文件不做部分摘要去重）；并执行 fail-closed 的 `git-clean` 发版验真（校验脚本文件本身、`repoRoot`、`.git`、`.git/HEAD`、符号引用目标 ref/`packed-refs`、`.git/objects`、`.git/refs`、`.git/config` 均非符号链接、非世界可写且仅对 `root:root` 允许组可写、非未知 UID 与非 Web 进程属主；对仓库根之下的中间工作树目录兼容宝塔等面板 `www:www 0755` 目录属主；当 `web_root` 指向单仓多目录的子目录〔如 `code/app-php`、`public`〕且其内部未找到 `.git` 时，v0.7.4 起受控向上查找最多 **3** 级同设备号（`st_dev`）父目录的 `.git`——拒绝跨 `st_dev` 设备边界（不区分同设备 Linux bind mount）、拒绝 `repoRoot` 至 `leafDir` 链路内（含 `repoRoot` 与 `cleanWebRoot`）的符号链接或世界可写目录（不校验 `repoRoot` 之上的系统路径前缀）、严禁越过未通过校验的内层/上层 `.git`、严禁查至文件系统根目录 `/`——并通过 `os.OpenRoot(repoRoot)` 与 `os.OpenRoot(webRoot)` 双重锚定在 git 验真前后校验完整目录链、`cleanWebRoot` 绑定及目标文件 `(dev, ino)` 身份一致，且仅在后置路径与目录链校验通过后才按 `(repoRoot, dev, ino)` 缓存仓库快照以收窄竞态窗口，剥离外部 `GIT_*` 环境、单次解析 40 位 `HEAD` SHA 后流式有界读取 `ls-tree` ≤4 MiB / 全扫描 ≤10 万条目），在 `evidence` 中附带 `deploy_verified`、`file_owner`、`git_commit`（证明扫描时读取到的精确字节匹配 `HEAD`，而非内核级原子路径冻结）；当 `deploy_verified=false` 时，Agent 将诊断原因以静态短文案（不含路径/UID/git输出）追加在事件正文尾部 `(deploy_unverified: <reason>)`，不引入新 JSON 字段以兼容旧 Hub 的 DisallowUnknownFields 严格解码。
   - `Network` 使用独立于主阈值计数（2048 槽位）的 `Probes` 表（独立上限 512）追踪同 IP 窗口内不同敏感探测/RCE 路径：窗口内任一异尺寸/异状态 `2xx/3xx` 响应立即锁存 `Mixed=true`（整窗不可被后续样本冲掉），仅在无混合尺寸且 ≥3 个未过期不同路径返回完全一致的非零 `2xx/3xx` `(status, bytes)` 时标记 `evidence.uniform_fallback=true`。
   - `model.IsBlockedHTTPStatus` 扩展覆盖 `400`、`403`、`404`、`405`、`410`、`429`、`444`、`451`（`499` 仍不视为拦截）。
 - **Hub 确定性自动处置规则（默认策略与安全底线）**：

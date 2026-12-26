@@ -327,11 +327,12 @@ func ScanWebRedacted(ctx context.Context, rootName string, window time.Duration,
 }
 
 const (
-	maxWebScanBytes   = 64 << 10
-	maxGitVerifyBytes = 2 << 20
-	maxGitReposCached = 16
-	maxGitTreeBytes   = 4 << 20
-	maxGitTotalBlobs  = 100000
+	maxWebScanBytes      = 64 << 10
+	maxGitVerifyBytes    = 2 << 20
+	maxGitReposCached    = 16
+	maxGitTreeBytes      = 4 << 20
+	maxGitTotalBlobs     = 100000
+	maxAncestorGitLevels = 3
 )
 
 func readWebFile(root *os.Root, name string) (body []byte, info os.FileInfo, fullSHA256 string, gitBlobSHA string, complete bool, err error) {
@@ -532,23 +533,57 @@ func verifyGitCleanDeploy(
 	if err != nil || preStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, preStat) {
 		return owner, false, "", "file inode changed before git inspection"
 	}
-	absPath := filepath.Join(cleanWebRoot, relName)
-	repoRoot := findTrustedGitRepo(cleanWebRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
-	if repoRoot == "" {
-		return owner, false, "", ".git repository missing or failed ownership/permission trust checks"
-	}
-	preDirChain, ok := verifyWorktreeDirChain(webRoot, cleanWebRoot, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
-	if !ok || len(preDirChain) == 0 {
-		return owner, false, "", "working-tree directory chain failed trust checks"
-	}
-	// Verify cleanWebRoot and repoRoot paths resolve to the exact same (dev, ino) as the os.Root-anchored directories
-	// before invoking git -C repoRoot (closing path-rebind divergence between os.Root and subprocess path lookup).
 	webRootInfo, err := webRoot.Stat(".")
 	if err != nil {
 		return owner, false, "", "web root stat failed"
 	}
 	webRootFID, ok := fileIdentity(webRootInfo)
-	if !ok || !pathMatchesFileID(cleanWebRoot, webRootFID) {
+	if !ok {
+		return owner, false, "", "web root stat failed"
+	}
+	absPath := filepath.Join(cleanWebRoot, relName)
+	repoRoot := findTrustedGitRepo(cleanWebRoot, filepath.Dir(absPath), webRootFID, fileOwner.uid, uidCache)
+	if repoRoot == "" {
+		return owner, false, "", ".git repository missing or failed ownership/permission trust checks"
+	}
+	repoRel, err := filepath.Rel(repoRoot, absPath)
+	if err != nil || repoRel == "." || strings.HasPrefix(repoRel, "..") {
+		return owner, false, "", "file lies outside the git repository"
+	}
+	anchorRoot := webRoot
+	anchorClean := cleanWebRoot
+	ancestorWebRel := ""
+	if relWeb, err := filepath.Rel(repoRoot, cleanWebRoot); err == nil && relWeb != "." && !strings.HasPrefix(relWeb, "..") {
+		repoHandle, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			return owner, false, "", "working-tree directory chain failed trust checks"
+		}
+		defer repoHandle.Close()
+		anchorRoot = repoHandle
+		anchorClean = repoRoot
+		ancestorWebRel = relWeb
+	}
+	preDirChain, ok := verifyWorktreeDirChain(anchorRoot, anchorClean, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
+	if !ok || len(preDirChain) == 0 {
+		return owner, false, "", "working-tree directory chain failed trust checks"
+	}
+	if ancestorWebRel != "" {
+		for _, fid := range preDirChain {
+			if fid.dev != webRootFID.dev {
+				return owner, false, "", "working-tree directory chain failed trust checks"
+			}
+		}
+		if !rootPathMatchesFileID(anchorRoot, ancestorWebRel, webRootFID) {
+			return owner, false, "", "web root path binding diverged before git inspection"
+		}
+		repoPreStat, err := anchorRoot.Lstat(repoRel)
+		if err != nil || repoPreStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, repoPreStat) {
+			return owner, false, "", "file inode changed before git inspection"
+		}
+	}
+	// Verify cleanWebRoot and repoRoot paths resolve to the exact same (dev, ino) as the os.Root-anchored directories
+	// before invoking git -C repoRoot (closing path-rebind divergence between os.Root and subprocess path lookup).
+	if !pathMatchesFileID(cleanWebRoot, webRootFID) {
 		return owner, false, "", "web root path binding diverged before git inspection"
 	}
 	repoRootFID := preDirChain[len(preDirChain)-1]
@@ -568,9 +603,12 @@ func verifyGitCleanDeploy(
 	if !pathMatchesFileID(cleanWebRoot, webRootFID) || !pathMatchesFileID(repoRoot, repoRootFID) {
 		return owner, false, "", "path binding diverged during git inspection"
 	}
-	postDirChain, ok := verifyWorktreeDirChain(webRoot, cleanWebRoot, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
+	postDirChain, ok := verifyWorktreeDirChain(anchorRoot, anchorClean, repoRoot, filepath.Dir(absPath), fileOwner.uid, uidCache)
 	if !ok || !slices.Equal(preDirChain, postDirChain) {
 		return owner, false, "", "working-tree directory chain changed during git inspection"
+	}
+	if ancestorWebRel != "" && !rootPathMatchesFileID(anchorRoot, ancestorWebRel, webRootFID) {
+		return owner, false, "", "web root path binding diverged during git inspection"
 	}
 	if !cached {
 		repoCache[cacheKey] = snap
@@ -582,9 +620,11 @@ func verifyGitCleanDeploy(
 	if err != nil || postStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, postStat) {
 		return owner, false, "", "file inode changed during git inspection"
 	}
-	repoRel, err := filepath.Rel(repoRoot, absPath)
-	if err != nil || repoRel == "." || strings.HasPrefix(repoRel, "..") {
-		return owner, false, "", "file lies outside the git repository"
+	if ancestorWebRel != "" {
+		repoPostStat, err := anchorRoot.Lstat(repoRel)
+		if err != nil || repoPostStat.Mode()&fs.ModeSymlink != 0 || !sameInode(fileInfo, repoPostStat) {
+			return owner, false, "", "file inode changed during git inspection"
+		}
 	}
 	expectedBlob, tracked := snap.blobs[filepath.ToSlash(repoRel)]
 	if !tracked || expectedBlob != gitBlobSHA {
@@ -619,6 +659,18 @@ func isTrustedGitEntry(path string, expectDir bool, fileUID uint32, uidCache map
 
 func pathMatchesFileID(path string, want fileID) bool {
 	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	got, ok := fileIdentity(info)
+	return ok && got == want
+}
+
+func rootPathMatchesFileID(root *os.Root, rel string, want fileID) bool {
+	if root == nil {
+		return false
+	}
+	info, err := root.Lstat(rel)
 	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 		return false
 	}
@@ -799,8 +851,9 @@ func verifyGitMetadataTrusted(gitDir string, fileUID uint32, uidCache map[uint32
 	return true
 }
 
-func findTrustedGitRepo(cleanWebRoot, startDir string, fileUID uint32, uidCache map[uint32]resolvedOwner) string {
+func findTrustedGitRepo(cleanWebRoot, startDir string, webRootFID fileID, fileUID uint32, uidCache map[uint32]resolvedOwner) string {
 	dir := filepath.Clean(startDir)
+	reachedWebRoot := false
 	for depth := 0; depth < 64; depth++ {
 		gitDir := filepath.Join(dir, ".git")
 		if _, err := os.Lstat(gitDir); err == nil {
@@ -811,18 +864,61 @@ func findTrustedGitRepo(cleanWebRoot, startDir string, fileUID uint32, uidCache 
 			return ""
 		}
 		if dir == cleanWebRoot {
+			reachedWebRoot = true
 			break
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
-		// Never escape above cleanWebRoot.
+		// Stay inside cleanWebRoot during the primary search.
 		rel, err := filepath.Rel(cleanWebRoot, parent)
 		if err != nil || strings.HasPrefix(rel, "..") {
 			break
 		}
 		dir = parent
+	}
+	if !reachedWebRoot {
+		return ""
+	}
+	// Controlled monorepo ancestor fallback: when web_root points to a subdirectory
+	// (e.g. <repo>/code/app-php or <repo>/public), inspect at most maxAncestorGitLevels
+	// parent directories on the same filesystem without crossing symlinks, world-writable
+	// directories, untrusted .git entries, or filesystem root.
+	wrInfo, err := os.Lstat(cleanWebRoot)
+	if err != nil {
+		return ""
+	}
+	wrFID, ok := isSafeWorktreeSubdirInfo(wrInfo)
+	if !ok || wrFID != webRootFID {
+		return ""
+	}
+	cur := cleanWebRoot
+	for level := 1; level <= maxAncestorGitLevels; level++ {
+		parent := filepath.Dir(cur)
+		if parent == cur || filepath.Dir(parent) == parent {
+			break
+		}
+		pInfo, err := os.Lstat(parent)
+		if err != nil {
+			break
+		}
+		pFID, ok := isSafeWorktreeSubdirInfo(pInfo)
+		if !ok || pFID.dev != webRootFID.dev {
+			break
+		}
+		gitDir := filepath.Join(parent, ".git")
+		if _, err := os.Lstat(gitDir); err == nil {
+			if _, ok := isTrustedGitDirInfo(pInfo, fileUID, uidCache); !ok {
+				return ""
+			}
+			if verifyGitMetadataTrusted(gitDir, fileUID, uidCache) {
+				return parent
+			}
+			// Found an untrusted .git in an ancestor: fail closed, do not walk above it.
+			return ""
+		}
+		cur = parent
 	}
 	return ""
 }

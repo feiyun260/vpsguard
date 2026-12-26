@@ -857,3 +857,269 @@ func TestWebRootTraversal400BytesBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestScanWebAncestorGitDeployVerify(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions/symlinks only")
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+	runGit := func(repo string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitBin, append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	// 1. Monorepo subdirectory 2 levels below .git (e.g. <repo>/code/app-php) verifies cleanly.
+	repo := filepath.Join(t.TempDir(), "mono-repo")
+	webRoot := filepath.Join(repo, "code", "app-php")
+	if err := os.MkdirAll(filepath.Join(webRoot, "test"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(webRoot, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "init", "-b", "deploy-test")
+	guardTest := filepath.Join(webRoot, "test", "perm_tree_guard_test.php")
+	payFile := filepath.Join(webRoot, "app", "pay.php")
+	write(t, guardTest, "<?php assert(true);\n")
+	write(t, payFile, "<?php $x = base64_decode($in);\n")
+	runGit(repo, "add", "code/app-php/test/perm_tree_guard_test.php", "code/app-php/app/pay.php")
+	runGit(repo, "commit", "-m", "monorepo deploy")
+
+	now := time.Now().Add(time.Second)
+	var events []model.Event
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now, make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 monorepo deploy events, got %d (%+v)", len(events), events)
+	}
+	for _, ev := range events {
+		if ev.Severity != model.P0 {
+			t.Fatalf("expected P0 severity preserved for dangerous functions, got %+v", ev)
+		}
+		if ev.Evidence == nil || !ev.Evidence.DeployVerified || ev.Evidence.GitCommit == "" || ev.Evidence.FileOwner == "" {
+			t.Fatalf("expected ancestor git-clean DeployVerified=true, got %+v", ev)
+		}
+		if strings.Contains(ev.Message, "(deploy_unverified:") {
+			t.Fatalf("verified ancestor deploy must not carry deploy_unverified suffix: %+v", ev)
+		}
+	}
+
+	// 2. Depth boundary: 3 levels below .git succeeds; 4 levels below .git fails closed.
+	depth3Root := filepath.Join(repo, "l1", "l2", "l3")
+	depth4Root := filepath.Join(repo, "l1", "l2", "l3", "l4")
+	if err := os.MkdirAll(depth4Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d3File := filepath.Join(depth3Root, "ok3.php")
+	d4File := filepath.Join(depth4Root, "too_deep.php")
+	write(t, d3File, "<?php assert(true);\n")
+	write(t, d4File, "<?php assert(true);\n")
+	runGit(repo, "add", "l1/l2/l3/ok3.php", "l1/l2/l3/l4/too_deep.php")
+	runGit(repo, "commit", "-m", "depth boundary")
+
+	events = nil
+	if err := ScanWeb(context.Background(), depth3Root, time.Hour, now.Add(2*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	foundD3 := false
+	for _, ev := range events {
+		if strings.Contains(ev.Message, "ok3.php") {
+			foundD3 = true
+			if ev.Evidence == nil || !ev.Evidence.DeployVerified {
+				t.Fatalf("depth-3 ancestor git repo must verify cleanly: %+v", ev)
+			}
+		}
+	}
+	if !foundD3 {
+		t.Fatalf("expected ok3.php event at depth 3, got %+v", events)
+	}
+
+	events = nil
+	if err := ScanWeb(context.Background(), depth4Root, time.Hour, now.Add(2*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Evidence == nil || events[0].Evidence.DeployVerified {
+		t.Fatalf("depth-4 ancestor git repo must fail closed, got %+v", events)
+	}
+	if !strings.Contains(events[0].Message, "(deploy_unverified:") {
+		t.Fatalf("depth-4 fail-closed event must carry deploy_unverified reason: %+v", events[0])
+	}
+
+	// 3. Tampered tracked file + untracked webshell inside monorepo webRoot must BOTH fail closed.
+	write(t, guardTest, "<?php assert($_POST['cmd']);\n")
+	untracked := filepath.Join(webRoot, "test", "drop.php")
+	write(t, untracked, "<?php eval($_POST['x']);\n")
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now.Add(3*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if strings.Contains(ev.Message, "perm_tree_guard_test.php") || strings.Contains(ev.Message, "drop.php") {
+			if ev.Evidence == nil || ev.Evidence.DeployVerified || ev.Evidence.GitCommit != "" {
+				t.Fatalf("tampered or untracked file in monorepo subdir must fail closed: %+v", ev)
+			}
+		}
+	}
+	// Restore clean tracked content and remove untracked file for subsequent negative tests.
+	runGit(repo, "checkout", "--", "code/app-php/test/perm_tree_guard_test.php")
+	if err := os.Remove(untracked); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Symlinked webRoot pointing into the monorepo must fail closed.
+	symWebRoot := filepath.Join(repo, "code", "app-link")
+	if err := os.Symlink(webRoot, symWebRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(symWebRoot) })
+	events = nil
+	if err := ScanWeb(context.Background(), symWebRoot, time.Hour, now.Add(4*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatalf("expected events through symlinked webRoot")
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("symlinked webRoot must fail closed: %+v", ev)
+		}
+	}
+
+	// 5. Symlinked intermediate ancestor dir between repoRoot and webRoot must fail closed.
+	symInter := filepath.Join(repo, "current")
+	if err := os.Symlink(filepath.Join(repo, "code"), symInter); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(symInter) })
+	events = nil
+	if err := ScanWeb(context.Background(), filepath.Join(symInter, "app-php"), time.Hour, now.Add(4*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatalf("expected events through symlinked intermediate ancestor")
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("symlinked intermediate ancestor must fail closed: %+v", ev)
+		}
+	}
+
+	// 6. World-writable intermediate ancestor (code=0777), cleanWebRoot (0777), or repoRoot (0777) must fail closed.
+	for _, chmodTarget := range []string{filepath.Join(repo, "code"), webRoot, repo} {
+		if err := os.Chmod(chmodTarget, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		events = nil
+		if err := ScanWeb(context.Background(), webRoot, time.Hour, now.Add(5*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+			events = append(events, e)
+		}); err != nil {
+			_ = os.Chmod(chmodTarget, 0o755)
+			t.Fatal(err)
+		}
+		if err := os.Chmod(chmodTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if len(events) == 0 {
+			t.Fatalf("expected events when %s was 0777", chmodTarget)
+		}
+		for _, ev := range events {
+			if ev.Evidence != nil && ev.Evidence.DeployVerified {
+				t.Fatalf("world-writable dir %s must fail closed: %+v", chmodTarget, ev)
+			}
+		}
+	}
+
+	// 7. Untrusted .git inside webRoot MUST NOT be bypassed to reach a trusted ancestor .git.
+	innerDotGit := filepath.Join(webRoot, ".git")
+	if err := os.Mkdir(innerDotGit, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(innerDotGit, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now.Add(6*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		_ = os.RemoveAll(innerDotGit)
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(innerDotGit); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatalf("expected events with untrusted inner .git")
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("untrusted inner .git must fail closed and never fall through to ancestor .git: %+v", ev)
+		}
+	}
+
+	// 8. Untrusted .git at level 1 (code/.git) MUST NOT be bypassed to reach trusted .git at level 2 (repo/.git).
+	midDotGit := filepath.Join(repo, "code", ".git")
+	write(t, midDotGit, "gitdir: /tmp/evil\n")
+	events = nil
+	if err := ScanWeb(context.Background(), webRoot, time.Hour, now.Add(7*time.Second), make(map[string]FileMark), nil, func(e model.Event) {
+		events = append(events, e)
+	}); err != nil {
+		_ = os.Remove(midDotGit)
+		t.Fatal(err)
+	}
+	if err := os.Remove(midDotGit); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatalf("expected events with untrusted level-1 .git file")
+	}
+	for _, ev := range events {
+		if ev.Evidence != nil && ev.Evidence.DeployVerified {
+			t.Fatalf("untrusted level-1 .git file must fail closed and never walk past it: %+v", ev)
+		}
+	}
+
+	// 9. Cross-device / mismatched webRootFID must fail closed in findTrustedGitRepo.
+	wrStat, err := os.Stat(webRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrFID, ok := fileIdentity(wrStat)
+	if !ok {
+		t.Fatal("failed to read webRoot fileID")
+	}
+	uidCache := make(map[uint32]resolvedOwner)
+	owner, ok := resolveFileOwner(wrStat, uidCache)
+	if !ok {
+		t.Skip("cannot resolve file owner")
+	}
+	if got := findTrustedGitRepo(webRoot, filepath.Join(webRoot, "test"), fileID{dev: wrFID.dev ^ 1, ino: wrFID.ino}, owner.uid, uidCache); got != "" {
+		t.Fatalf("mismatched device ID must fail closed, got repoRoot=%q", got)
+	}
+}

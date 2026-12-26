@@ -8,7 +8,7 @@ import (
 )
 
 // Version is the single source of truth for the VPSGuard release version.
-const Version = "0.7.3"
+const Version = "0.7.4"
 
 var protectedReservedPrefixes = [...]netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),
