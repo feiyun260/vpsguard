@@ -16,7 +16,7 @@ VPSGuard complements a WAF or upstream DDoS filtering. Use it for local detectio
 
 ## Five-minute Linux or BaoTa setup
 
-Build with Go 1.25 or later. The target Linux server only needs the binary. Live blocking uses the host's existing firewall tools.
+The source supports Go 1.25. Build with the `toolchain` version in `go.mod` or a newer patched release. The target Linux server only needs the binary. Live blocking uses the host's existing firewall tools.
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o vpsguard ./cmd/vpsguard

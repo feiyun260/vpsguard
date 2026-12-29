@@ -17,9 +17,9 @@ const copy = {
   expired: ["会话已过期，请重新登录。", "Your session expired. Sign in again."], logout: ["退出登录", "Sign out"], logoutError: ["未能退出登录，请重试。", "Could not sign out. Try again."],
   auto: ["自动刷新 · 15 秒", "Auto-refresh · 15 s"], refresh: ["立即刷新", "Refresh now"],
   pending: ["等待首次刷新", "Waiting for first refresh"], updated: ["更新于 {0}", "Updated {0}"], loadError: ["未能获取最新数据，请刷新重试。", "Could not load the latest data. Refresh to try again."],
-  onlineNodes: ["在线节点", "Online nodes"], offlineNodes: ["离线节点", "Offline nodes"], pendingAlerts: ["待处理告警", "Pending alerts"], activeBans: ["活跃封禁", "Active bans"],
+  onlineNodes: ["在线节点", "Online nodes"], offlineNodes: ["离线节点", "Offline nodes"], pendingAlerts: ["待处理告警（近期）", "Recent pending alerts"], activeBans: ["活跃封禁", "Active bans"],
   reporting: ["心跳正常", "Reporting on time"], missing: ["心跳超时", "Heartbeat overdue"], notExpired: ["已上报且未到期", "Reported and not expired"],
-  handledCount: ["已处置 {0}", "{0} handled"], allClear: ["全部已清零", "All clear"],
+  handledCount: ["已处置 {0}", "{0} handled"], allClear: ["近期无待处理", "None pending here"],
   sections: ["看板分区", "Dashboard sections"], nodes: ["总览与节点", "Overview & nodes"], nodeQuery: ["按节点查询", "Node query"], nodeList: ["节点列表", "Node list"], alerts: ["告警记录", "Alert history"], audit: ["操作审计", "Audit log"], retention: ["日志清理策略", "Log retention"],
   nqDirectory: ["节点目录", "Node directory"], nqSwitchNode: ["切换节点", "Switch node"],
   nqSearchNode: ["筛选节点", "Filter nodes"], nqSearchNodePh: ["搜索节点名、ID 或分组…", "Search alias, ID, or group…"],
@@ -48,14 +48,15 @@ const copy = {
   nqRecentIpCmd: ["该 IP 最近指令", "Latest command for IP"],
   nqTruncatedHint: ["当前列表最多展示最近 500 条；输入关键词或切换条件可直接检索服务端归档。", "Showing up to 500 most recent entries; enter a keyword or filter to search server archives."],
   nqPartialWarn: ["提示：部分底层归档日志文件读取受限或跳过超长行，当前展示结果可能不完整。", "Note: some archive log files could not be fully read or had oversized lines skipped; results may be partial."],
-  latestPending: ["最新待处理告警", "Latest pending alerts"], allAlerts: ["查看全部告警", "View all alerts"], viewHandled: ["查看已处置记录", "View handled alerts"],
+  latestPending: ["最新待处理告警", "Latest pending alerts"], allAlerts: ["查看近期告警", "View recent alerts"], viewHandled: ["查看已处置记录", "View handled alerts"],
+  alertWindow: ["本页从所有节点最近的 {0} 条告警中筛选。更早的安全记录可在「按节点查询」中查找。", "Filters apply to the {0} most recent alerts across all nodes. Use Node query to find older security records."],
   all: ["全部", "All"], keyword: ["关键词", "Keyword"], search: ["规则、节点、IP、地域、服务商、详情或备注", "Rule, node, IP, region, ISP, details, or note"],
   ipPrivate: ["内网 / 本机", "Private / Local"],
   time: ["时间", "Time"], severity: ["级别", "Severity"], rule: ["规则", "Rule"], node: ["节点", "Node"], group: ["分组", "Group"], source: ["来源 IP", "Source IP"], details: ["详情", "Details"],
   status: ["状态", "Status"], heartbeat: ["最近心跳", "Last heartbeat"], online: ["在线", "Online"], offline: ["离线", "Offline"],
   ip: ["IP 地址", "IP address"], reason: ["原因", "Reason"], backend: ["防火墙后端", "Firewall backend"], expires: ["到期时间", "Expires"],
   noNodes: ["还没有节点上报。", "No nodes have reported yet."], noNodesInGroup: ["当前分组下还没有节点。", "No nodes in this group yet."],
-  noAlerts: ["还没有告警记录。", "No alerts have been received."], noPendingAlerts: ["当前没有待处理告警。", "No pending alerts right now."],
+  noAlerts: ["近期没有告警记录。", "No recent alerts."], noPendingAlerts: ["近期记录中没有待处理告警。", "No pending alerts in recent records."],
   noMatches: ["没有符合筛选条件的告警。", "No alerts match these filters."], noBans: ["当前没有未到期的封禁。", "There are no unexpired bans in the latest reports."],
   nodeGroups: ["节点分组", "Node groups"], groupFilter: ["节点分组", "Groups"], manageGroups: ["管理分组", "Manage groups"], close: ["收起", "Close"],
   groupManagerHint: ["创建分组后，可在下方节点列表中单台修改或勾选批量归组；切换顶部分组会联动 KPI、告警与封禁视图。", "Create groups here, then assign nodes individually or in bulk below. Switching a group filters KPIs, alerts, and active bans together."],
@@ -1424,6 +1425,9 @@ function renderOverview(){
   }else if(activeTab==="node-query"){
     renderNodeQuery(scoped.nodes, scoped.events, byID, empty(scopedActive?"noNodesInGroup":"noNodes"));
   }else if(activeTab==="alerts"){
+    const windowNote=$("alert-window");
+    windowNote.hidden=!events.length;
+    windowNote.textContent=events.length?t("alertWindow",number(events.length)):"";
     renderAlertsSeveritySummary(scoped.events, scoped.nodes);
     const select=$("node"),selected=select.value;
     const scopedIDs=scopedActive?scoped.nodes.map(n=>n.node_id):[...byID.keys(),...scoped.events.map(e=>e.node_id).filter(Boolean)];

@@ -16,7 +16,7 @@ VPSGuard 是小型 Linux 服务器的安全哨兵。一个 Go 静态二进制可
 
 ## 宝塔和 Linux 五分钟接入
 
-用 Go 1.25 或更新版本编译。目标 Linux 机器只需复制二进制，启用实封时使用机器现有防火墙。
+源码兼容 Go 1.25。请使用 `go.mod` 中 `toolchain` 指定的 Go 版本或更新的安全补丁版本构建。目标 Linux 机器只需复制二进制，启用实封时使用机器现有防火墙。
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o vpsguard ./cmd/vpsguard

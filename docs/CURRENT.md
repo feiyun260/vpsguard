@@ -1,4 +1,4 @@
-# VPSGuard v0.7.4现行规格
+# VPSGuard v0.7.5 现行规格
 
 唯一现行规格，随实现更新。
 
@@ -18,7 +18,7 @@ Go1.25+ 标准库，一个二进制支持 agent/hub；Linux amd64/arm64 用 `CGO
 - `init --mode agent|hub`生成0600 JSON，不覆盖；Hub生成分开的读写令牌，agent识别宝塔日志。配置显式值优先于内建默认；未知键、无效类型/范围拒绝。`--config` 默认 `vpsguard.json`（`version`除外），相对状态路径按配置所在目录、相对监控路径按工作目录。含凭据文件应0600，禁入仓或输出明文。`hash-password [--stdin]` 用标准输入，禁止密码上命令行；管理员哈希、会话时长、可信代理由 `hub.ui_users/session_ttl/trust_proxy` 管理。
 - `agent [--once] [--dry-run]` 默认轮询15s、冷却30min、dry-run开启且 CLI 可强开；`doctor --mode agent|hub`核配置、日志、后端、实封 SSH可见性。命令还有 `hub`、`version`、`ban <ip> [--ttl 24h|permanent] [--reason …]`、`unban <ip>`、`cleanup`、`status`、`test-notify`。
 - 日志首次从 EOF、记 dev/inode/offset，轮替补读同身份 `.1`，截断重读；512KiB/轮、32KiB/行。Nginx combined 首列须可信；日志时刻判新鲜度、消费时刻计阈值。
-- `SQLI`、`RCE` 明确特征为 P0、可候选封禁；`ADMIN_BRUTE`5分钟默认30次、`SCAN_404` 默认60、`SENSITIVE_PROBE` 默认5、`SSH_BRUTE` 默认20 为 P1、可候选封禁。`SSH_PASSWORD_LOGIN`、`SSH_UNKNOWN_KEY`、`SSH_KEY_ADDED` 为 P0只告警；短暂缺文件不丢公钥基线。`WEBSHELL_DROP`危险函数 P0、普通脚本变动 P2，只告警；`WEB_SCAN_LIMIT` P2覆盖不完整且不暴露目录。单轮最多128告警，近期512；按规则和IP去重，无源事件按对象区分。规则、事件文字、命令不带业务域名/IP/凭据。
+- `SQLI`、`RCE` 明确特征为 P0、可候选封禁；`ADMIN_BRUTE`5分钟默认30次、`SCAN_404` 默认60、`SENSITIVE_PROBE` 默认5、`SSH_BRUTE` 默认20 为 P1、可候选封禁。`SSH_PASSWORD_LOGIN`、`SSH_UNKNOWN_KEY`、`SSH_KEY_ADDED` 为 P0只告警；短暂缺文件不丢公钥基线。`ssh_key_allow` 仅识别指纹，不授予登录权限；监控新增公钥须另配 `authorized_keys`，自检仅提示，不自动改授权。`WEBSHELL_DROP`危险函数 P0、普通脚本变动 P2，只告警；`WEB_SCAN_LIMIT` P2覆盖不完整且不暴露目录。单轮最多128告警，近期512；按规则和IP去重，无源事件按对象区分。规则、事件文字、命令不带业务域名/IP/凭据。
 - `web_roots` 为字符串数组，去重不改软链语义；默认10min窗口。`web_scan_interval` 默认60s、受轮询及半窗口约束；动态覆盖上次成功并加重叠，失败不推进游标，`--once`/回拨立即扫。跳过软链及默认忽略目录，`web_exclude_dirs`仅目录名或相对子路径。5万条目/根、64KiB/文件。
 - 文件真相：≤2MiB全摘要、大小与dev/inode 不变才消 mtime 重报；inode变化必复扫。`git-clean`核字节与固定 HEAD，不是内核原子快照；同设备向上最多3级、不查根、不越过不可信 `.git`；受信链路无软链/世界可写；双 `OpenRoot`前后核身份、去外部 `GIT_*`、有界读取。失败记 `deploy_verified=false`及脱敏短原因，不作隔离证据。
 

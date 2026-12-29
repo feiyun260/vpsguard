@@ -355,6 +355,9 @@ func Doctor(ctx context.Context, cfg config.Config) ([]string, error) {
 	if len(sources) == 0 {
 		lines = append(lines, "warning: no configured log patterns matched")
 	}
+	if len(cfg.AuthorizedKeys) == 0 && (len(cfg.SSHLogs) > 0 || len(cfg.SSHKeyAllow) > 0) {
+		lines = append(lines, "warning: 未配置 authorized_keys，无法监控 SSH 授权文件中新增的公钥。ssh_key_allow 只用于识别已知指纹，不授予登录权限。")
+	}
 	guard, err := firewall.NewGuard(cfg.Firewall.AllowIPs, selfHosts(cfg))
 	if err != nil {
 		return lines, errors.Join(err, result)

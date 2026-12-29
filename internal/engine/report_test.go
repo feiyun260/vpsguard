@@ -22,6 +22,42 @@ import (
 	"vpsguard/internal/store"
 )
 
+func TestDoctorSSHKeyMonitoringWarning(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "sample.log")
+	keysPath := filepath.Join(dir, "keys")
+	for _, path := range []string{logPath, keysPath} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name               string
+		logs, allow, paths []string
+		warn               bool
+	}{
+		{"仅读取登录日志", []string{logPath}, nil, nil, true},
+		{"仅配置已知指纹", nil, []string{"sample-fingerprint"}, nil, true},
+		{"已配置授权文件", []string{logPath}, nil, []string{keysPath}, false},
+		{"仅监控网站", nil, nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.StateDir, cfg.Firewall.Backend = dir, "noop"
+			cfg.NginxLogs = []string{logPath}
+			cfg.SSHLogs, cfg.SSHKeyAllow, cfg.AuthorizedKeys = tc.logs, tc.allow, tc.paths
+			lines, err := Doctor(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := strings.Join(lines, "\n")
+			if strings.Contains(out, "warning: 未配置 authorized_keys") != tc.warn || strings.Contains(out, "sample-fingerprint") {
+				t.Fatalf("授权文件监控提示不符，期望警告=%t", tc.warn)
+			}
+		})
+	}
+}
+
 func TestHeartbeatTimeout(t *testing.T) {
 	for _, body := range []bool{false, true} {
 		name := "headers"

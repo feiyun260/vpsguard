@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=e9b22b6b75f5" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -89,7 +89,7 @@
       <div class="kpis">
         <div class="kpi online"><span data-t="onlineNodes">在线节点</span><strong id="online-count">—</strong><small data-t="reporting">心跳正常</small></div>
         <div class="kpi offline"><span data-t="offlineNodes">离线节点</span><strong id="offline-count">—</strong><small data-t="missing">心跳超时</small></div>
-        <div id="kpi-alerts" class="kpi alerts kpi-clickable" role="button" tabindex="0"><span data-t="pendingAlerts">待处理告警</span><strong id="alert-count">—</strong><small id="alert-breakdown">—</small></div>
+        <div id="kpi-alerts" class="kpi alerts kpi-clickable" role="button" tabindex="0"><span data-t="pendingAlerts">待处理告警（近期）</span><strong id="alert-count">—</strong><small id="alert-breakdown">—</small></div>
         <div class="kpi bans"><span data-t="activeBans">活跃封禁</span><strong id="ban-count">—</strong><small data-t="notExpired">已上报且未到期</small></div>
       </div>
       <div id="tabs-wrap" class="tabs-wrap">
@@ -130,7 +130,7 @@
                 <h2 data-t="latestPending">最新待处理告警</h2>
                 <span id="preview-pending-badge" class="pill neutral mono" hidden></span>
               </div>
-              <a id="all-alerts" href="#panel-alerts" data-t="allAlerts">查看全部告警</a>
+              <a id="all-alerts" href="#panel-alerts" data-t="allAlerts">查看近期告警</a>
             </div>
             <div id="preview-feed"></div>
           </div>
@@ -212,6 +212,7 @@
             <button type="button" id="ab-clear" data-t="cancelSelect">取消选择</button>
           </div>
         </div>
+        <p id="alert-window" class="footnote" hidden></p>
         <p id="alerts-message" class="notice" role="status" hidden></p>
         <div id="sev-summary" class="sev-summary" role="region" data-label="sevBreakdown" aria-label="分级处置概览"></div>
         <div class="alert-status-bar">
